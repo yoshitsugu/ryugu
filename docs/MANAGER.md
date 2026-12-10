@@ -27,6 +27,9 @@ Responsibilities:
 - Customize DETAIL only when the user asks. The manager may set the
   ordered visible sections from the daemon's bounded section list, or
   reset them to defaults.
+- Select worker and sidecar commands only by name from the configured
+  `worker_cmds` and `sidecar_cmds`. The daemon rejects arbitrary
+  manager-supplied argv and shell commands.
 - Grant permissions on the user's behalf only within clearly
   low-risk, reversible bounds (read, test/build, create files in the
   workspace). Destructive, network, credential, push, or

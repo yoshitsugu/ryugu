@@ -3,7 +3,11 @@
 Configure hosts in `~/.config/ryugu/config.json` under `rex_hosts`
 (see `packaging/config.example.json`): `name`, `server` (Rex `-S`
 selector, e.g. `ssh://you@build.example.com`), `ssh`, `state_dir`,
-`socket`, `workspace_root`, `cli`, `worker_cmd`, `worker_limit`.
+`socket`, `workspace_root`, `cli`, `worker_cmd`, `worker_limit`,
+`allowed_roots`. A `repo_path` on a remote host is resolved there and must
+be under the host's `allowed_roots`. The local `allowed_roots` do not apply
+to other machines, so a host without `allowed_roots` accepts no
+`repo_path`. Follow-up tasks are checked against their worker's host.
 
 Placement is per worker (`workers.host`); follow-ups stay on the host.
 Enqueue via manager natural language, CLI `--host`, or the IPC `host`

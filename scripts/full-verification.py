@@ -205,6 +205,9 @@ class Harness:
 
     def setup(self) -> None:
         (self.home / ".config" / "ryugu").mkdir(parents=True)
+        (self.home / ".config" / "ryugu" / "config.json").write_text(
+            json.dumps({"sidecar_cmds": {"mock-tests": ["sh", "-c", "echo manager-sidecar"]}})
+        )
         self.bin.mkdir(parents=True)
         self.repo.mkdir(parents=True)
         self.run(["git", "init", "-q", str(self.repo)])
@@ -315,8 +318,7 @@ if "You are the Ryugu manager agent" in prompt:
         actions = [{
             "type": "sidecar",
             "worker_id": latest_worker,
-            "name": "mock-tests",
-            "command": "echo manager-sidecar",
+            "preset": "mock-tests",
         }]
     elif "mock adopt" in body:
         actions = [{"type": "adopt", "session": "manual-full", "name": "manual-full", "host": "local"}]

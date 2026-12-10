@@ -138,7 +138,11 @@ With the Rex backend, use `▦` at the upper right of the selected worker to
 start a sidecar in the same persistent session and worktree. You can view or
 stop existing sidecars, use the shell and git presets, or start an arbitrary
 command. You can also ask the manager, for example, to "Run the tests beside
-this worker." Closing a sidecar tab leaves its block in place; use `×` in the
+this worker." The manager can start only the presets named under
+`sidecar_cmds` in `~/.config/ryugu/config.json`; arbitrary commands are
+started from the GUI or `ryugu-cli sidecar --command`. A preset runs in the
+worker's worktree, so a test preset also runs whatever code the worker wrote
+there. Closing a sidecar tab leaves its block in place; use `×` in the
 popover to stop the block.
 
 ## Expected flow after connecting a real agent

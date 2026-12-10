@@ -7,7 +7,7 @@ STATE="$(mktemp -d /tmp/ryugu-rex-remote.XXXXXX)"
 export HOME="$STATE/home"
 export RYUGU_STATE_DIR="$STATE" RYUGU_SOCKET="$STATE/ryugu.sock"
 export FAKE_REX_STATE="$STATE/fake-rex" FAKE_REX_LOG="$STATE/fake-rex.log"
-mkdir -p "$HOME/.config/ryugu" "$STATE/bin" "$STATE/remote-state" "$STATE/remote-work"
+mkdir -p "$HOME/.config/ryugu" "$STATE/bin" "$STATE/remote-state" "$STATE/remote-work" "$STATE/remote-src"
 cat > "$STATE/bin/ssh" <<'EOF'
 #!/usr/bin/env bash
 # fake ssh: skip -o options and target, run the script locally
@@ -25,7 +25,8 @@ cat > "$HOME/.config/ryugu/config.json" <<EOF
 {"rex_hosts":[{"name":"build","server":"fake-build","ssh":"fakehost",
  "state_dir":"$STATE/remote-state","socket":"$RYUGU_SOCKET",
  "workspace_root":"$STATE/remote-work","cli":"$BIN/ryugu-cli",
- "worker_cmd":["$BIN/ryugu-cli","simulated-worker"],"worker_limit":1}]}
+ "worker_cmd":["$BIN/ryugu-cli","simulated-worker"],"worker_limit":1,
+ "allowed_roots":["$STATE/remote-src"]}]}
 EOF
 "$BIN/ryugu-daemon" --state-dir "$STATE" --socket "$RYUGU_SOCKET" \
   --backend rex --rex-bin "$PWD/scripts/fake-rex.sh" 2>"$STATE/daemon.log" &
@@ -49,4 +50,14 @@ ls "$STATE/remote-state"/rex-attempt_*.env >/dev/null
 WORKER="$($CLI status | sed -n 's/^worker \(worker_[0-9a-f]*\).*/\1/p' | head -1)"
 $CLI sidecar --worker "$WORKER" --name tests --command "echo remote-sidecar" >/dev/null
 $CLI status | grep -q 'sidecar:tests'
+# remote repo_path: checked on the host against its allowed_roots
+git init -q "$STATE/remote-src/app"
+if $CLI enqueue --title "outside root" --brief "x" --host build --repo "$STATE/remote-work" >/dev/null 2>&1; then
+  echo "remote repo_path outside allowed_roots was accepted" >&2; exit 1
+fi
+$CLI enqueue --title "inside root" --brief "x" --host build --repo "$STATE/remote-src/app" >/dev/null
+# a follow-up for the remote worker is checked on that host, not locally
+if $CLI enqueue --title "follow-up" --brief "x" --worker "$WORKER" --repo "$PWD" >/dev/null 2>&1; then
+  echo "follow-up repo_path was not checked on the worker host" >&2; exit 1
+fi
 echo "REX REMOTE E2E OK"

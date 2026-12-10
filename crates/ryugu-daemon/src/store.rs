@@ -750,6 +750,17 @@ impl Store {
     }
 
     pub fn enqueue_request(&mut self, req: EnqueueRequest) -> StoreResult<Value> {
+        self.enqueue_request_with_cmd(req, None)
+    }
+
+    /// Enqueue with an optional worker command override, stored in the
+    /// same transaction so a deduplicated retry never changes the
+    /// command of the task it returns.
+    pub fn enqueue_request_with_cmd(
+        &mut self,
+        req: EnqueueRequest,
+        worker_cmd: Option<&[String]>,
+    ) -> StoreResult<Value> {
         let EnqueueRequest {
             title,
             brief,
@@ -852,8 +863,9 @@ impl Store {
         };
         tx.execute(
             "INSERT INTO tasks(id, title, brief, repo_path, priority, enqueue_seq, status,
-                               idempotency_key, origin_request_id, worker_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?10, ?10)",
+                               idempotency_key, origin_request_id, worker_id, created_at, updated_at,
+                               worker_cmd_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?10, ?10, ?11)",
             params![
                 id,
                 title,
@@ -864,7 +876,8 @@ impl Store {
                 idempotency_key,
                 origin_request_id,
                 worker_id,
-                now
+                now,
+                worker_cmd.map(|cmd| json!(cmd).to_string())
             ],
         )?;
         Self::event(
@@ -3191,12 +3204,34 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_task_worker_cmd(&mut self, task_id: &str, cmd: &Value) -> StoreResult<()> {
-        self.conn.execute(
-            "UPDATE tasks SET worker_cmd_json=?2 WHERE id=?1",
-            params![task_id, cmd.to_string()],
-        )?;
-        Ok(())
+    /// Host of the worker a follow-up request targets, if it names one.
+    /// Follow-ups always run on their worker's host.
+    pub fn assignment_host(
+        &self,
+        worker_id: Option<&str>,
+        continuation_of_task_id: Option<&str>,
+    ) -> StoreResult<Option<String>> {
+        let host = if let Some(worker_id) = worker_id {
+            self.conn
+                .query_row(
+                    "SELECT COALESCE(host,'local') FROM workers WHERE id=?1",
+                    [worker_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+        } else if let Some(task_id) = continuation_of_task_id {
+            self.conn
+                .query_row(
+                    "SELECT COALESCE(w.host,'local') FROM tasks t JOIN workers w ON w.id=t.worker_id
+                     WHERE t.id=?1",
+                    [task_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+        } else {
+            None
+        };
+        Ok(host)
     }
 
     pub fn snapshot(&self) -> StoreResult<Value> {
@@ -3550,6 +3585,61 @@ mod tests {
             .map(|t| t["status"].as_str().unwrap())
             .collect();
         assert_eq!(statuses, vec!["cancelled", "cancelled"]);
+    }
+
+    #[test]
+    fn follow_ups_report_their_worker_host() {
+        let mut s = Store::open_in_memory().unwrap();
+        let remote = s
+            .enqueue_request(
+                EnqueueRequest::parse(UnvalidatedEnqueueRequest {
+                    title: "remote task",
+                    brief: "brief",
+                    host: Some("build"),
+                    ..UnvalidatedEnqueueRequest::default()
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let worker_id = remote["worker_id"].as_str();
+        let task_id = remote["task_id"].as_str();
+        assert_eq!(
+            s.assignment_host(worker_id, None).unwrap().as_deref(),
+            Some("build")
+        );
+        assert_eq!(
+            s.assignment_host(None, task_id).unwrap().as_deref(),
+            Some("build")
+        );
+        assert_eq!(s.assignment_host(None, None).unwrap(), None);
+        assert_eq!(
+            s.assignment_host(Some("worker_missing"), None).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn deduplicated_enqueue_keeps_the_original_worker_cmd() {
+        let mut s = Store::open_in_memory().unwrap();
+        let request = || {
+            EnqueueRequest::parse(UnvalidatedEnqueueRequest {
+                title: "t",
+                brief: "b",
+                idempotency_key: Some("key"),
+                ..UnvalidatedEnqueueRequest::default()
+            })
+            .unwrap()
+        };
+        let first_cmd = vec!["first".to_string()];
+        let second_cmd = vec!["second".to_string()];
+        s.enqueue_request_with_cmd(request(), Some(&first_cmd))
+            .unwrap();
+        let again = s
+            .enqueue_request_with_cmd(request(), Some(&second_cmd))
+            .unwrap();
+        assert_eq!(again["deduplicated"], true);
+        let claim = s.claim_next().unwrap().unwrap();
+        assert_eq!(claim.worker_cmd, Some(first_cmd));
     }
 
     #[test]

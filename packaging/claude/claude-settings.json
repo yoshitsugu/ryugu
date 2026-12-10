@@ -1,4 +1,15 @@
 {
+  "permissions": {
+    "deny": [
+      "Read(~/.local/state/ryugu/*.token)",
+      "Read(~/.local/state/ryugu/rex-*.env)",
+      "Read(~/.local/state/ryugu/ryugu.db*)",
+      "Read(~/.config/ryugu/**)",
+      "Edit(~/.local/state/ryugu/*.token)",
+      "Edit(~/.local/state/ryugu/ryugu.db*)",
+      "Edit(~/.config/ryugu/**)"
+    ]
+  },
   "hooks": {
     "PermissionRequest": [
       {

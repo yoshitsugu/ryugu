@@ -3,6 +3,13 @@
   "allowed_roots": [
     "/home/you/src"
   ],
+  "worker_cmds": {
+    "claude": ["ryugu-cli", "claude-worker"]
+  },
+  "sidecar_cmds": {
+    "tests": ["cargo", "test"],
+    "shell": ["sh", "-l"]
+  },
   "manager_cmd": [
     "ryugu-cli",
     "claude-manager"
@@ -20,6 +27,9 @@
       "state_dir": "/home/you/.local/state/ryugu",
       "socket": "/home/you/.local/state/ryugu/ryugu.sock",
       "workspace_root": "/home/you/.local/state/ryugu",
+      "allowed_roots": [
+        "/home/you/src"
+      ],
       "cli": "ryugu-cli",
       "worker_cmd": [
         "ryugu-cli",

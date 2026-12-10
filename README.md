@@ -71,11 +71,27 @@ automatically.
 - Unknown outcomes are not retried automatically.
 - Permission cards accept only one answer.
 - Worker capabilities are scoped to one attempt and stored hashed.
-- Repository access can be restricted with `--allowed-root`.
+- Repository access can be restricted with `--allowed-root`. A `repo_path` on
+  a remote host must be under that host's `rex_hosts[].allowed_roots`; a host
+  without them accepts no `repo_path`. A config file with unknown keys or
+  wrong types stops the daemon instead of being ignored.
+- The manager agent can run commands only by name: worker commands from
+  `worker_cmds` and sidecars from `sidecar_cmds` in the config file.
+  Arbitrary commands need the operator (GUI or `ryugu-cli`). A preset such
+  as `cargo test` still runs code in the worker's worktree, and the manager
+  can start it without a permission card, so add presets with that in mind.
 - Remote GUI access uses SSH-forwarded Unix sockets, not a public TCP port.
 
 Ryugu assumes a trusted local user and repository. It does not provide
-strong isolation between processes running under the same UID.
+strong isolation between processes running under the same UID. Workers run
+as your user, so a worker that reads `operator.token` in the state directory
+can do anything the operator can, including answering its own permission
+cards. The bundled `claude-settings.json` denies Claude Code reads of the
+token and database files under the default state directory, but that does
+not stop shell commands. `install.sh` does not overwrite an existing
+`~/.config/ryugu/claude-settings.json`; copy its `permissions` block by hand
+when upgrading. Treat permission cards as a check on a cooperative worker,
+not as a sandbox.
 
 ## Documentation
 

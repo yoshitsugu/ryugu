@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/ryugu-core",
+    "crates/rex-adapter",
 ]
 
 [workspace.package]

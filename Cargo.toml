@@ -6,6 +6,7 @@ members = [
     "crates/rex-adapter",
     "crates/ryugu-daemon",
     "crates/ryugu-cli",
+    "crates/ryugu-app",
 ]
 
 [workspace.package]

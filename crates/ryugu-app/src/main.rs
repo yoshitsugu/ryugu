@@ -1,0 +1,3514 @@
+//! Ryugu GTK4/libadwaita UI (Operational MVP, first cut).
+//!
+//! Three panes: Inbox | Workers/Queue | Detail, plus a reception
+//! input bar. Polls the daemon snapshot once a second and rebuilds
+//! only when it changed. Permission answers require an explicit
+//! button click (no keyboard shortcut, no voice) by design.
+
+use gtk4::glib;
+use gtk4::prelude::*;
+use libadwaita as adw;
+use libadwaita::prelude::*;
+use ryugu_client::{
+    AsyncClient, ClientError, Connection, ConnectionKind, ConnectionProfile, new_operation_id,
+};
+use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, sync_channel};
+use std::time::{Duration, Instant};
+
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_TIMEOUT: Duration = Duration::from_secs(15);
+const MUTATION_TIMEOUT: Duration = Duration::from_secs(20);
+const FRESH_FOR: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConnectionState {
+    Connecting,
+    Connected,
+    Stale,
+    Disconnected,
+}
+
+impl ConnectionState {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Connecting => "◌ Connecting",
+            Self::Connected => "● Connected",
+            Self::Stale => "◐ Stale",
+            Self::Disconnected => "○ Disconnected",
+        }
+    }
+}
+
+type Callback = Box<dyn FnOnce(Result<Value, ClientError>)>;
+type DiffMeta = Rc<RefCell<Option<(Option<String>, Option<String>)>>>;
+
+// ---- UI state --------------------------------------------------------
+
+#[derive(Default)]
+struct State {
+    snapshot: Value,
+    last_json: String,
+    selected_request: Option<String>,
+    selected_task: Option<String>,
+    selected_worker: Option<String>,
+    show_archive: bool,
+    rebuilding: bool,
+    editing_worker: Option<String>,
+    open_worker_popovers: usize,
+    manager_operation_id: Option<String>,
+    capture_inflight: HashSet<String>,
+    detail_log_attempt: Option<String>,
+    detail_log_text: Option<String>,
+    detail_log_loading: bool,
+}
+
+struct TerminalTab {
+    kind: &'static str, // task | block
+    id: String,
+    attempt_id: Option<String>,
+    label: gtk4::Label,
+    page: gtk4::Box,
+}
+
+struct Ui {
+    state: Rc<RefCell<State>>,
+    client: RefCell<AsyncClient>,
+    connection: RefCell<Option<Connection>>,
+    connection_rx: RefCell<Option<Receiver<Result<Connection, String>>>>,
+    profile: RefCell<ConnectionProfile>,
+    generation: RefCell<u64>,
+    connection_state: RefCell<ConnectionState>,
+    last_success: RefCell<Option<Instant>>,
+    last_success_clock: RefCell<Option<String>>,
+    last_error: RefCell<Option<String>>,
+    snapshot_inflight: RefCell<bool>,
+    callbacks: RefCell<HashMap<u64, Callback>>,
+    chat_list: gtk4::ListBox,
+    chat_scroll: gtk4::ScrolledWindow,
+    chat_entry: gtk4::Entry,
+    chat_send: gtk4::Button,
+    inbox_list: gtk4::ListBox,
+    schedules_list: gtk4::ListBox,
+    task_list: gtk4::ListBox,
+    detail: gtk4::Label,
+    connection_label: gtk4::Button,
+    status: gtk4::Label,
+    reconnect_btn: gtk4::Button,
+    local_btn: gtk4::Button,
+    allow_btn: gtk4::Button,
+    deny_btn: gtk4::Button,
+    answer_entry: gtk4::Entry,
+    send_btn: gtk4::Button,
+    schedules_pane: gtk4::Box,
+    notebook: gtk4::Notebook,
+    terminal_tabs: RefCell<Vec<TerminalTab>>,
+    queue_list: gtk4::ListBox,
+    wq_notebook: gtk4::Notebook,
+    workers_page: gtk4::Box,
+}
+
+const CSS: &str = r"
+/* Ryugu dark theme: neutral charcoal surfaces, one violet accent.
+   Chrome uses the system sans; monospace is reserved for content. */
+window { background-color: #101216; color: #d8dae0; }
+headerbar {
+    background-color: #101216; color: #d8dae0;
+    border-bottom: none; box-shadow: none;
+    min-height: 0; padding: 0;
+}
+headerbar button {
+    background-color: transparent; color: #aeb4c0;
+    border: none; box-shadow: none; outline: none;
+    min-height: 24px; min-width: 24px; padding: 2px 4px; margin: 0;
+}
+headerbar button:hover { background-color: #1d2027; color: #eceef2; }
+.pane { background-color: #12141a; }
+.pane-detail { background-color: #0f1116; }
+.pane-title {
+    color: #7f8694; font-size: 10px; font-weight: 600;
+    letter-spacing: 0.8px; font-family: sans-serif;
+}
+list { background-color: transparent; }
+row {
+    border-radius: 4px; margin: 0; padding: 0;
+    border-left: 2px solid transparent;
+    color: #d8dae0;
+}
+row:hover { background-color: #1a1d24; }
+row:selected {
+    background-color: rgba(139, 124, 246, 0.14);
+    border-left: 2px solid #8b7cf6;
+}
+row label { font-family: FONT_FAMILY; font-size: FONT_SIZEpx; }
+.detail { font-family: FONT_FAMILY; font-size: FONT_SIZEpx; color: #d8dae0; }
+entry {
+    background-color: #171a20; color: #e6e8ec;
+    border: 1px solid #2a2f39; border-radius: 4px; box-shadow: none;
+    min-height: 22px; padding: 2px 8px; font-family: sans-serif; font-size: 13px;
+}
+entry:focus-within {
+    border-color: #8b7cf6; outline: none;
+    box-shadow: inset 0 0 0 1px rgba(139, 124, 246, 0.55);
+}
+button {
+    background-color: #1b1e25; color: #c6cbd4;
+    border: 1px solid #2a2f39; border-radius: 4px; box-shadow: none;
+    min-height: 22px; padding: 2px 8px; font-family: sans-serif; font-size: 13px;
+}
+button:hover { background-color: #22262f; color: #eceef2; }
+button:disabled { color: #565d69; background-color: #14171d; }
+button.suggested-action {
+    background-color: #6d5bd0; color: #ffffff; border-color: #6d5bd0;
+}
+button.suggested-action:hover { background-color: #7a68d8; }
+button.allow-action {
+    background-color: #226552; color: #dcf5ec; border-color: #2b7a63;
+}
+button.allow-action:hover { background-color: #28755e; }
+button.destructive-action {
+    background-color: rgba(217, 92, 110, 0.12); color: #eda3ad;
+    border-color: rgba(217, 92, 110, 0.38);
+}
+button.destructive-action:hover { background-color: rgba(217, 92, 110, 0.2); }
+paned > separator { background-color: #22262f; min-width: 1px; }
+scrollbar { background-color: transparent; }
+scrollbar slider { background-color: #303642; border-radius: 4px; min-width: 5px; }
+.reception { background-color: #12141a; border-top: 1px solid #22262f; }
+.status-bar {
+    color: #7f8694; font-family: sans-serif; font-size: 11px;
+    background-color: #0f1116;
+}
+button.connection-status {
+    background-color: transparent; border: none; box-shadow: none;
+    color: #aeb4c0; font-size: 11px; padding: 0 4px;
+    min-height: 24px;
+}
+button.connection-status:hover { background-color: #1d2027; color: #eceef2; }
+button.status-action {
+    font-size: 11px; padding: 0 8px; min-height: 24px;
+}
+notebook { background-color: transparent; border: none; }
+notebook stack { background-color: #0f1116; border: none; }
+notebook header { background-color: transparent; border: none; }
+notebook tab {
+    background-color: transparent; color: #8a919e; border: none;
+    border-bottom: 2px solid transparent; border-radius: 4px 4px 0 0;
+    min-height: 22px; padding: 2px 8px; margin-right: 2px;
+    font-family: sans-serif; font-size: 13px;
+    box-shadow: none;
+}
+notebook tab:hover { background-color: #171a20; color: #c6cbd4; }
+notebook tab:checked {
+    background-color: #171a20; color: #eceef2;
+    border-bottom: 2px solid #8b7cf6;
+    box-shadow: inset 0 -2px #8b7cf6;
+}
+button.inline-action {
+    background-color: transparent; border: none; box-shadow: none;
+    padding: 0 4px; min-height: 24px; min-width: 24px; font-size: 11px;
+    color: #8a919e;
+}
+button.inline-action:hover { color: #eceef2; background-color: #1d2027; }
+button.worker-menu {
+    background-color: transparent; border: none; box-shadow: none;
+    padding: 0; min-height: 28px; min-width: 28px; font-size: 16px;
+    color: #8a919e;
+}
+button.worker-menu:hover { color: #eceef2; background-color: #1d2027; }
+button.menu-item {
+    background-color: transparent; border: none; box-shadow: none;
+    padding: 2px 8px; min-height: 28px; color: #d8dae0;
+}
+button.menu-item:hover { background-color: #22262f; color: #eceef2; }
+button.menu-item:disabled { background-color: transparent; color: #565d69; }
+popover contents {
+    background-color: #171a20; color: #d8dae0;
+    border: 1px solid #2a2f39; border-radius: 4px;
+}
+.diff-list row { margin: 0; padding: 1px 0; border-radius: 0; }
+.diff-list row.diff-file {
+    background-color: #181b21; margin-top: 8px; padding: 5px 0;
+}
+.diff-list row.diff-add { background-color: rgba(88, 196, 140, 0.07); }
+.diff-list row.diff-del { background-color: rgba(217, 92, 110, 0.07); }
+.diff-list row:selected { background-color: rgba(139, 124, 246, 0.18); }
+.diff-gutter {
+    color: #596170; font-family: FONT_FAMILY; font-size: 11px;
+}
+.diff-code { font-family: FONT_FAMILY; font-size: FONT_SIZEpx; }
+.diff-anchor { color: #a99bf8; font-family: FONT_FAMILY; font-size: 11px; }
+button.linklike {
+    background-color: transparent; border: none; box-shadow: none;
+    color: #7f8694; font-size: 11px; padding: 2px 4px; min-height: 24px;
+}
+button.tab-close {
+    background-color: transparent; border: none; box-shadow: none;
+    padding: 0 2px; min-height: 20px; min-width: 20px; font-size: 10px;
+    color: #7f8694;
+}
+button.tab-close:hover { color: #eceef2; background-color: transparent; }
+button.linklike:hover { color: #a99bf8; background-color: transparent; }
+spinbutton { background-color: #1b1e25; color: #c6cbd4; border-radius: 4px; min-height: 22px; padding: 2px 8px; }
+dropdown > button {
+    background-color: #171a20; color: #e6e8ec;
+    border: 1px solid #2a2f39; border-radius: 4px; box-shadow: none;
+    min-height: 22px; padding: 2px 8px; font-family: sans-serif; font-size: 13px;
+}
+dropdown > button:hover { background-color: #1d2027; color: #eceef2; }
+";
+
+#[derive(Clone)]
+struct AppSettings {
+    font_family: String,
+    font_size: u32,
+}
+
+fn settings_path() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    std::path::PathBuf::from(home).join(".config/ryugu/app.json")
+}
+
+fn load_settings() -> AppSettings {
+    let mut st = AppSettings {
+        font_family: "monospace".into(),
+        font_size: 13,
+    };
+    if let Ok(body) = std::fs::read_to_string(settings_path())
+        && let Ok(v) = serde_json::from_str::<Value>(&body)
+    {
+        if let Some(f) = v["font_family"].as_str() {
+            st.font_family = f.to_string();
+        }
+        if let Some(n) = v["font_size"].as_u64() {
+            st.font_size = u32::try_from(n).unwrap_or(u32::MAX).clamp(9, 24);
+        }
+    }
+    st
+}
+
+fn save_settings(st: &AppSettings) {
+    let path = settings_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(
+        path,
+        json!({"font_family": st.font_family, "font_size": st.font_size}).to_string(),
+    );
+}
+
+thread_local! {
+    static CSS_PROVIDER: std::cell::RefCell<Option<gtk4::CssProvider>> =
+        const { std::cell::RefCell::new(None) };
+    static SETTINGS: std::cell::RefCell<Option<AppSettings>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn apply_css(st: &AppSettings) {
+    let family = if st.font_family == "monospace" {
+        "\"JetBrains Mono\", \"Cascadia Code\", \"Fira Code\", \"DejaVu Sans Mono\", \"Noto Sans Mono\", monospace".to_string()
+    } else {
+        format!("\"{}\", monospace", st.font_family.replace('"', ""))
+    };
+    let css = CSS
+        .replace("FONT_FAMILY", &family)
+        .replace("FONT_SIZE", &st.font_size.to_string());
+    CSS_PROVIDER.with(|p| {
+        if let Some(provider) = p.borrow().as_ref() {
+            provider.load_from_string(&css);
+        }
+    });
+}
+
+fn load_css() {
+    let provider = gtk4::CssProvider::new();
+    let st = load_settings();
+    SETTINGS.with(|s| *s.borrow_mut() = Some(st.clone()));
+    CSS_PROVIDER.with(|p| *p.borrow_mut() = Some(provider.clone()));
+    apply_css(&st);
+    if let Some(display) = gtk4::gdk::Display::default() {
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+}
+
+fn main() {
+    let app = adw::Application::builder()
+        .application_id("dev.ryugu.Ryugu")
+        .build();
+    app.connect_activate(build_ui);
+    app.run();
+}
+
+fn pane(title: &str, child: &impl IsA<gtk4::Widget>) -> gtk4::Box {
+    let b = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let label = gtk4::Label::new(Some(title));
+    label.set_selectable(true);
+    label.set_halign(gtk4::Align::Start);
+    label.add_css_class("pane-title");
+    label.set_margin_start(8);
+    b.append(&label);
+    let scroll = gtk4::ScrolledWindow::new();
+    scroll.set_vexpand(true);
+    scroll.set_child(Some(child));
+    b.append(&scroll);
+    b.set_margin_start(8);
+    b.set_margin_end(8);
+    b.set_margin_top(8);
+    b.set_margin_bottom(8);
+    b.add_css_class("pane");
+    b
+}
+
+fn initial_profile() -> (ConnectionProfile, Option<String>) {
+    let mut args = std::env::args().skip(1);
+    let mut requested = std::env::var("RYUGU_PROFILE").ok();
+    let mut parse_error = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--local" => requested = Some("local".to_owned()),
+            "--profile" => match args.next() {
+                Some(name) => requested = Some(name),
+                None => parse_error = Some("--profile requires a profile name".to_owned()),
+            },
+            _ => {
+                if let Some(name) = arg.strip_prefix("--profile=") {
+                    requested = Some(name.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(error) = parse_error {
+        return (ConnectionProfile::local(), Some(error));
+    }
+    match requested.as_deref() {
+        None => (ConnectionProfile::local(), None),
+        Some(name) => match ConnectionProfile::load(name) {
+            Ok(profile) => (profile, None),
+            Err(error) => (
+                ConnectionProfile::local(),
+                Some(format!(
+                    "Could not load profile {name:?}: {error}. Choose a profile to connect."
+                )),
+            ),
+        },
+    }
+}
+
+fn now_clock() -> String {
+    glib::DateTime::now_local()
+        .and_then(|time| time.format("%H:%M:%S"))
+        .map_or_else(|_| "--:--:--".to_owned(), |text| text.to_string())
+}
+
+fn render_connection(ui: &Ui) {
+    let profile = ui.profile.borrow();
+    let state = *ui.connection_state.borrow();
+    let updated = ui.last_success_clock.borrow().clone();
+    let suffix = match (state, updated.as_deref()) {
+        (ConnectionState::Connected, Some(time)) => format!(" · updated {time}"),
+        (ConnectionState::Stale | ConnectionState::Disconnected, Some(time)) => {
+            format!(" · last updated {time}")
+        }
+        _ => String::new(),
+    };
+    ui.connection_label
+        .set_label(&format!("{} {}{suffix}", profile.label(), state.label()));
+    let tooltip = ui.last_error.borrow().clone().map_or_else(
+        || "Connection profile".to_owned(),
+        |error| format!("Connection profile\n{error}"),
+    );
+    ui.connection_label.set_tooltip_text(Some(&tooltip));
+    let show_actions = state == ConnectionState::Disconnected;
+    ui.reconnect_btn.set_visible(show_actions);
+    ui.local_btn
+        .set_visible(show_actions && profile.kind == ConnectionKind::Remote);
+    let can_mutate = can_mutate(ui);
+    ui.chat_send.set_sensitive(can_mutate);
+    if !can_mutate {
+        ui.send_btn.set_sensitive(false);
+    }
+    if !can_mutate {
+        ui.allow_btn.set_sensitive(false);
+        ui.deny_btn.set_sensitive(false);
+    }
+}
+
+fn can_mutate(ui: &Ui) -> bool {
+    *ui.connection_state.borrow() == ConnectionState::Connected
+        && ui
+            .last_success
+            .borrow()
+            .is_some_and(|time| time.elapsed() <= FRESH_FOR)
+}
+
+fn set_connection_state(ui: &Ui, state: ConnectionState, error: Option<String>) {
+    *ui.connection_state.borrow_mut() = state;
+    if error.is_some() {
+        *ui.last_error.borrow_mut() = error;
+    }
+    render_connection(ui);
+}
+
+fn mark_connected(ui: &Ui) {
+    *ui.last_success.borrow_mut() = Some(Instant::now());
+    *ui.last_success_clock.borrow_mut() = Some(now_clock());
+    *ui.last_error.borrow_mut() = None;
+    set_connection_state(ui, ConnectionState::Connected, None);
+}
+
+fn mark_request_error(ui: &Ui, error: &ClientError) {
+    if !error.is_transport() {
+        return;
+    }
+    let tunnel_dead = ui
+        .connection
+        .borrow_mut()
+        .as_mut()
+        .is_some_and(|connection| !connection.is_alive());
+    let long_stale = ui
+        .last_success
+        .borrow()
+        .is_none_or(|time| time.elapsed() > Duration::from_secs(15));
+    let state = if tunnel_dead || long_stale {
+        ConnectionState::Disconnected
+    } else {
+        ConnectionState::Stale
+    };
+    set_connection_state(ui, state, Some(error.to_string()));
+}
+
+fn is_mutation(method: &str) -> bool {
+    !matches!(
+        method,
+        "hello"
+            | "ping"
+            | "snapshot"
+            | "worker_diff"
+            | "handoff_info"
+            | "list_rex_sessions"
+            | "capture_block"
+            | "capture_worker"
+            | "attempt_log_tail"
+            | "inbox_answer_status"
+            | "operation_status"
+            | "events_since"
+            | "list_schedules"
+    )
+}
+
+fn call_async(
+    ui: &Rc<Ui>,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+    callback: impl FnOnce(Result<Value, ClientError>) + 'static,
+) {
+    if is_mutation(method) && !can_mutate(ui) {
+        set_status(ui, "Disconnected or stale; reconnect before making changes");
+        callback(Err(ClientError::Disconnected));
+        return;
+    }
+    let endpoint = ui.connection.borrow().as_ref().map(Connection::endpoint);
+    let Some(endpoint) = endpoint else {
+        callback(Err(ClientError::Disconnected));
+        return;
+    };
+    let generation = *ui.generation.borrow();
+    match ui
+        .client
+        .borrow_mut()
+        .submit(endpoint, generation, method, params, timeout)
+    {
+        Ok(id) => {
+            ui.callbacks.borrow_mut().insert(id, Box::new(callback));
+        }
+        Err(error) => callback(Err(error)),
+    }
+}
+
+fn poll_client(ui: &Rc<Ui>) {
+    poll_connection(ui);
+    let responses = ui.client.borrow().drain();
+    for response in responses {
+        if response.generation != *ui.generation.borrow() {
+            continue;
+        }
+        let callback = ui.callbacks.borrow_mut().remove(&response.id);
+        if let Some(callback) = callback {
+            callback(response.result);
+        }
+    }
+    if *ui.connection_state.borrow() == ConnectionState::Connected && !can_mutate(ui) {
+        set_connection_state(
+            ui,
+            ConnectionState::Stale,
+            Some("snapshot is stale".to_owned()),
+        );
+    } else {
+        render_connection(ui);
+    }
+}
+
+fn start_connection(ui: &Rc<Ui>) {
+    *ui.generation.borrow_mut() += 1;
+    ui.callbacks.borrow_mut().clear();
+    *ui.snapshot_inflight.borrow_mut() = false;
+    *ui.connection.borrow_mut() = None;
+    set_connection_state(ui, ConnectionState::Connecting, None);
+    let profile = ui.profile.borrow().clone();
+    let (sender, receiver) = sync_channel(1);
+    *ui.connection_rx.borrow_mut() = Some(receiver);
+    std::thread::spawn(move || {
+        let result = Connection::open(profile).map_err(|error| error.to_string());
+        let _ = sender.send(result);
+    });
+}
+
+fn poll_connection(ui: &Rc<Ui>) {
+    let result = ui
+        .connection_rx
+        .borrow()
+        .as_ref()
+        .and_then(|receiver| receiver.try_recv().ok());
+    let Some(result) = result else {
+        return;
+    };
+    *ui.connection_rx.borrow_mut() = None;
+    match result {
+        Ok(connection) => {
+            *ui.connection.borrow_mut() = Some(connection);
+            *ui.last_error.borrow_mut() = None;
+            refresh(ui, None);
+        }
+        Err(error) => {
+            set_status(ui, &error);
+            set_connection_state(ui, ConnectionState::Disconnected, Some(error));
+        }
+    }
+}
+
+fn clear_connection_view(ui: &Rc<Ui>) {
+    *ui.state.borrow_mut() = State::default();
+    clear_list(&ui.chat_list);
+    clear_list(&ui.inbox_list);
+    clear_list(&ui.schedules_list);
+    clear_list(&ui.task_list);
+    clear_list(&ui.queue_list);
+    ui.detail.set_text("Select an item");
+    ui.chat_entry.set_text("");
+    ui.answer_entry.set_text("");
+    ui.terminal_tabs.borrow_mut().clear();
+    while ui.notebook.n_pages() > 1 {
+        ui.notebook.remove_page(Some(1));
+    }
+    ui.notebook.set_current_page(Some(0));
+    *ui.last_success.borrow_mut() = None;
+    *ui.last_success_clock.borrow_mut() = None;
+}
+
+fn switch_profile(ui: &Rc<Ui>, profile: ConnectionProfile) {
+    *ui.profile.borrow_mut() = profile;
+    clear_connection_view(ui);
+    start_connection(ui);
+}
+
+fn show_connection_popover(ui: &Rc<Ui>, anchor: &gtk4::Button) {
+    let popover = gtk4::Popover::new();
+    popover.set_parent(anchor);
+    popover.connect_closed(gtk4::prelude::WidgetExt::unparent);
+    let content = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    content.set_margin_start(4);
+    content.set_margin_end(4);
+    content.set_margin_top(4);
+    content.set_margin_bottom(4);
+    content.set_width_request(240);
+    let current = ui.profile.borrow().name.clone();
+    for profile in ConnectionProfile::list() {
+        let marker = if profile.name == current {
+            "● "
+        } else {
+            "○ "
+        };
+        let button = gtk4::Button::with_label(&format!("{marker}{}", profile.label()));
+        button.add_css_class("menu-item");
+        button.set_height_request(28);
+        if let Some(child) = button.child()
+            && let Ok(label) = child.downcast::<gtk4::Label>()
+        {
+            label.set_xalign(0.0);
+        }
+        content.append(&button);
+        let ui2 = Rc::clone(ui);
+        let popover2 = popover.clone();
+        button.connect_clicked(move |_| {
+            popover2.popdown();
+            switch_profile(&ui2, profile.clone());
+        });
+    }
+    content.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+    let reconnect = gtk4::Button::with_label("↻ Reconnect");
+    reconnect.add_css_class("menu-item");
+    reconnect.set_height_request(28);
+    content.append(&reconnect);
+    let ui2 = Rc::clone(ui);
+    let popover2 = popover.clone();
+    reconnect.connect_clicked(move |_| {
+        popover2.popdown();
+        start_connection(&ui2);
+    });
+    popover.set_child(Some(&content));
+    popover.popup();
+}
+
+fn build_ui(app: &adw::Application) {
+    adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
+    load_css();
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("Ryugu")
+        .default_width(1360)
+        .default_height(800)
+        .build();
+
+    // Slim title bar only for window drag / controls; worker
+    // controls live in the Workers pane.
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(&gtk4::Label::new(None)));
+    header.add_css_class("flat");
+    let settings_btn = gtk4::Button::with_label("⚙");
+    settings_btn.set_tooltip_text(Some("Settings"));
+    header.pack_end(&settings_btn);
+    {
+        let window2 = window.clone();
+        settings_btn.connect_clicked(move |_| open_settings(&window2));
+    }
+
+    // Reception chat pane
+    let chat_list = gtk4::ListBox::new();
+    chat_list.set_selection_mode(gtk4::SelectionMode::None);
+    let chat_scroll = gtk4::ScrolledWindow::new();
+    chat_scroll.set_vexpand(true);
+    chat_scroll.set_child(Some(&chat_list));
+    let chat_entry = gtk4::Entry::new();
+    chat_entry.set_placeholder_text(Some("Ask manager…"));
+    chat_entry.set_hexpand(true);
+    chat_entry.set_height_request(28);
+    let chat_send = gtk4::Button::with_label("➤");
+    chat_send.add_css_class("suggested-action");
+    chat_send.set_height_request(28);
+    chat_send.set_width_request(28);
+    let chat_input_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    chat_input_row.append(&chat_entry);
+    chat_input_row.append(&chat_send);
+    let chat_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let chat_title = gtk4::Label::new(Some("MANAGER"));
+    chat_title.set_halign(gtk4::Align::Start);
+    chat_title.set_selectable(true);
+    chat_title.add_css_class("pane-title");
+    chat_title.set_margin_start(8);
+    chat_pane.append(&chat_title);
+    chat_pane.append(&chat_scroll);
+    chat_pane.append(&chat_input_row);
+    chat_pane.set_margin_start(8);
+    chat_pane.set_margin_end(8);
+    chat_pane.set_margin_top(8);
+    chat_pane.set_margin_bottom(8);
+    chat_pane.add_css_class("pane");
+
+    // Panes
+    let inbox_list = gtk4::ListBox::new();
+    inbox_list.set_selection_mode(gtk4::SelectionMode::Single);
+    let schedules_list = gtk4::ListBox::new();
+    schedules_list.set_selection_mode(gtk4::SelectionMode::None);
+    let queue_list = gtk4::ListBox::new();
+    queue_list.set_selection_mode(gtk4::SelectionMode::Single);
+    let task_list = gtk4::ListBox::new();
+    task_list.set_selection_mode(gtk4::SelectionMode::Single);
+
+    let detail = gtk4::Label::new(Some("Select an item"));
+    detail.set_wrap(true);
+    detail.set_xalign(0.0);
+    detail.set_yalign(0.0);
+    detail.set_selectable(true);
+    detail.set_use_markup(true);
+    detail.add_css_class("detail");
+    detail.set_margin_start(8);
+    detail.set_margin_end(8);
+    detail.set_margin_top(8);
+
+    let allow_btn = gtk4::Button::with_label("✓ Allow");
+    allow_btn.set_height_request(28);
+    allow_btn.set_width_request(96);
+    allow_btn.set_sensitive(false);
+    let deny_btn = gtk4::Button::with_label("✕ Deny");
+    deny_btn.set_height_request(28);
+    deny_btn.set_width_request(96);
+    deny_btn.set_sensitive(false);
+    let answer_entry = gtk4::Entry::new();
+    answer_entry.set_placeholder_text(Some("Answer…"));
+    answer_entry.set_hexpand(true);
+    answer_entry.set_height_request(28);
+    let send_btn = gtk4::Button::with_label("➤ Send");
+    send_btn.set_height_request(28);
+    send_btn.set_width_request(80);
+
+    let answer_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    answer_row.append(&allow_btn);
+    answer_row.append(&deny_btn);
+    answer_row.append(&answer_entry);
+    answer_row.append(&send_btn);
+
+    let detail_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let detail_scroll = gtk4::ScrolledWindow::new();
+    detail_scroll.set_vexpand(true);
+    detail_scroll.set_child(Some(&detail));
+    detail_box.append(&detail_scroll);
+    detail_box.append(&answer_row);
+    let notebook = gtk4::Notebook::new();
+    notebook.set_vexpand(true);
+    notebook.append_page(&detail_box, Some(&gtk4::Label::new(Some("DETAIL"))));
+    let add_tab_btn = gtk4::Button::with_label("＋");
+    add_tab_btn.add_css_class("inline-action");
+    add_tab_btn.set_height_request(28);
+    add_tab_btn.set_width_request(28);
+    add_tab_btn.set_tooltip_text(Some("Add terminal tab for selected task"));
+    let diff_btn = gtk4::Button::with_label("±");
+    diff_btn.add_css_class("inline-action");
+    diff_btn.set_height_request(28);
+    diff_btn.set_width_request(28);
+    diff_btn.set_tooltip_text(Some("Add diff tab for selected worker"));
+    let sidecar_btn = gtk4::Button::with_label("▦");
+    sidecar_btn.add_css_class("inline-action");
+    sidecar_btn.set_height_request(28);
+    sidecar_btn.set_width_request(28);
+    sidecar_btn.set_tooltip_text(Some("Sidecar blocks in selected worker session"));
+    let tab_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    let adopt_btn = gtk4::Button::with_label("⇲");
+    adopt_btn.add_css_class("inline-action");
+    adopt_btn.set_height_request(28);
+    adopt_btn.set_width_request(28);
+    adopt_btn.set_tooltip_text(Some("Adopt an existing Rex session"));
+    let handoff_btn = gtk4::Button::with_label("📱");
+    handoff_btn.add_css_class("inline-action");
+    handoff_btn.set_height_request(28);
+    handoff_btn.set_width_request(28);
+    handoff_btn.set_tooltip_text(Some("Continue selected worker on another device"));
+    tab_actions.append(&diff_btn);
+    tab_actions.append(&handoff_btn);
+    tab_actions.append(&adopt_btn);
+    tab_actions.append(&sidecar_btn);
+    tab_actions.append(&add_tab_btn);
+    notebook.set_action_widget(&tab_actions, gtk4::PackType::End);
+    let detail_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    detail_pane.append(&notebook);
+    detail_pane.set_margin_start(8);
+    detail_pane.set_margin_end(8);
+    detail_pane.set_margin_top(8);
+    detail_pane.set_margin_bottom(8);
+    detail_pane.add_css_class("pane");
+    detail_pane.add_css_class("pane-detail");
+
+    // Middle column: workers on top, inbox below.
+    let middle = gtk4::Paned::new(gtk4::Orientation::Vertical);
+    let wq_holder: std::cell::RefCell<Option<gtk4::Notebook>> = std::cell::RefCell::new(None);
+    let workers_page_holder: std::cell::RefCell<Option<gtk4::Box>> = std::cell::RefCell::new(None);
+    let archive_check_holder: std::cell::RefCell<Option<gtk4::CheckButton>> =
+        std::cell::RefCell::new(None);
+    let workers_pane = {
+        let b = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        let scroll = gtk4::ScrolledWindow::new();
+        scroll.set_vexpand(true);
+        scroll.set_child(Some(&task_list));
+        let queue_scroll = gtk4::ScrolledWindow::new();
+        queue_scroll.set_vexpand(true);
+        queue_scroll.set_child(Some(&queue_list));
+        let wq_notebook = gtk4::Notebook::new();
+        wq_notebook.set_vexpand(true);
+        let workers_page = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        workers_page.append(&scroll);
+        workers_page_holder.replace(Some(workers_page.clone()));
+        wq_holder.replace(Some(wq_notebook.clone()));
+        wq_notebook.append_page(&workers_page, Some(&gtk4::Label::new(Some("WORKERS"))));
+        let queue_page = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        let archive_check = gtk4::CheckButton::with_label("show archive");
+        archive_check_holder.replace(Some(archive_check.clone()));
+        queue_page.append(&archive_check);
+        queue_page.append(&queue_scroll);
+        wq_notebook.append_page(&queue_page, Some(&gtk4::Label::new(Some("QUEUE"))));
+        b.append(&wq_notebook);
+        b.set_margin_start(8);
+        b.set_margin_end(8);
+        b.set_margin_top(8);
+        b.set_margin_bottom(8);
+        b.add_css_class("pane");
+        b
+    };
+    middle.set_start_child(Some(&workers_pane));
+    let middle_bottom = gtk4::Paned::new(gtk4::Orientation::Vertical);
+    let inbox_pane = pane("INBOX", &inbox_list);
+    let schedules_pane = pane("SCHEDULES", &schedules_list);
+    schedules_pane.set_visible(false);
+    middle_bottom.set_start_child(Some(&inbox_pane));
+    middle_bottom.set_end_child(Some(&schedules_pane));
+    middle_bottom.set_position(210);
+    middle.set_end_child(Some(&middle_bottom));
+    middle.set_position(400);
+    let inner_paned = gtk4::Paned::new(gtk4::Orientation::Horizontal);
+    inner_paned.set_start_child(Some(&middle));
+    inner_paned.set_end_child(Some(&detail_pane));
+    inner_paned.set_position(360);
+    let root_paned = gtk4::Paned::new(gtk4::Orientation::Horizontal);
+    root_paned.set_start_child(Some(&chat_pane));
+    root_paned.set_end_child(Some(&inner_paned));
+    root_paned.set_position(340);
+    root_paned.set_vexpand(true);
+
+    // Connection state shares the existing one-line status bar; it must not
+    // add a banner or change the main panes' height when state changes.
+    let connection_label = gtk4::Button::with_label("⌂ Local ◌ Connecting");
+    connection_label.add_css_class("connection-status");
+    connection_label.set_height_request(24);
+    connection_label.set_tooltip_text(Some("Connection profile"));
+    let status = gtk4::Label::new(Some(""));
+    status.set_selectable(true);
+    status.set_halign(gtk4::Align::Start);
+    status.set_hexpand(true);
+    status.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    status.add_css_class("status-bar");
+    let reconnect_btn = gtk4::Button::with_label("↻ Reconnect");
+    reconnect_btn.add_css_class("status-action");
+    reconnect_btn.set_height_request(24);
+    reconnect_btn.set_visible(false);
+    let local_btn = gtk4::Button::with_label("⌂ Local");
+    local_btn.add_css_class("status-action");
+    local_btn.set_height_request(24);
+    local_btn.set_visible(false);
+    let status_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    status_row.set_height_request(28);
+    status_row.set_margin_start(12);
+    status_row.set_margin_end(8);
+    status_row.set_margin_top(2);
+    status_row.set_margin_bottom(2);
+    status_row.add_css_class("status-bar");
+    status_row.append(&connection_label);
+    status_row.append(&status);
+    status_row.append(&reconnect_btn);
+    status_row.append(&local_btn);
+
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    root.append(&header);
+    root.append(&root_paned);
+    root.append(&status_row);
+    window.set_content(Some(&root));
+
+    let (initial_profile, initial_profile_error) = initial_profile();
+    let ui = Rc::new(Ui {
+        state: Rc::new(RefCell::new(State::default())),
+        client: RefCell::new(AsyncClient::new()),
+        connection: RefCell::new(None),
+        connection_rx: RefCell::new(None),
+        profile: RefCell::new(initial_profile),
+        generation: RefCell::new(0),
+        connection_state: RefCell::new(ConnectionState::Connecting),
+        last_success: RefCell::new(None),
+        last_success_clock: RefCell::new(None),
+        last_error: RefCell::new(None),
+        snapshot_inflight: RefCell::new(false),
+        callbacks: RefCell::new(HashMap::new()),
+        chat_list,
+        chat_scroll,
+        chat_entry: chat_entry.clone(),
+        chat_send: chat_send.clone(),
+        inbox_list,
+        schedules_list,
+        task_list,
+        detail,
+        connection_label,
+        status,
+        reconnect_btn,
+        local_btn,
+        allow_btn,
+        deny_btn,
+        answer_entry,
+        send_btn,
+        schedules_pane: schedules_pane.clone(),
+        notebook: notebook.clone(),
+        terminal_tabs: RefCell::new(Vec::new()),
+        queue_list,
+        wq_notebook: wq_holder.borrow().clone().unwrap(),
+        workers_page: workers_page_holder.borrow().clone().unwrap(),
+    });
+
+    // Selection handlers
+    {
+        let ui2 = Rc::clone(&ui);
+        ui.inbox_list.connect_row_selected(move |_, row| {
+            if ui2.state.borrow().rebuilding {
+                return;
+            }
+            let id = row.map(|r| r.widget_name().to_string());
+            ui2.state.borrow_mut().selected_request = id;
+            update_detail(&ui2);
+        });
+    }
+    {
+        let ui2 = Rc::clone(&ui);
+        ui.task_list.connect_row_selected(move |_, row| {
+            if ui2.state.borrow().rebuilding {
+                return;
+            }
+            let id = row.map(|r| r.widget_name().to_string());
+            let latest = id.as_ref().and_then(|wid| {
+                ui2.state.borrow().snapshot["workers"]
+                    .as_array()
+                    .and_then(|ws| {
+                        ws.iter()
+                            .find(|w| w["worker_id"] == wid.as_str())
+                            .and_then(|w| {
+                                w["latest_task_id"]
+                                    .as_str()
+                                    .map(std::string::ToString::to_string)
+                            })
+                    })
+            });
+            {
+                let mut st = ui2.state.borrow_mut();
+                st.selected_worker = id;
+                st.selected_task = latest;
+            }
+            update_detail(&ui2);
+        });
+    }
+
+    {
+        let ui2 = Rc::clone(&ui);
+        ui.queue_list.connect_row_selected(move |_, row| {
+            if ui2.state.borrow().rebuilding {
+                return;
+            }
+            let task_id = row.map(|r| r.widget_name().to_string());
+            let worker_id = task_id.as_ref().and_then(|tid| {
+                let st = ui2.state.borrow();
+                let tasks = if st.show_archive {
+                    &st.snapshot["archived_tasks"]
+                } else {
+                    &st.snapshot["tasks"]
+                };
+                tasks
+                    .as_array()
+                    .and_then(|items| items.iter().find(|t| t["task_id"] == tid.as_str()))
+                    .and_then(|t| t["worker_id"].as_str().map(str::to_string))
+            });
+            {
+                let mut st = ui2.state.borrow_mut();
+                st.selected_task = task_id;
+                st.selected_worker = worker_id;
+            }
+            update_detail(&ui2);
+        });
+    }
+
+    // Actions
+    for (btn, decision) in [(&ui.allow_btn, "allow"), (&ui.deny_btn, "deny")] {
+        let ui2 = Rc::clone(&ui);
+        let decision = decision.to_string();
+        btn.connect_clicked(move |_| {
+            answer_selected(&ui2, &json!({"decision": decision}));
+        });
+    }
+    {
+        let ui2 = Rc::clone(&ui);
+        ui.send_btn.connect_clicked(move |_| {
+            let text = ui2.answer_entry.text().to_string();
+            if text.trim().is_empty() {
+                set_status(&ui2, "Answer is empty");
+                return;
+            }
+            answer_selected(&ui2, &json!({"text": text}));
+            ui2.answer_entry.set_text("");
+        });
+    }
+    {
+        let ui2 = Rc::clone(&ui);
+        diff_btn.connect_clicked(move |_| {
+            let (worker_id, name) = {
+                let st = ui2.state.borrow();
+                let wid = st.selected_worker.clone();
+                let name = wid.as_ref().and_then(|id| {
+                    st.snapshot["workers"].as_array().and_then(|ws| {
+                        ws.iter()
+                            .find(|w| w["worker_id"] == id.as_str())
+                            .and_then(|w| w["title"].as_str().map(std::string::ToString::to_string))
+                    })
+                });
+                (wid, name)
+            };
+            match worker_id {
+                Some(id) => add_diff_tab(&ui2, &id, name.as_deref().unwrap_or("worker")),
+                None => set_status(&ui2, "Select a worker first"),
+            }
+        });
+    }
+    {
+        let ui2 = Rc::clone(&ui);
+        add_tab_btn.connect_clicked(move |_| {
+            let (task_id, title) = {
+                let st = ui2.state.borrow();
+                let task_id = st.selected_task.clone();
+                let title = task_id.as_ref().and_then(|id| {
+                    st.snapshot["tasks"].as_array().and_then(|tasks| {
+                        tasks
+                            .iter()
+                            .find(|t| t["task_id"] == id.as_str())
+                            .and_then(|t| t["title"].as_str().map(std::string::ToString::to_string))
+                    })
+                });
+                (task_id, title)
+            };
+            match task_id {
+                Some(id) => add_terminal_tab(&ui2, &id, title.as_deref().unwrap_or("worker")),
+                None => set_status(&ui2, "Select a task first"),
+            }
+        });
+    }
+    {
+        let ui2 = Rc::clone(&ui);
+        let btn = sidecar_btn.clone();
+        sidecar_btn.connect_clicked(move |_| {
+            show_sidecar_popover(&ui2, &btn, None);
+        });
+    }
+    {
+        let ui2 = Rc::clone(&ui);
+        let btn = handoff_btn.clone();
+        handoff_btn.connect_clicked(move |_| {
+            show_handoff_popover(&ui2, &btn, None);
+        });
+    }
+    {
+        let ui2 = Rc::clone(&ui);
+        let btn = adopt_btn.clone();
+        adopt_btn.connect_clicked(move |_| {
+            show_adopt_popover(&ui2, &btn);
+        });
+    }
+    {
+        let ui2 = Rc::clone(&ui);
+        archive_check_holder
+            .borrow()
+            .clone()
+            .unwrap()
+            .connect_toggled(move |check| {
+                ui2.state.borrow_mut().show_archive = check.is_active();
+                force_refresh(&ui2);
+            });
+    }
+    {
+        let ui2 = Rc::clone(&ui);
+        let entry = chat_entry.clone();
+        let send = move || {
+            let text = entry.text().to_string();
+            if text.trim().is_empty() {
+                return;
+            }
+            let operation_id = {
+                let mut state = ui2.state.borrow_mut();
+                state
+                    .manager_operation_id
+                    .get_or_insert_with(new_operation_id)
+                    .clone()
+            };
+            let ui3 = Rc::clone(&ui2);
+            let entry2 = entry.clone();
+            call_async(
+                &ui2,
+                "reception_send",
+                json!({"body": text, "operation_id": operation_id}),
+                MUTATION_TIMEOUT,
+                move |result| match result {
+                    Ok(_) => {
+                        ui3.state.borrow_mut().manager_operation_id = None;
+                        entry2.set_text("");
+                        force_refresh(&ui3);
+                    }
+                    Err(error) => {
+                        mark_request_error(&ui3, &error);
+                        if error.is_transport() {
+                            set_status(
+                                &ui3,
+                                "Manager send result unknown; retry will reuse the same operation",
+                            );
+                        } else {
+                            if error.code() == Some("operation_conflict") {
+                                ui3.state.borrow_mut().manager_operation_id = None;
+                            }
+                            set_status(&ui3, &error.to_string());
+                        }
+                    }
+                },
+            );
+        };
+        let send2 = send.clone();
+        chat_send.connect_clicked(move |_| send2());
+        chat_entry.connect_activate(move |_| send());
+    }
+    {
+        let ui2 = Rc::clone(&ui);
+        let anchor = ui.connection_label.clone();
+        ui.connection_label.connect_clicked(move |_| {
+            show_connection_popover(&ui2, &anchor);
+        });
+    }
+    {
+        let ui2 = Rc::clone(&ui);
+        ui.reconnect_btn.connect_clicked(move |_| {
+            start_connection(&ui2);
+        });
+    }
+    {
+        let ui2 = Rc::clone(&ui);
+        ui.local_btn.connect_clicked(move |_| {
+            switch_profile(&ui2, ConnectionProfile::local());
+        });
+    }
+
+    render_connection(&ui);
+    if let Some(error) = initial_profile_error {
+        set_status(&ui, &error);
+        set_connection_state(&ui, ConnectionState::Disconnected, Some(error));
+    } else {
+        start_connection(&ui);
+    }
+    {
+        let ui2 = Rc::clone(&ui);
+        glib::timeout_add_local(Duration::from_millis(50), move || {
+            poll_client(&ui2);
+            glib::ControlFlow::Continue
+        });
+    }
+    {
+        let ui2 = Rc::clone(&ui);
+        glib::timeout_add_local(Duration::from_secs(1), move || {
+            refresh(&ui2, None);
+            glib::ControlFlow::Continue
+        });
+    }
+    window.present();
+}
+
+fn set_status(ui: &Ui, msg: &str) {
+    ui.status.set_text(msg);
+}
+
+fn force_refresh(ui: &Rc<Ui>) {
+    ui.state.borrow_mut().last_json.clear();
+    refresh(ui, None);
+}
+
+fn answer_selected(ui: &Rc<Ui>, answer: &Value) {
+    let (request_id, revision) = {
+        let st = ui.state.borrow();
+        let Some(req) = st.selected_request.clone() else {
+            set_status(ui, "No inbox item selected");
+            return;
+        };
+        let revision = st.snapshot["inbox"]
+            .as_array()
+            .and_then(|items| items.iter().find(|i| i["request_id"] == req.as_str()))
+            .and_then(|i| i["revision"].as_i64())
+            .unwrap_or(0);
+        (req, revision)
+    };
+    let ui2 = Rc::clone(ui);
+    call_async(
+        ui,
+        "answer_inbox",
+        json!({"request_id": request_id, "expected_revision": revision, "answer": answer}),
+        MUTATION_TIMEOUT,
+        move |result| match result {
+            Ok(_) => {
+                ui2.state.borrow_mut().selected_request = None;
+                force_refresh(&ui2);
+            }
+            Err(error) => {
+                mark_request_error(&ui2, &error);
+                if error.is_transport() {
+                    set_status(&ui2, "Answer result unknown; refreshing before any retry");
+                    force_refresh(&ui2);
+                } else {
+                    set_status(&ui2, &format!("Could not answer: {error}"));
+                }
+            }
+        },
+    );
+}
+
+fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
+    if ui.connection.borrow().is_none() || *ui.snapshot_inflight.borrow() {
+        return;
+    }
+    *ui.snapshot_inflight.borrow_mut() = true;
+    let ui2 = Rc::clone(ui);
+    call_async(ui, "snapshot", json!({}), SNAPSHOT_TIMEOUT, move |result| {
+        *ui2.snapshot_inflight.borrow_mut() = false;
+        let snap = match result {
+            Ok(snap) => snap,
+            Err(error) => {
+                mark_request_error(&ui2, &error);
+                set_status(&ui2, &error.to_string());
+                return;
+            }
+        };
+        mark_connected(&ui2);
+        let text = snap.to_string();
+        {
+            let mut st = ui2.state.borrow_mut();
+            if st.last_json == text {
+                drop(st);
+                update_terminal_tabs(&ui2);
+                return;
+            }
+            st.last_json = text;
+            st.snapshot = snap.clone();
+        }
+        ui2.wq_notebook.set_tab_label_text(
+            &ui2.workers_page,
+            &format!(
+                "WORKERS ({}/{})",
+                snap["reserved_slots"].as_i64().unwrap_or(0),
+                snap["worker_limit"].as_i64().unwrap_or(0)
+            ),
+        );
+        if ui2.state.borrow().editing_worker.is_none()
+            && ui2.state.borrow().open_worker_popovers == 0
+        {
+            rebuild_lists(&ui2, &snap);
+        }
+        update_detail(&ui2);
+        update_terminal_tabs(&ui2);
+        let unknown = snap["unknown_attempts"].as_u64().unwrap_or(0);
+        let busy = if snap["reception_busy"] == true {
+            " · manager thinking…"
+        } else {
+            ""
+        };
+        let unknown_text = if unknown > 0 {
+            format!(" · ⚠ {unknown} unknown attempt(s), dispatch paused")
+        } else {
+            String::new()
+        };
+        set_status(
+            &ui2,
+            &format!(
+                "workers {}/{} reserved{busy}{unknown_text}",
+                snap["reserved_slots"], snap["worker_limit"]
+            ),
+        );
+    });
+}
+
+fn clear_list(list: &gtk4::ListBox) {
+    while let Some(row) = list.row_at_index(0) {
+        list.remove(&row);
+    }
+}
+
+fn esc(text: &str) -> String {
+    glib::markup_escape_text(text).to_string()
+}
+
+fn status_emoji(status: &str, agent_state: &str) -> &'static str {
+    match status {
+        "done" => "✅",
+        "failed" => "❌",
+        "cancelled" => "🚫",
+        "held" => "⏸️",
+        "needs_attention" => "⚠️",
+        "cancelling" => "🛑",
+        "active" => match agent_state {
+            "waiting_permission" => "🔐",
+            "waiting_question" => "❓",
+            "idle" => "💤",
+            _ => "⚙️",
+        },
+        _ => "⏳", // queued
+    }
+}
+
+fn clipped_lines(markup: &str, max_lines: i32) -> gtk4::Box {
+    // One label per line: Pango ellipsizes each paragraph separately,
+    // so a single multi-line label cannot enforce a fixed row height.
+    let lines = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    for line in markup
+        .lines()
+        .take(usize::try_from(max_lines.max(1)).unwrap_or(1))
+    {
+        let label = gtk4::Label::new(None);
+        label.set_markup(line);
+        label.set_selectable(true);
+        label.set_xalign(0.0);
+        label.set_wrap(false);
+        label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        label.set_hexpand(true);
+        lines.append(&label);
+    }
+    lines.set_margin_start(8);
+    lines.set_margin_end(8);
+    lines.set_margin_top(5);
+    lines.set_margin_bottom(5);
+    lines
+}
+
+fn add_row(list: &gtk4::ListBox, id: &str, markup: &str, max_lines: i32) {
+    let row = gtk4::ListBoxRow::new();
+    row.set_widget_name(id);
+    if max_lines > 0 {
+        row.set_child(Some(&clipped_lines(markup, max_lines)));
+    } else {
+        let label = gtk4::Label::new(None);
+        label.set_markup(markup);
+        label.set_selectable(true);
+        label.set_xalign(0.0);
+        label.set_wrap(true);
+        label.set_margin_start(8);
+        label.set_margin_end(8);
+        label.set_margin_top(5);
+        label.set_margin_bottom(5);
+        row.set_child(Some(&label));
+    }
+    // Selectable label text would otherwise swallow the row click;
+    // select the row on press (capture phase), text drag still works.
+    let gesture = gtk4::GestureClick::new();
+    gesture.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    {
+        let list = list.clone();
+        let row2 = row.clone();
+        gesture.connect_pressed(move |_, _, _, _| {
+            list.select_row(Some(&row2));
+        });
+    }
+    row.add_controller(gesture);
+    list.append(&row);
+}
+
+fn track_worker_popover(ui: &Rc<Ui>, popover: &gtk4::Popover) {
+    ui.state.borrow_mut().open_worker_popovers += 1;
+    let state = Rc::clone(&ui.state);
+    popover.connect_closed(move |popover| {
+        popover.unparent();
+        let mut st = state.borrow_mut();
+        st.open_worker_popovers = st.open_worker_popovers.saturating_sub(1);
+        // The worker list was not rebuilt while this popover was
+        // anchored to a row; resync on the next poll.
+        st.last_json.clear();
+    });
+}
+
+fn add_worker_row(ui: &Rc<Ui>, worker: &Value, markup: &str) {
+    let worker_id = worker["worker_id"].as_str().unwrap_or("");
+    let title = worker["title"].as_str().unwrap_or("");
+    let latest_task_id = worker["latest_task_id"]
+        .as_str()
+        .map(std::string::ToString::to_string);
+    let label = clipped_lines(markup, 2);
+    label.set_hexpand(true);
+    let menu_btn = gtk4::Button::with_label("⋮");
+    menu_btn.add_css_class("worker-menu");
+    menu_btn.set_width_request(28);
+    menu_btn.set_height_request(28);
+    menu_btn.set_valign(gtk4::Align::Center);
+    menu_btn.set_margin_end(4);
+    menu_btn.set_tooltip_text(Some("Worker actions"));
+    let view_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    view_box.append(&label);
+    view_box.append(&menu_btn);
+
+    let entry = gtk4::Entry::new();
+    entry.set_text(title);
+    entry.set_hexpand(true);
+    entry.set_height_request(28);
+    entry.set_tooltip_text(Some("Worker name (Enter to save, Esc to cancel)"));
+    let save_btn = gtk4::Button::with_label("✓");
+    save_btn.add_css_class("inline-action");
+    save_btn.set_tooltip_text(Some("Save name"));
+    let cancel_btn = gtk4::Button::with_label("×");
+    cancel_btn.add_css_class("inline-action");
+    cancel_btn.set_tooltip_text(Some("Cancel rename"));
+    let edit_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    edit_box.set_margin_start(0);
+    edit_box.set_margin_end(0);
+    edit_box.set_margin_top(2);
+    edit_box.set_margin_bottom(2);
+    edit_box.append(&entry);
+    edit_box.append(&save_btn);
+    edit_box.append(&cancel_btn);
+
+    let stack = gtk4::Stack::new();
+    stack.set_transition_type(gtk4::StackTransitionType::None);
+    stack.add_named(&view_box, Some("view"));
+    stack.add_named(&edit_box, Some("edit"));
+    stack.set_visible_child_name("view");
+
+    let row = gtk4::ListBoxRow::new();
+    row.set_widget_name(worker_id);
+    row.set_child(Some(&stack));
+    row.set_tooltip_text(Some("Double-click to rename; ⋮ for worker actions"));
+
+    let state = Rc::clone(&ui.state);
+    let status = ui.status.clone();
+    let finish: Rc<dyn Fn()> = {
+        let stack = stack.clone();
+        let state = Rc::clone(&state);
+        Rc::new(move || {
+            stack.set_visible_child_name("view");
+            let mut st = state.borrow_mut();
+            st.editing_worker = None;
+            // Resync on the next poll; list rebuilds were deferred
+            // while the inline form was open.
+            st.last_json.clear();
+        })
+    };
+    let save: Rc<dyn Fn()> = {
+        let entry = entry.clone();
+        let finish = Rc::clone(&finish);
+        let worker_id = worker_id.to_string();
+        let ui = Rc::clone(ui);
+        Rc::new(move || {
+            let name = entry.text().trim().to_string();
+            if name.is_empty() {
+                status.set_text("Worker name is empty");
+                entry.grab_focus();
+                return;
+            }
+            let finish = Rc::clone(&finish);
+            let entry = entry.clone();
+            let status = status.clone();
+            let ui2 = Rc::clone(&ui);
+            call_async(
+                &ui,
+                "rename_worker",
+                json!({"worker_id": worker_id, "name": name}),
+                MUTATION_TIMEOUT,
+                move |result| match result {
+                    Ok(_) => finish(),
+                    Err(error) => {
+                        mark_request_error(&ui2, &error);
+                        status.set_text(&error.to_string());
+                        entry.grab_focus();
+                    }
+                },
+            );
+        })
+    };
+    {
+        let save = Rc::clone(&save);
+        entry.connect_activate(move |_| save());
+    }
+    {
+        let save = Rc::clone(&save);
+        save_btn.connect_clicked(move |_| save());
+    }
+    {
+        let finish = Rc::clone(&finish);
+        cancel_btn.connect_clicked(move |_| finish());
+    }
+    {
+        let finish = Rc::clone(&finish);
+        let keys = gtk4::EventControllerKey::new();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk4::gdk::Key::Escape {
+                finish();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        entry.add_controller(keys);
+    }
+
+    let start_rename: Rc<dyn Fn()> = {
+        let stack = stack.clone();
+        let entry = entry.clone();
+        let state = Rc::clone(&state);
+        let worker_id = worker_id.to_string();
+        let title = title.to_string();
+        Rc::new(move || {
+            {
+                let mut st = state.borrow_mut();
+                if st.editing_worker.is_some()
+                    && st.editing_worker.as_deref() != Some(worker_id.as_str())
+                {
+                    return;
+                }
+                st.editing_worker = Some(worker_id.clone());
+            }
+            entry.set_text(&title);
+            stack.set_visible_child_name("edit");
+            entry.grab_focus();
+            entry.select_region(0, -1);
+        })
+    };
+    {
+        let ui2 = Rc::clone(ui);
+        let anchor = menu_btn.clone();
+        let worker_id = worker_id.to_string();
+        let title = title.to_string();
+        let start_rename = Rc::clone(&start_rename);
+        menu_btn.connect_clicked(move |_| {
+            show_worker_menu(
+                &ui2,
+                &anchor,
+                &worker_id,
+                &title,
+                latest_task_id.as_deref(),
+                Rc::clone(&start_rename),
+            );
+        });
+    }
+
+    let gesture = gtk4::GestureClick::new();
+    gesture.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    {
+        let list = ui.task_list.clone();
+        let row2 = row.clone();
+        let start_rename = Rc::clone(&start_rename);
+        gesture.connect_pressed(move |_, n_press, x, _| {
+            list.select_row(Some(&row2));
+            // The ⋮ button occupies the right edge; double-clicking
+            // it should open the menu, not rename.
+            if n_press == 2 && x < f64::from(row2.width() - 36) {
+                start_rename();
+            }
+        });
+    }
+    row.add_controller(gesture);
+    ui.task_list.append(&row);
+}
+
+fn select_row(list: &gtk4::ListBox, id: Option<&String>) {
+    let mut i = 0;
+    while let Some(row) = list.row_at_index(i) {
+        if Some(row.widget_name().to_string()).as_ref() == id {
+            list.select_row(Some(&row));
+            return;
+        }
+        i += 1;
+    }
+    list.select_row(None::<&gtk4::ListBoxRow>);
+}
+
+fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
+    ui.state.borrow_mut().rebuilding = true;
+    clear_list(&ui.chat_list);
+    for m in snap["reception_messages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+    {
+        let (who, color) = match m["role"].as_str() {
+            Some("user") => ("❯ you", "#5ee0b8"),
+            Some("reception") => (
+                snap["reception_label"].as_str().unwrap_or("reception"),
+                "#a99bf8",
+            ),
+            _ => ("system", "#f08a5e"),
+        };
+        add_row(
+            &ui.chat_list,
+            &m["id"].to_string(),
+            &format!(
+                "<span foreground=\"{color}\" size=\"small\">{}</span>\n{}",
+                esc(who),
+                esc(m["body"].as_str().unwrap_or(""))
+            ),
+            -1,
+        );
+    }
+    {
+        let adj = ui.chat_scroll.vadjustment();
+        glib::idle_add_local_once(move || adj.set_value(adj.upper()));
+    }
+    clear_list(&ui.inbox_list);
+    for item in snap["inbox"].as_array().cloned().unwrap_or_default() {
+        let (kind, dot) = match item["kind"].as_str() {
+            Some("permission") => ("permission", "🔐"),
+            Some("question") => ("question", "❓"),
+            _ => ("reception", "💬"),
+        };
+        add_row(
+            &ui.inbox_list,
+            item["request_id"].as_str().unwrap_or(""),
+            &format!(
+                "{dot} {}\n<span foreground=\"#7f8694\" size=\"small\">{kind}</span>",
+                esc(item["payload"]["summary"].as_str().unwrap_or(""))
+            ),
+            2,
+        );
+    }
+    clear_list(&ui.schedules_list);
+    let schedules = snap["schedules"].as_array().cloned().unwrap_or_default();
+    ui.schedules_pane.set_visible(!schedules.is_empty());
+    for sc in schedules {
+        let when = if sc["kind"] == "daily" {
+            format!("daily {}", sc["daily_hhmm"].as_str().unwrap_or(""))
+        } else {
+            let secs = sc["interval_secs"].as_i64().unwrap_or(0);
+            if secs % 3600 == 0 {
+                format!("every {}h", secs / 3600)
+            } else {
+                format!("every {}m", secs / 60)
+            }
+        };
+        add_row(
+            &ui.schedules_list,
+            sc["schedule_id"].as_str().unwrap_or(""),
+            &format!(
+                "{} {} <span foreground=\"#7f8694\" size=\"small\">{when}</span>",
+                if sc["enabled"] == true { "⏰" } else { "💤" },
+                esc(sc["title"].as_str().unwrap_or(""))
+            ),
+            1,
+        );
+    }
+    clear_list(&ui.queue_list);
+    // QUEUE is the request/task list. WORKERS below is the agent list;
+    // one worker may own several requests over time.
+    let mut queue_source = if ui.state.borrow().show_archive {
+        snap["archived_tasks"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        snap["tasks"].as_array().cloned().unwrap_or_default()
+    };
+    queue_source.sort_by(|a, b| {
+        let rank = |task: &Value| match task["status"].as_str().unwrap_or("") {
+            "needs_attention" => 0,
+            "active" | "cancelling" => 1,
+            "queued" => 2,
+            "held" => 3,
+            _ => 4,
+        };
+        rank(a).cmp(&rank(b)).then_with(|| {
+            b["enqueue_seq"]
+                .as_i64()
+                .unwrap_or(0)
+                .cmp(&a["enqueue_seq"].as_i64().unwrap_or(0))
+        })
+    });
+    let worker_names: HashMap<String, String> =
+        snap["workers"].as_array().map_or_default(|workers| {
+            workers
+                .iter()
+                .filter_map(|worker| {
+                    Some((
+                        worker["worker_id"].as_str()?.to_string(),
+                        worker["title"].as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        });
+    for t in &queue_source {
+        let worker_name = t["worker_id"]
+            .as_str()
+            .and_then(|worker_id| worker_names.get(worker_id))
+            .map_or("unassigned", String::as_str);
+        add_row(
+            &ui.queue_list,
+            t["task_id"].as_str().unwrap_or(""),
+            &format!(
+                "{} {}\n<span foreground=\"#7f8694\" size=\"small\">{} · {}</span>",
+                status_emoji(
+                    t["status"].as_str().unwrap_or(""),
+                    t["attempt"]["agent_state"].as_str().unwrap_or("")
+                ),
+                esc(t["title"].as_str().unwrap_or("")),
+                esc(worker_name),
+                esc(t["status"].as_str().unwrap_or(""))
+            ),
+            2,
+        );
+    }
+    clear_list(&ui.task_list);
+    {
+        for w in snap["workers"].as_array().cloned().unwrap_or_default() {
+            let status = w["latest_task_status"].as_str().unwrap_or("");
+            let queued_n = w["queued"].as_i64().unwrap_or(0);
+            let sidecar_n = w["blocks"].as_array().map_or(0, |blocks| {
+                blocks.iter().filter(|b| b["kind"] == "sidecar").count()
+            });
+            let host = w["host"].as_str().unwrap_or("local");
+            let blocked_n = w["blocks"].as_array().map_or(0, |blocks| {
+                blocks
+                    .iter()
+                    .filter(|b| b["program_state"] == "blocked")
+                    .count()
+            });
+            let mut badges = String::new();
+            if queued_n > 0 {
+                let _ = write!(badges, " · ⏳{queued_n}");
+            }
+            if host != "local" {
+                let _ = write!(badges, " · 🖥 {}", esc(host));
+            }
+            if sidecar_n > 0 {
+                let _ = write!(badges, " · ▦{sidecar_n}");
+            }
+            if blocked_n > 0 {
+                let _ = write!(badges, " · 🔐{blocked_n}");
+            }
+            add_worker_row(
+                ui,
+                &w,
+                &format!(
+                    "{} {}
+<span foreground=\"#7f8694\" size=\"small\">{}{badges}</span>",
+                    status_emoji(status, w["agent_state"].as_str().unwrap_or("")),
+                    esc(w["title"].as_str().unwrap_or("")),
+                    esc(w["latest_task_title"].as_str().unwrap_or(""))
+                ),
+            );
+        }
+    }
+    let (req, worker, task) = {
+        let st = ui.state.borrow();
+        (
+            st.selected_request.clone(),
+            st.selected_worker.clone(),
+            st.selected_task.clone(),
+        )
+    };
+    select_row(&ui.inbox_list, req.as_ref());
+    select_row(&ui.task_list, worker.as_ref());
+    select_row(&ui.queue_list, task.as_ref());
+    ui.state.borrow_mut().rebuilding = false;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct DiffLine {
+    file: Option<String>,
+    old_no: Option<usize>,
+    new_no: Option<usize>,
+    text: String,
+    selectable: bool,
+}
+
+fn parse_hunk_starts(line: &str) -> Option<(usize, usize)> {
+    let mut old_start = None;
+    let mut new_start = None;
+    for token in line.split_whitespace() {
+        if let Some(rest) = token.strip_prefix('-') {
+            old_start = rest.split(',').next().and_then(|n| n.parse().ok());
+        } else if let Some(rest) = token.strip_prefix('+') {
+            new_start = rest.split(',').next().and_then(|n| n.parse().ok());
+        }
+    }
+    match (old_start, new_start) {
+        (Some(old), Some(new)) => Some((old, new)),
+        _ => None,
+    }
+}
+
+fn diff_path(raw: &str) -> Option<String> {
+    let path = raw.trim().trim_matches('"');
+    if path == "/dev/null" {
+        return None;
+    }
+    Some(
+        path.strip_prefix("a/")
+            .or_else(|| path.strip_prefix("b/"))
+            .unwrap_or(path)
+            .to_string(),
+    )
+}
+
+fn parse_diff_lines(status: &str, diff: &str) -> Vec<DiffLine> {
+    let mut lines = Vec::new();
+    for line in status.lines() {
+        lines.push(DiffLine {
+            file: None,
+            old_no: None,
+            new_no: None,
+            text: line.to_string(),
+            selectable: false,
+        });
+    }
+    let mut file: Option<String> = None;
+    let mut old_no = 0usize;
+    let mut new_no = 0usize;
+    let mut in_hunk = false;
+    for line in diff.lines().take(2000) {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            in_hunk = false;
+            file = rest
+                .split(" b/")
+                .nth(1)
+                .and_then(|path| diff_path(&format!("b/{path}")));
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            in_hunk = false;
+            if file.is_none() {
+                file = diff_path(rest);
+            }
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            in_hunk = false;
+            if let Some(path) = diff_path(rest) {
+                file = Some(path);
+            }
+        } else if line.starts_with("@@")
+            && let Some((old_start, new_start)) = parse_hunk_starts(line)
+        {
+            old_no = old_start;
+            new_no = new_start;
+            in_hunk = true;
+        }
+        let (line_old, line_new, selectable) = if in_hunk && line.starts_with('+') {
+            let n = new_no;
+            new_no += 1;
+            (None, Some(n), true)
+        } else if in_hunk && line.starts_with('-') {
+            let n = old_no;
+            old_no += 1;
+            (Some(n), None, true)
+        } else if in_hunk && (line.starts_with(' ') || line.is_empty()) {
+            let pair = (Some(old_no), Some(new_no), true);
+            old_no += 1;
+            new_no += 1;
+            pair
+        } else {
+            (None, None, false)
+        };
+        lines.push(DiffLine {
+            file: file.clone(),
+            old_no: line_old,
+            new_no: line_new,
+            text: line.to_string(),
+            selectable,
+        });
+    }
+    lines
+}
+
+fn diff_line_color(line: &DiffLine) -> &'static str {
+    let text = &line.text;
+    if line.selectable && text.starts_with('+') {
+        "#7ee2a8"
+    } else if line.selectable && text.starts_with('-') {
+        "#f2a0ac"
+    } else if text.starts_with("@@") {
+        "#a99bf8"
+    } else if text.starts_with("diff ") {
+        "#e8e8f4"
+    } else if line.selectable {
+        "#b8b8cc"
+    } else {
+        "#9a9ab8"
+    }
+}
+
+fn diff_anchor_text(lines: &[DiffLine], selected: &[usize]) -> Option<String> {
+    let first = lines.get(*selected.first()?)?;
+    let last = lines.get(*selected.last()?)?;
+    let file = first.file.as_deref().unwrap_or("(unknown file)");
+    let all_new = selected
+        .iter()
+        .all(|i| lines.get(*i).is_some_and(|l| l.new_no.is_some()));
+    let all_old_only = selected.iter().all(|i| {
+        lines
+            .get(*i)
+            .is_some_and(|l| l.old_no.is_some() && l.new_no.is_none())
+    });
+    let start = if all_new {
+        first.new_no
+    } else {
+        first.new_no.or(first.old_no)
+    }?;
+    let end = if all_new {
+        last.new_no
+    } else {
+        last.new_no.or(last.old_no)
+    }?;
+    let range = if start == end {
+        format!("{file}:{start}")
+    } else {
+        format!("{file}:{start}-{end}")
+    };
+    Some(if all_old_only {
+        format!("{range} (deleted)")
+    } else {
+        range
+    })
+}
+
+fn diff_comment_body(lines: &[DiffLine], selected: &[usize], comment: &str) -> String {
+    match diff_anchor_text(lines, selected) {
+        Some(anchor) => {
+            let snippet = selected
+                .iter()
+                .filter_map(|i| lines.get(*i))
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("Review comment on `{anchor}`:\n\n```diff\n{snippet}\n```\n\n{comment}")
+        }
+        None => comment.to_string(),
+    }
+}
+
+fn add_diff_tab(ui: &Rc<Ui>, worker_id: &str, name: &str) {
+    let list = gtk4::ListBox::new();
+    list.set_selection_mode(gtk4::SelectionMode::Multiple);
+    list.add_css_class("diff-list");
+    let scroll = gtk4::ScrolledWindow::new();
+    scroll.set_vexpand(true);
+    scroll.set_child(Some(&list));
+
+    let anchor_label = gtk4::Label::new(Some("Click a line · Shift-click for range"));
+    anchor_label.set_xalign(0.0);
+    anchor_label.set_width_request(128);
+    anchor_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    anchor_label.add_css_class("diff-anchor");
+    let entry = gtk4::Entry::new();
+    entry.set_placeholder_text(Some("Comment to worker…"));
+    entry.set_hexpand(true);
+    entry.set_height_request(28);
+    let send_btn = gtk4::Button::with_label("Comment");
+    send_btn.set_height_request(28);
+    send_btn.set_width_request(80);
+    let refresh_btn = gtk4::Button::with_label("↻");
+    refresh_btn.set_height_request(28);
+    refresh_btn.set_width_request(28);
+    refresh_btn.set_tooltip_text(Some("Reload diff"));
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    row.append(&refresh_btn);
+    row.append(&anchor_label);
+    row.append(&entry);
+    row.append(&send_btn);
+    let page = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    page.append(&scroll);
+    page.append(&row);
+
+    let short: String = name.chars().take(18).collect();
+    let tab_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    tab_box.append(&gtk4::Label::new(Some(&format!("± {short}"))));
+    let close_btn = gtk4::Button::with_label("×");
+    close_btn.add_css_class("tab-close");
+    tab_box.append(&close_btn);
+    let idx = ui.notebook.append_page(&page, Some(&tab_box));
+    ui.notebook.set_current_page(Some(idx));
+
+    let lines: Rc<RefCell<Vec<DiffLine>>> = Rc::new(RefCell::new(Vec::new()));
+    let selected: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
+    let anchor_idx: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(None));
+    let diff_meta: DiffMeta = Rc::new(RefCell::new(None));
+    let diff_loading = Rc::new(RefCell::new(false));
+    let comment_operation: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+
+    let load: Rc<dyn Fn()> = {
+        let list = list.clone();
+        let lines = Rc::clone(&lines);
+        let selected = Rc::clone(&selected);
+        let anchor_idx = Rc::clone(&anchor_idx);
+        let anchor_label = anchor_label.clone();
+        let entry = entry.clone();
+        let worker_id = worker_id.to_string();
+        let ui = Rc::clone(ui);
+        let diff_meta = Rc::clone(&diff_meta);
+        let diff_loading = Rc::clone(&diff_loading);
+        Rc::new(move || {
+            if *diff_loading.borrow() {
+                return;
+            }
+            *diff_loading.borrow_mut() = true;
+            let list = list.clone();
+            let lines = Rc::clone(&lines);
+            let selected = Rc::clone(&selected);
+            let anchor_idx = Rc::clone(&anchor_idx);
+            let anchor_label = anchor_label.clone();
+            let entry = entry.clone();
+            let diff_meta = Rc::clone(&diff_meta);
+            let diff_loading = Rc::clone(&diff_loading);
+            let ui2 = Rc::clone(&ui);
+            call_async(
+                &ui,
+                "worker_diff",
+                json!({"worker_id": worker_id}),
+                READ_TIMEOUT,
+                move |result| {
+                    *diff_loading.borrow_mut() = false;
+                    let v = match result {
+                        Ok(v) => v,
+                        Err(error) => {
+                            mark_request_error(&ui2, &error);
+                            set_status(&ui2, &error.to_string());
+                            return;
+                        }
+                    };
+                    *diff_meta.borrow_mut() = Some((
+                        v["attempt_id"].as_str().map(str::to_owned),
+                        v["fingerprint"].as_str().map(str::to_owned),
+                    ));
+                    let parsed = parse_diff_lines(
+                        v["status"].as_str().unwrap_or(""),
+                        v["diff"].as_str().unwrap_or(""),
+                    );
+                    lines.borrow_mut().clone_from(&parsed);
+                    selected.borrow_mut().clear();
+                    *anchor_idx.borrow_mut() = None;
+                    anchor_label.set_text("Click a line · Shift-click for range");
+                    entry.set_placeholder_text(Some("Comment to worker…"));
+                    clear_list(&list);
+                    if parsed.is_empty() {
+                        let label = gtk4::Label::new(Some("No changes."));
+                        label.set_xalign(0.0);
+                        label.add_css_class("detail");
+                        let row = gtk4::ListBoxRow::new();
+                        row.set_selectable(false);
+                        row.set_activatable(false);
+                        row.set_child(Some(&label));
+                        list.append(&row);
+                        return;
+                    }
+                    let has_selectable = parsed.iter().any(|l| l.selectable);
+                    // Size the gutter to the largest line number actually shown,
+                    // so short files give the width back to the code.
+                    let max_no = parsed
+                        .iter()
+                        .filter_map(|l| l.old_no.max(l.new_no))
+                        .max()
+                        .unwrap_or(0);
+                    let digits = max_no.to_string().len().max(1);
+                    let gutter_width =
+                        i32::try_from(((digits * 2 + 1) * 7 + 8).clamp(32, 64)).unwrap_or(64);
+                    for (i, line) in parsed.iter().enumerate() {
+                        let gutter = gtk4::Label::new(Some(&format!(
+                            "{:>digits$} {:>digits$}",
+                            line.old_no.map_or_default(|n| n.to_string()),
+                            line.new_no.map_or_default(|n| n.to_string()),
+                            digits = digits
+                        )));
+                        gutter.set_xalign(1.0);
+                        gutter.set_width_request(gutter_width);
+                        gutter.add_css_class("diff-gutter");
+                        let is_file_header = line.text.starts_with("diff --git ");
+                        let display_text = if is_file_header {
+                            line.file.clone().unwrap_or_else(|| line.text.clone())
+                        } else {
+                            line.text.clone()
+                        };
+                        let code = gtk4::Label::new(None);
+                        code.set_markup(&format!(
+                            "<span foreground=\"{}\"{}>{}</span>",
+                            diff_line_color(line),
+                            if is_file_header {
+                                " weight=\"bold\""
+                            } else {
+                                ""
+                            },
+                            esc(&display_text)
+                        ));
+                        code.set_selectable(true);
+                        code.set_xalign(0.0);
+                        code.set_wrap(false);
+                        code.set_hexpand(true);
+                        code.add_css_class("diff-code");
+                        let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                        row_box.append(&gutter);
+                        row_box.append(&code);
+                        let row = gtk4::ListBoxRow::new();
+                        row.set_child(Some(&row_box));
+                        if is_file_header {
+                            row.add_css_class("diff-file");
+                        } else if line.selectable && line.text.starts_with('+') {
+                            row.add_css_class("diff-add");
+                        } else if line.selectable && line.text.starts_with('-') {
+                            row.add_css_class("diff-del");
+                        }
+                        // Raw git metadata adds noise without aiding review;
+                        // keep the rows (indices map to parsed lines) hidden.
+                        let is_metadata = [
+                            "index ",
+                            "--- ",
+                            "+++ ",
+                            "new file mode",
+                            "deleted file mode",
+                            "old mode",
+                            "new mode",
+                            "similarity index",
+                            "rename from",
+                            "rename to",
+                        ]
+                        .iter()
+                        .any(|prefix| line.text.starts_with(prefix));
+                        let is_status = has_selectable
+                            && line.file.is_none()
+                            && !line.selectable
+                            && line.text.chars().nth(2) == Some(' ');
+                        row.set_visible(!is_metadata && !is_status);
+                        row.set_selectable(line.selectable);
+                        row.set_activatable(line.selectable);
+                        if line.selectable {
+                            row.set_tooltip_text(Some("Click to comment on this line"));
+                            let gesture = gtk4::GestureClick::new();
+                            gesture.set_propagation_phase(gtk4::PropagationPhase::Capture);
+                            let list2 = list.clone();
+                            let lines2 = Rc::clone(&lines);
+                            let selected2 = Rc::clone(&selected);
+                            let anchor_idx2 = Rc::clone(&anchor_idx);
+                            let anchor_label2 = anchor_label.clone();
+                            let entry2 = entry.clone();
+                            gesture.connect_pressed(move |gesture, _, _, _| {
+                                let shift = gesture
+                                    .current_event_state()
+                                    .contains(gtk4::gdk::ModifierType::SHIFT_MASK);
+                                let indices: Vec<usize> = {
+                                    let all = lines2.borrow();
+                                    let anchor = *anchor_idx2.borrow();
+                                    if shift {
+                                        if let Some(anchor) = anchor {
+                                            let (lo, hi) = if anchor <= i {
+                                                (anchor, i)
+                                            } else {
+                                                (i, anchor)
+                                            };
+                                            let file = all.get(i).and_then(|l| l.file.clone());
+                                            (lo..=hi)
+                                                .filter(|j| {
+                                                    all.get(*j).is_some_and(|l| {
+                                                        l.selectable && l.file == file
+                                                    })
+                                                })
+                                                .collect()
+                                        } else {
+                                            vec![i]
+                                        }
+                                    } else {
+                                        vec![i]
+                                    }
+                                };
+                                if !shift {
+                                    *anchor_idx2.borrow_mut() = Some(i);
+                                }
+                                selected2.borrow_mut().clone_from(&indices);
+                                list2.unselect_all();
+                                for j in &indices {
+                                    if let Some(r) = i32::try_from(*j)
+                                        .ok()
+                                        .and_then(|idx| list2.row_at_index(idx))
+                                    {
+                                        list2.select_row(Some(&r));
+                                    }
+                                }
+                                if let Some(anchor) = diff_anchor_text(&lines2.borrow(), &indices) {
+                                    anchor_label2.set_text(&anchor);
+                                    anchor_label2.set_tooltip_text(Some(&anchor));
+                                    entry2.set_placeholder_text(Some("Comment on selected line…"));
+                                }
+                                let entry3 = entry2.clone();
+                                glib::idle_add_local_once(move || {
+                                    entry3.grab_focus();
+                                });
+                            });
+                            row.add_controller(gesture);
+                        }
+                        list.append(&row);
+                    }
+                },
+            );
+        })
+    };
+    load();
+    {
+        let load2 = Rc::clone(&load);
+        refresh_btn.connect_clicked(move |_| load2());
+    }
+    {
+        let ui2 = Rc::clone(ui);
+        let page2 = page.clone();
+        close_btn.connect_clicked(move |_| {
+            if let Some(pos) = ui2.notebook.page_num(&page2) {
+                ui2.notebook.remove_page(Some(pos));
+            }
+        });
+    }
+    let send: Rc<dyn Fn()> = {
+        let ui2 = Rc::clone(ui);
+        let entry2 = entry.clone();
+        let lines2 = Rc::clone(&lines);
+        let selected2 = Rc::clone(&selected);
+        let worker_id = worker_id.to_string();
+        let diff_meta = Rc::clone(&diff_meta);
+        let comment_operation = Rc::clone(&comment_operation);
+        let load = Rc::clone(&load);
+        Rc::new(move || {
+            let text = entry2.text().trim().to_string();
+            if text.is_empty() {
+                return;
+            }
+            let body = diff_comment_body(&lines2.borrow(), &selected2.borrow(), &text);
+            let operation_id = comment_operation
+                .borrow_mut()
+                .get_or_insert_with(new_operation_id)
+                .clone();
+            let (attempt_id, fingerprint) = diff_meta.borrow().clone().unwrap_or((None, None));
+            let ui3 = Rc::clone(&ui2);
+            let entry3 = entry2.clone();
+            let comment_operation = Rc::clone(&comment_operation);
+            let load = Rc::clone(&load);
+            call_async(
+                &ui2,
+                "comment_worker",
+                json!({
+                    "worker_id": worker_id,
+                    "body": body,
+                    "operation_id": operation_id,
+                    "expected_attempt_id": attempt_id,
+                    "expected_fingerprint": fingerprint,
+                }),
+                MUTATION_TIMEOUT,
+                move |result| match result {
+                    Ok(_) => {
+                        *comment_operation.borrow_mut() = None;
+                        entry3.set_text("");
+                        set_status(&ui3, "Comment queued for worker");
+                        force_refresh(&ui3);
+                    }
+                    Err(error) => {
+                        mark_request_error(&ui3, &error);
+                        if error.code() == Some("stale_diff") {
+                            *comment_operation.borrow_mut() = None;
+                            set_status(&ui3, "Diff changed; reloading before commenting");
+                            load();
+                        } else if error.is_transport() {
+                            set_status(
+                                &ui3,
+                                "Comment result unknown; retry will reuse the same operation",
+                            );
+                        } else {
+                            if error.code() == Some("operation_conflict") {
+                                *comment_operation.borrow_mut() = None;
+                            }
+                            set_status(&ui3, &error.to_string());
+                        }
+                    }
+                },
+            );
+        })
+    };
+    {
+        let send2 = Rc::clone(&send);
+        send_btn.connect_clicked(move |_| send2());
+    }
+    entry.connect_activate(move |_| send());
+}
+
+fn add_terminal_tab(ui: &Rc<Ui>, task_id: &str, title: &str) {
+    add_capture_tab(ui, "task", task_id, title, "⌨");
+}
+
+fn add_block_tab(ui: &Rc<Ui>, block_id: &str, title: &str) {
+    add_capture_tab(ui, "block", block_id, title, "▦");
+}
+
+fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon: &str) {
+    if let Some(tab) = ui
+        .terminal_tabs
+        .borrow()
+        .iter()
+        .find(|tab| tab.kind == kind && tab.id == id)
+    {
+        if let Some(pos) = ui.notebook.page_num(&tab.page) {
+            ui.notebook.set_current_page(Some(pos));
+        }
+        return;
+    }
+    let label = gtk4::Label::new(Some(""));
+    label.set_xalign(0.0);
+    label.set_yalign(1.0);
+    label.set_selectable(true);
+    label.set_wrap(false);
+    label.add_css_class("detail");
+    let scroll = gtk4::ScrolledWindow::new();
+    scroll.set_vexpand(true);
+    scroll.set_child(Some(&label));
+    let entry = gtk4::Entry::new();
+    entry.set_placeholder_text(Some(if kind == "block" {
+        "Send to sidecar…"
+    } else {
+        "Send to worker terminal…"
+    }));
+    entry.set_hexpand(true);
+    entry.set_height_request(28);
+    let send_btn = gtk4::Button::with_label("➤");
+    send_btn.set_height_request(28);
+    send_btn.set_width_request(28);
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    row.append(&entry);
+    row.append(&send_btn);
+    let page = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    page.append(&scroll);
+    page.append(&row);
+    let short: String = title.chars().take(18).collect();
+    let tab_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    tab_box.append(&gtk4::Label::new(Some(&format!("{icon} {short}"))));
+    let close_btn = gtk4::Button::with_label("×");
+    close_btn.add_css_class("tab-close");
+    close_btn.set_tooltip_text(Some("Close tab"));
+    tab_box.append(&close_btn);
+    let idx = ui.notebook.append_page(&page, Some(&tab_box));
+    ui.notebook.set_current_page(Some(idx));
+    let attempt_id = (kind == "task")
+        .then(|| {
+            ui.state.borrow().snapshot["tasks"]
+                .as_array()
+                .and_then(|tasks| tasks.iter().find(|task| task["task_id"] == id))
+                .and_then(|task| task["attempt"]["attempt_id"].as_str().map(str::to_owned))
+        })
+        .flatten();
+    ui.terminal_tabs.borrow_mut().push(TerminalTab {
+        kind,
+        id: id.to_string(),
+        attempt_id: attempt_id.clone(),
+        label,
+        page: page.clone(),
+    });
+    {
+        let ui2 = Rc::clone(ui);
+        let page2 = page.clone();
+        let id2 = id.to_string();
+        close_btn.connect_clicked(move |_| {
+            if let Some(pos) = ui2.notebook.page_num(&page2) {
+                ui2.notebook.remove_page(Some(pos));
+            }
+            ui2.terminal_tabs
+                .borrow_mut()
+                .retain(|tab| !(tab.kind == kind && tab.id == id2));
+        });
+    }
+    {
+        let ui2 = Rc::clone(ui);
+        let entry2 = entry.clone();
+        let id2 = id.to_string();
+        let send = move || {
+            let text = entry2.text().to_string();
+            if text.trim().is_empty() {
+                return;
+            }
+            let (method, params) = if kind == "block" {
+                ("send_block_input", json!({"block_id": id2, "text": text}))
+            } else {
+                (
+                    "send_worker_input",
+                    json!({
+                        "task_id": id2,
+                        "attempt_id": attempt_id,
+                        "text": text,
+                    }),
+                )
+            };
+            let ui3 = Rc::clone(&ui2);
+            let entry3 = entry2.clone();
+            call_async(
+                &ui2,
+                method,
+                params,
+                MUTATION_TIMEOUT,
+                move |result| match result {
+                    Ok(_) => entry3.set_text(""),
+                    Err(error) => {
+                        mark_request_error(&ui3, &error);
+                        if error.is_transport() {
+                            set_status(&ui3, "Terminal input result unknown; not resent");
+                        } else {
+                            set_status(&ui3, &error.to_string());
+                        }
+                    }
+                },
+            );
+        };
+        let send2 = send.clone();
+        send_btn.connect_clicked(move |_| send2());
+        entry.connect_activate(move |_| send());
+    }
+    update_terminal_tabs(ui);
+}
+
+fn worker_by_id(ui: &Ui, worker_id: Option<&str>) -> Option<Value> {
+    let st = ui.state.borrow();
+    let worker_id = match worker_id {
+        Some(id) => id.to_string(),
+        None => st.selected_worker.clone()?,
+    };
+    st.snapshot["workers"]
+        .as_array()?
+        .iter()
+        .find(|w| w["worker_id"] == worker_id.as_str())
+        .cloned()
+}
+
+fn start_sidecar_from_ui(ui: &Rc<Ui>, worker_id: &str, name: &str, command: &str) {
+    let ui2 = Rc::clone(ui);
+    let name = name.to_owned();
+    call_async(
+        ui,
+        "start_sidecar",
+        json!({"worker_id": worker_id, "name": name, "command": command}),
+        MUTATION_TIMEOUT,
+        move |result| match result {
+            Ok(block) => {
+                let block_id = block["block_id"].as_str().unwrap_or_default().to_owned();
+                let block_name = block["name"].as_str().unwrap_or(&name).to_owned();
+                force_refresh(&ui2);
+                if !block_id.is_empty() {
+                    add_block_tab(&ui2, &block_id, &block_name);
+                }
+            }
+            Err(error) => {
+                mark_request_error(&ui2, &error);
+                if error.is_transport() {
+                    set_status(&ui2, "Sidecar start result unknown; refreshing");
+                    force_refresh(&ui2);
+                } else {
+                    set_status(&ui2, &error.to_string());
+                }
+            }
+        },
+    );
+}
+
+fn show_popover_after_worker_menu<F>(ui: &Rc<Ui>, menu: &gtk4::Popover, show: F)
+where
+    F: FnOnce() + 'static,
+{
+    // GtkPopover grabs input while shown. Opening the next popover
+    // before closing the worker menu can leave the grab with the
+    // dismissed menu and make the whole window look frozen. Close
+    // the menu first, then open the next popover on the next idle
+    // turn. Reserve the row against list rebuilds in between; the
+    // next popover's own tracking replaces this reservation.
+    ui.state.borrow_mut().open_worker_popovers += 1;
+    menu.popdown();
+    let state = Rc::clone(&ui.state);
+    glib::idle_add_local_once(move || {
+        show();
+        let mut st = state.borrow_mut();
+        st.open_worker_popovers = st.open_worker_popovers.saturating_sub(1);
+    });
+}
+
+fn show_worker_menu(
+    ui: &Rc<Ui>,
+    anchor: &gtk4::Button,
+    worker_id: &str,
+    title: &str,
+    latest_task_id: Option<&str>,
+    start_rename: Rc<dyn Fn()>,
+) {
+    let popover = gtk4::Popover::new();
+    popover.set_parent(anchor);
+    track_worker_popover(ui, &popover);
+    let content = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    content.set_margin_start(4);
+    content.set_margin_end(4);
+    content.set_margin_top(4);
+    content.set_margin_bottom(4);
+    content.set_width_request(220);
+
+    let rex_enabled = ui.state.borrow().snapshot["diagnostics"]["backend"] == "rex";
+    let add_item = |label: &str, sensitive: bool| {
+        let btn = gtk4::Button::with_label(label);
+        btn.add_css_class("menu-item");
+        btn.set_height_request(28);
+        btn.set_sensitive(sensitive);
+        if let Some(child) = btn.child()
+            && let Ok(label) = child.downcast::<gtk4::Label>()
+        {
+            label.set_xalign(0.0);
+        }
+        content.append(&btn);
+        btn
+    };
+
+    let handoff = add_item("📱 Handoff…", rex_enabled);
+    {
+        let ui2 = Rc::clone(ui);
+        let anchor2 = anchor.clone();
+        let popover2 = popover.clone();
+        let worker_id = worker_id.to_string();
+        handoff.connect_clicked(move |_| {
+            let ui3 = Rc::clone(&ui2);
+            let anchor3 = anchor2.clone();
+            let worker_id = worker_id.clone();
+            show_popover_after_worker_menu(&ui2, &popover2, move || {
+                show_handoff_popover(&ui3, &anchor3, Some(&worker_id));
+            });
+        });
+    }
+    let sidecars = add_item("▦ Sidecars…", rex_enabled);
+    {
+        let ui2 = Rc::clone(ui);
+        let anchor2 = anchor.clone();
+        let popover2 = popover.clone();
+        let worker_id = worker_id.to_string();
+        sidecars.connect_clicked(move |_| {
+            let ui3 = Rc::clone(&ui2);
+            let anchor3 = anchor2.clone();
+            let worker_id = worker_id.clone();
+            show_popover_after_worker_menu(&ui2, &popover2, move || {
+                show_sidecar_popover(&ui3, &anchor3, Some(&worker_id));
+            });
+        });
+    }
+    let diff = add_item("± Diff", true);
+    {
+        let ui2 = Rc::clone(ui);
+        let popover2 = popover.clone();
+        let worker_id = worker_id.to_string();
+        let title = title.to_string();
+        diff.connect_clicked(move |_| {
+            popover2.popdown();
+            add_diff_tab(&ui2, &worker_id, &title);
+        });
+    }
+    let terminal = add_item("⌨ Terminal", latest_task_id.is_some());
+    {
+        let ui2 = Rc::clone(ui);
+        let popover2 = popover.clone();
+        let task_id = latest_task_id.unwrap_or_default().to_string();
+        let title = title.to_string();
+        terminal.connect_clicked(move |_| {
+            popover2.popdown();
+            add_terminal_tab(&ui2, &task_id, &title);
+        });
+    }
+    content.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+    let rename = add_item("✎ Rename", true);
+    {
+        let popover2 = popover.clone();
+        rename.connect_clicked(move |_| {
+            start_rename();
+            popover2.popdown();
+        });
+    }
+
+    popover.set_child(Some(&content));
+    popover.popup();
+}
+
+fn show_handoff_popover(ui: &Rc<Ui>, anchor: &gtk4::Button, worker_id: Option<&str>) {
+    let from_worker_row = worker_id.is_some();
+    let Some(worker) = worker_by_id(ui, worker_id) else {
+        set_status(ui, "Select a worker first");
+        return;
+    };
+    let worker_id = worker["worker_id"].as_str().unwrap_or("").to_string();
+    let popover = gtk4::Popover::new();
+    popover.set_parent(anchor);
+    if from_worker_row {
+        track_worker_popover(ui, &popover);
+    } else {
+        popover.connect_closed(gtk4::prelude::WidgetExt::unparent);
+    }
+    let content = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    content.set_margin_start(8);
+    content.set_margin_end(8);
+    content.set_margin_top(8);
+    content.set_margin_bottom(8);
+    content.set_width_request(340);
+    let title = gtk4::Label::new(Some("📱 CONTINUE ON ANOTHER DEVICE"));
+    title.set_xalign(0.0);
+    title.add_css_class("pane-title");
+    content.append(&title);
+    let label = gtk4::Label::new(Some("Loading…"));
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    label.set_selectable(true);
+    label.set_width_request(324);
+    label.set_max_width_chars(42);
+    content.append(&label);
+    let copy = gtk4::Button::with_label("Copy session label");
+    copy.set_height_request(28);
+    copy.set_sensitive(false);
+    content.append(&copy);
+    {
+        let ui2 = Rc::clone(ui);
+        let label = label.clone();
+        let copy = copy.clone();
+        call_async(
+            ui,
+            "handoff_info",
+            json!({"worker_id": worker_id}),
+            READ_TIMEOUT,
+            move |result| match result {
+                Ok(info) => {
+                    let body = format!(
+                        "{}\n\ndaemon: {}\nworker host: {}\nsession: {}\nstate: {} · {} client(s)",
+                        info["instruction"].as_str().unwrap_or_default(),
+                        info["daemon_id"].as_str().unwrap_or("local"),
+                        info["host"].as_str().unwrap_or("local"),
+                        info["session_label"].as_str().unwrap_or_default(),
+                        info["rex_state"].as_str().unwrap_or("unknown"),
+                        info["client_count"].as_i64().unwrap_or(0)
+                    );
+                    label.set_text(&body);
+                    let session = info["session_label"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    copy.set_sensitive(!session.is_empty());
+                    copy.connect_clicked(move |button| {
+                        button.clipboard().set_text(&session);
+                    });
+                }
+                Err(error) => {
+                    mark_request_error(&ui2, &error);
+                    label.set_text(&error.to_string());
+                }
+            },
+        );
+    }
+    popover.set_child(Some(&content));
+    popover.popup();
+}
+
+fn show_adopt_popover(ui: &Rc<Ui>, anchor: &gtk4::Button) {
+    let popover = gtk4::Popover::new();
+    popover.set_parent(anchor);
+    popover.connect_closed(gtk4::prelude::WidgetExt::unparent);
+    let content = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    content.set_margin_start(8);
+    content.set_margin_end(8);
+    content.set_margin_top(8);
+    content.set_margin_bottom(8);
+    content.set_width_request(320);
+    let title = gtk4::Label::new(Some("⇲ ADOPT REX SESSION"));
+    title.set_xalign(0.0);
+    title.add_css_class("pane-title");
+    content.append(&title);
+
+    let mut hosts: Vec<String> = ui.state.borrow().snapshot["diagnostics"]["hosts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|h| h.as_str().map(std::string::ToString::to_string))
+        .collect();
+    if !hosts.iter().any(|h| h == "local") {
+        hosts.insert(0, "local".into());
+    }
+    hosts.dedup();
+    let host_refs: Vec<&str> = hosts.iter().map(std::string::String::as_str).collect();
+    let host_dropdown = gtk4::DropDown::from_strings(&host_refs);
+    host_dropdown.set_height_request(28);
+    host_dropdown.set_tooltip_text(Some("Rex host"));
+    content.append(&host_dropdown);
+
+    let sessions_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    content.append(&sessions_box);
+
+    let load_sessions: Rc<dyn Fn(String)> = {
+        let ui = Rc::clone(ui);
+        let popover = popover.clone();
+        let sessions_box = sessions_box.clone();
+        Rc::new(move |host: String| {
+            while let Some(child) = sessions_box.first_child() {
+                sessions_box.remove(&child);
+            }
+            let known: Vec<String> = ui.state.borrow().snapshot["workers"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .filter(|w| w["host"].as_str().unwrap_or("local") == host)
+                .filter_map(|w| {
+                    w["rex_session_label"]
+                        .as_str()
+                        .map(std::string::ToString::to_string)
+                })
+                .collect();
+            let sessions_box2 = sessions_box.clone();
+            let popover2 = popover.clone();
+            let ui3 = Rc::clone(&ui);
+            let callback_host = host.clone();
+            call_async(
+                &ui,
+                "list_rex_sessions",
+                json!({"host": host}),
+                READ_TIMEOUT,
+                move |result| {
+                    let sessions_box = sessions_box2;
+                    let popover = popover2;
+                    let ui = ui3;
+                    let host = callback_host;
+                    match result {
+                        Ok(v) => {
+                            let mut shown = 0;
+                            for session in v["sessions"].as_array().cloned().unwrap_or_default() {
+                                let label = session["label"].as_str().unwrap_or("").to_string();
+                                if label.is_empty() || known.contains(&label) {
+                                    continue;
+                                }
+                                shown += 1;
+                                let btn = gtk4::Button::with_label(&label);
+                                btn.set_height_request(28);
+                                sessions_box.append(&btn);
+                                let ui2 = Rc::clone(&ui);
+                                let popover2 = popover.clone();
+                                let adopt_host = host.clone();
+                                btn.connect_clicked(move |_| {
+                                    let ui3 = Rc::clone(&ui2);
+                                    let popover3 = popover2.clone();
+                                    call_async(
+                                        &ui2,
+                                        "adopt_rex_session",
+                                        json!({"session": label, "host": adopt_host}),
+                                        MUTATION_TIMEOUT,
+                                        move |result| match result {
+                                            Ok(_) => {
+                                                popover3.popdown();
+                                                force_refresh(&ui3);
+                                            }
+                                            Err(error) => {
+                                                mark_request_error(&ui3, &error);
+                                                if error.is_transport() {
+                                                    set_status(
+                                                        &ui3,
+                                                        "Adopt result unknown; refreshing",
+                                                    );
+                                                    force_refresh(&ui3);
+                                                } else {
+                                                    set_status(&ui3, &error.to_string());
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                            if shown == 0 {
+                                let note = gtk4::Label::new(Some(&format!(
+                                    "No unadopted Rex sessions on {host}."
+                                )));
+                                note.set_xalign(0.0);
+                                note.set_wrap(true);
+                                sessions_box.append(&note);
+                            }
+                        }
+                        Err(error) => {
+                            mark_request_error(&ui, &error);
+                            let note = gtk4::Label::new(Some(&error.to_string()));
+                            note.set_xalign(0.0);
+                            note.set_wrap(true);
+                            sessions_box.append(&note);
+                        }
+                    }
+                },
+            );
+        })
+    };
+    {
+        let load_sessions = Rc::clone(&load_sessions);
+        let hosts = hosts.clone();
+        host_dropdown.connect_selected_notify(move |dropdown| {
+            if let Some(host) = hosts.get(dropdown.selected() as usize) {
+                load_sessions(host.clone());
+            }
+        });
+    }
+    load_sessions(hosts.first().cloned().unwrap_or_else(|| "local".into()));
+
+    popover.set_child(Some(&content));
+    popover.popup();
+}
+
+fn show_sidecar_popover(ui: &Rc<Ui>, anchor: &gtk4::Button, worker_id: Option<&str>) {
+    let from_worker_row = worker_id.is_some();
+    let Some(worker) = worker_by_id(ui, worker_id) else {
+        set_status(ui, "Select a worker first");
+        return;
+    };
+    let worker_id = worker["worker_id"].as_str().unwrap_or("").to_string();
+    let popover = gtk4::Popover::new();
+    popover.set_parent(anchor);
+    if from_worker_row {
+        track_worker_popover(ui, &popover);
+    } else {
+        popover.connect_closed(gtk4::prelude::WidgetExt::unparent);
+    }
+    let content = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    content.set_margin_start(8);
+    content.set_margin_end(8);
+    content.set_margin_top(8);
+    content.set_margin_bottom(8);
+    content.set_width_request(320);
+
+    let title = gtk4::Label::new(Some(&format!(
+        "▦ {}",
+        worker["rex_session_label"]
+            .as_str()
+            .unwrap_or("worker session")
+    )));
+    title.set_xalign(0.0);
+    title.add_css_class("pane-title");
+    content.append(&title);
+    let rex_enabled = ui.state.borrow().snapshot["diagnostics"]["backend"] == "rex";
+    if !rex_enabled {
+        let note = gtk4::Label::new(Some("Sidecars require the Rex backend."));
+        note.set_xalign(0.0);
+        content.append(&note);
+    }
+
+    let sidecars: Vec<Value> = worker["blocks"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|b| b["kind"] == "sidecar")
+        .collect();
+    for block in sidecars {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let open = gtk4::Button::with_label(&format!(
+            "▦ {}",
+            block["name"].as_str().unwrap_or("sidecar")
+        ));
+        open.set_hexpand(true);
+        open.set_height_request(28);
+        let close = gtk4::Button::with_label("×");
+        close.set_height_request(28);
+        close.set_width_request(28);
+        close.set_tooltip_text(Some("Close sidecar block"));
+        row.append(&open);
+        row.append(&close);
+        content.append(&row);
+        let block_id = block["block_id"].as_str().unwrap_or("").to_string();
+        let name = block["name"].as_str().unwrap_or("sidecar").to_string();
+        {
+            let ui2 = Rc::clone(ui);
+            let popover2 = popover.clone();
+            let block_id2 = block_id.clone();
+            open.connect_clicked(move |_| {
+                popover2.popdown();
+                add_block_tab(&ui2, &block_id2, &name);
+            });
+        }
+        {
+            let ui2 = Rc::clone(ui);
+            let popover2 = popover.clone();
+            close.connect_clicked(move |_| {
+                let ui3 = Rc::clone(&ui2);
+                let popover3 = popover2.clone();
+                let block_id2 = block_id.clone();
+                call_async(
+                    &ui2,
+                    "close_block",
+                    json!({"block_id": block_id}),
+                    MUTATION_TIMEOUT,
+                    move |result| match result {
+                        Ok(_) => {
+                            if let Some(tab) = ui3
+                                .terminal_tabs
+                                .borrow()
+                                .iter()
+                                .find(|tab| tab.kind == "block" && tab.id == block_id2)
+                                && let Some(pos) = ui3.notebook.page_num(&tab.page)
+                            {
+                                ui3.notebook.remove_page(Some(pos));
+                            }
+                            ui3.terminal_tabs
+                                .borrow_mut()
+                                .retain(|tab| !(tab.kind == "block" && tab.id == block_id2));
+                            popover3.popdown();
+                            force_refresh(&ui3);
+                        }
+                        Err(error) => {
+                            mark_request_error(&ui3, &error);
+                            if error.is_transport() {
+                                set_status(&ui3, "Sidecar close result unknown; refreshing");
+                                force_refresh(&ui3);
+                            } else {
+                                set_status(&ui3, &error.to_string());
+                            }
+                        }
+                    },
+                );
+            });
+        }
+    }
+
+    let presets = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    for (name, command) in [
+        ("shell", "exec sh -l"),
+        ("git", "git status --short --branch; exec sh"),
+    ] {
+        let btn = gtk4::Button::with_label(name);
+        btn.set_hexpand(true);
+        btn.set_height_request(28);
+        btn.set_sensitive(rex_enabled);
+        presets.append(&btn);
+        let ui2 = Rc::clone(ui);
+        let popover2 = popover.clone();
+        let worker_id2 = worker_id.clone();
+        btn.connect_clicked(move |_| {
+            popover2.popdown();
+            start_sidecar_from_ui(&ui2, &worker_id2, name, command);
+        });
+    }
+    content.append(&presets);
+
+    let name_entry = gtk4::Entry::new();
+    name_entry.set_placeholder_text(Some("Name (tests, logs…)"));
+    name_entry.set_height_request(28);
+    name_entry.set_sensitive(rex_enabled);
+    let command_entry = gtk4::Entry::new();
+    command_entry.set_placeholder_text(Some("Command…"));
+    command_entry.set_hexpand(true);
+    command_entry.set_height_request(28);
+    command_entry.set_sensitive(rex_enabled);
+    let start = gtk4::Button::with_label("Start");
+    start.set_height_request(28);
+    start.set_width_request(80);
+    start.set_sensitive(rex_enabled);
+    let custom = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    custom.append(&command_entry);
+    custom.append(&start);
+    content.append(&name_entry);
+    content.append(&custom);
+    {
+        let ui2 = Rc::clone(ui);
+        let popover2 = popover.clone();
+        let command_entry2 = command_entry.clone();
+        let name_entry2 = name_entry.clone();
+        let start_sidecar = move || {
+            let command = command_entry2.text().to_string();
+            if command.trim().is_empty() {
+                return;
+            }
+            let name = name_entry2.text().to_string();
+            let name = if name.trim().is_empty() {
+                command
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("sidecar")
+                    .to_string()
+            } else {
+                name
+            };
+            popover2.popdown();
+            start_sidecar_from_ui(&ui2, &worker_id, &name, &command);
+        };
+        let start2 = start_sidecar.clone();
+        start.connect_clicked(move |_| start2());
+        command_entry.connect_activate(move |_| start_sidecar());
+    }
+
+    popover.set_child(Some(&content));
+    popover.popup();
+}
+
+fn update_terminal_tabs(ui: &Rc<Ui>) {
+    // Only capture the visible tab. Hidden tabs do not need a one-second
+    // stream of daemon/Rex work, especially over SSH.
+    let Some(current) = ui.notebook.current_page() else {
+        return;
+    };
+    let Some(tab) = ui
+        .terminal_tabs
+        .borrow()
+        .iter()
+        .find(|tab| ui.notebook.page_num(&tab.page) == Some(current))
+        .map(|tab| {
+            (
+                tab.kind,
+                tab.id.clone(),
+                tab.attempt_id.clone(),
+                tab.label.clone(),
+            )
+        })
+    else {
+        return;
+    };
+    let (kind, id, attempt_id, label) = tab;
+    let key = format!("{kind}:{id}");
+    if !ui.state.borrow_mut().capture_inflight.insert(key.clone()) {
+        return;
+    }
+    let (method, params) = if kind == "block" {
+        ("capture_block", json!({"block_id": id}))
+    } else {
+        (
+            "capture_worker",
+            json!({"task_id": id, "attempt_id": attempt_id}),
+        )
+    };
+    let ui2 = Rc::clone(ui);
+    call_async(ui, method, params, READ_TIMEOUT, move |result| {
+        ui2.state.borrow_mut().capture_inflight.remove(&key);
+        match result {
+            Ok(value) => {
+                let screen = value["screen"].as_str().unwrap_or_default();
+                if label.text() != screen {
+                    label.set_text(screen);
+                }
+            }
+            Err(error) => mark_request_error(&ui2, &error),
+        }
+    });
+}
+
+fn ensure_detail_log(ui: &Rc<Ui>) {
+    let attempt_id = {
+        let state = ui.state.borrow();
+        state.selected_task.as_ref().and_then(|task_id| {
+            state.snapshot["tasks"]
+                .as_array()
+                .and_then(|tasks| {
+                    tasks
+                        .iter()
+                        .find(|task| task["task_id"] == task_id.as_str())
+                })
+                .and_then(|task| task["attempt"]["attempt_id"].as_str().map(str::to_owned))
+        })
+    };
+    let Some(attempt_id) = attempt_id else {
+        return;
+    };
+    {
+        let mut state = ui.state.borrow_mut();
+        if state.detail_log_attempt.as_deref() == Some(&attempt_id)
+            && (state.detail_log_loading || state.detail_log_text.is_some())
+        {
+            return;
+        }
+        state.detail_log_attempt = Some(attempt_id.clone());
+        state.detail_log_text = None;
+        state.detail_log_loading = true;
+    }
+    let ui2 = Rc::clone(ui);
+    call_async(
+        ui,
+        "attempt_log_tail",
+        json!({"attempt_id": attempt_id, "max_bytes": 16384}),
+        READ_TIMEOUT,
+        move |result| {
+            let text = match result {
+                Ok(value) => {
+                    let log = value["log"].as_str().unwrap_or_default();
+                    if log.trim().is_empty() {
+                        value["note"]
+                            .as_str()
+                            .map_or_default(|note| format!("({note})"))
+                    } else {
+                        log.to_owned()
+                    }
+                }
+                Err(error) => {
+                    mark_request_error(&ui2, &error);
+                    format!("(log unavailable: {error})")
+                }
+            };
+            {
+                let mut state = ui2.state.borrow_mut();
+                if state.detail_log_attempt.as_deref() == Some(&attempt_id) {
+                    state.detail_log_text = Some(text);
+                    state.detail_log_loading = false;
+                }
+            }
+            update_detail(&ui2);
+        },
+    );
+}
+
+fn update_detail(ui: &Rc<Ui>) {
+    update_terminal_tabs(ui);
+    ensure_detail_log(ui);
+    let st = ui.state.borrow();
+    let snap = &st.snapshot;
+    // Inbox selection takes precedence in the detail pane.
+    if let Some(req) = &st.selected_request
+        && let Some(item) = snap["inbox"]
+            .as_array()
+            .and_then(|items| items.iter().find(|i| i["request_id"] == req.as_str()))
+    {
+        let p = &item["payload"];
+        let sec = |label: &str, body: &str| {
+            format!(
+                "\n\n<span foreground=\"#7f8694\" size=\"small\">{label}</span>\n{}",
+                esc(body)
+            )
+        };
+        let mut text = format!(
+            "<span foreground=\"#e8e8f4\" weight=\"bold\">{}</span>{}{}{}{}",
+            esc(p["summary"].as_str().unwrap_or("")),
+            sec(
+                "DECISION NEEDED",
+                p["decision_needed"].as_str().unwrap_or("")
+            ),
+            sec("BACKGROUND", p["background"].as_str().unwrap_or("")),
+            sec("IMPACT", p["impact"].as_str().unwrap_or("")),
+            sec("RECOMMENDATION", p["recommendation"].as_str().unwrap_or("")),
+        );
+        if let Some(task_id) = item["task_id"].as_str()
+            && let Some(t) = snap["tasks"]
+                .as_array()
+                .and_then(|ts| ts.iter().find(|t| t["task_id"] == task_id))
+        {
+            let _ = write!(
+                text,
+                "\n\n<span foreground=\"#7f8694\">task: {} ({})</span>",
+                esc(t["title"].as_str().unwrap_or("")),
+                esc(t["status"].as_str().unwrap_or(""))
+            );
+        }
+        ui.detail.set_markup(&text);
+        let is_permission = item["kind"] == "permission";
+        ui.allow_btn.set_sensitive(is_permission && can_mutate(ui));
+        ui.deny_btn.set_sensitive(is_permission && can_mutate(ui));
+        if is_permission {
+            ui.allow_btn.add_css_class("allow-action");
+            ui.deny_btn.add_css_class("destructive-action");
+        } else {
+            ui.allow_btn.remove_css_class("allow-action");
+            ui.deny_btn.remove_css_class("destructive-action");
+        }
+        ui.answer_entry.set_sensitive(!is_permission);
+        ui.send_btn.set_sensitive(!is_permission && can_mutate(ui));
+        return;
+    }
+    ui.allow_btn.set_sensitive(false);
+    ui.deny_btn.set_sensitive(false);
+    ui.allow_btn.remove_css_class("allow-action");
+    ui.deny_btn.remove_css_class("destructive-action");
+    ui.answer_entry.set_sensitive(false);
+    ui.send_btn.set_sensitive(false);
+    if let Some(task_id) = &st.selected_task
+        && let Some(t) = snap["tasks"]
+            .as_array()
+            .and_then(|ts| ts.iter().find(|t| t["task_id"] == task_id.as_str()))
+    {
+        let attempt = &t["attempt"];
+        let worker = snap["workers"].as_array().and_then(|workers| {
+            workers
+                .iter()
+                .find(|w| Some(w["worker_id"].as_str().unwrap_or("")) == t["worker_id"].as_str())
+        });
+        let default_sections = [
+            "summary",
+            "brief",
+            "attempt",
+            "worktree",
+            "branch",
+            "worker_log",
+            "rex_session",
+            "blocks",
+            "result",
+            "changed_files",
+            "tests",
+            "open_issues",
+        ];
+        let configured_sections: Vec<String> = snap["detail_config"]["sections"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|section| default_sections.contains(section))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .filter(|sections: &Vec<String>| !sections.is_empty())
+            .unwrap_or_else(|| {
+                default_sections
+                    .iter()
+                    .map(|section| (*section).to_string())
+                    .collect()
+            });
+        let mut parts: Vec<String> = Vec::new();
+        for section in &configured_sections {
+            let part = match section.as_str() {
+                "summary" => Some(format!(
+                    "<span foreground=\"#e8e8f4\" weight=\"bold\">{}</span>\n{} <span foreground=\"#7f8694\">{} · priority {}{}</span>",
+                    esc(t["title"].as_str().unwrap_or("")),
+                    status_emoji(
+                        t["status"].as_str().unwrap_or(""),
+                        attempt["agent_state"].as_str().unwrap_or("")
+                    ),
+                    esc(t["status"].as_str().unwrap_or("")),
+                    t["priority"],
+                    worker.map_or_else(String::new, |worker| format!(
+                        " · {}",
+                        esc(worker["title"].as_str().unwrap_or("worker"))
+                    ))
+                )),
+                "brief" => {
+                    let brief = t["brief"].as_str().unwrap_or("");
+                    (!brief.is_empty()).then(|| esc(brief))
+                }
+                "attempt" if !attempt.is_null() => Some(format!(
+                    "attempt {}: {} / {}",
+                    attempt["attempt_no"],
+                    esc(attempt["state"].as_str().unwrap_or("")),
+                    esc(attempt["agent_state"].as_str().unwrap_or(""))
+                )),
+                "worktree" => attempt["worktree_path"].as_str().map(|path| {
+                    format!(
+                        "<span foreground=\"#7f8694\">worktree:</span> {}",
+                        esc(path)
+                    )
+                }),
+                "branch" => attempt["branch"].as_str().map(|branch| {
+                    format!(
+                        "<span foreground=\"#7f8694\">branch:</span> {}",
+                        esc(branch)
+                    )
+                }),
+                "worker_log" => attempt["attempt_id"].as_str().and_then(|attempt_id| {
+                    if st.detail_log_attempt.as_deref() == Some(attempt_id)
+                        && let Some(log) = &st.detail_log_text
+                        && !log.is_empty()
+                    {
+                        Some(format!(
+                            "<span foreground=\"#7f8694\" size=\"small\">WORKER LOG</span>\n{}",
+                            esc(log)
+                        ))
+                    } else {
+                        None
+                    }
+                }),
+                "rex_session" => worker.map(|worker| {
+                    format!(
+                        "<span foreground=\"#7f8694\">rex session:</span> {} · {} · {}{}",
+                        esc(worker["rex_session_label"].as_str().unwrap_or("")),
+                        esc(worker["host"].as_str().unwrap_or("local")),
+                        esc(worker["rex_state"].as_str().unwrap_or("unknown")),
+                        if worker["adopted"] == true {
+                            " · adopted"
+                        } else {
+                            ""
+                        }
+                    )
+                }),
+                "blocks" => worker.and_then(|worker| {
+                    let blocks = worker["blocks"].as_array()?;
+                    if blocks.is_empty() {
+                        return None;
+                    }
+                    let mut lines = Vec::new();
+                    for block in blocks {
+                        let program = match block["program_state"].as_str() {
+                            Some(state) => format!(
+                                " · {}{}",
+                                state,
+                                block["program_msg"]
+                                    .as_str()
+                                    .map_or_default(|msg| format!(": {}", esc(msg)))
+                            ),
+                            None => String::new(),
+                        };
+                        lines.push(format!(
+                            "{} {} <span foreground=\"#7f8694\">{}{}</span>",
+                            if block["kind"] == "sidecar" {
+                                "▦"
+                            } else {
+                                "⌨"
+                            },
+                            esc(block["name"].as_str().unwrap_or("")),
+                            esc(block["label"].as_str().unwrap_or("")),
+                            program
+                        ));
+                        if let Some(records) = block["resume"].as_array() {
+                            for record in records {
+                                lines.push(format!(
+                                    "  <span foreground=\"#7f8694\">resume:</span> {}{}{}",
+                                    esc(record["program"].as_str().unwrap_or("")),
+                                    if record["chosen"] == true {
+                                        " · chosen"
+                                    } else {
+                                        ""
+                                    },
+                                    if record["trusted"] == true {
+                                        " · trusted"
+                                    } else {
+                                        ""
+                                    }
+                                ));
+                            }
+                        }
+                    }
+                    Some(lines.join("\n"))
+                }),
+                "result" => t["result"]["summary"]
+                    .as_str()
+                    .filter(|summary| !summary.is_empty())
+                    .map(|summary| format!("result: {}", esc(summary))),
+                "changed_files" => t["result"]["changed_files"]
+                    .as_str()
+                    .map(|value| format!("changed: {}", esc(value))),
+                "tests" => t["result"]["tests_run"]
+                    .as_str()
+                    .map(|value| format!("tests: {}", esc(value))),
+                "open_issues" => t["result"]["open_issues"]
+                    .as_str()
+                    .map(|value| format!("open: {}", esc(value))),
+                _ => None,
+            };
+            if let Some(part) = part.filter(|part| !part.is_empty()) {
+                parts.push(part);
+            }
+        }
+        ui.detail.set_markup(&parts.join("\n\n"));
+        return;
+    }
+    ui.detail
+        .set_markup("<span foreground=\"#55556e\">Select an item</span>");
+}
+
+fn monospace_fonts() -> Vec<String> {
+    let mut fonts = vec!["monospace".to_string()];
+    if let Ok(out) = std::process::Command::new("fc-list")
+        .args([":", "family"])
+        .output()
+    {
+        let mut seen = std::collections::BTreeSet::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            for fam in line.split(',') {
+                let fam = fam.trim();
+                if !fam.is_empty() {
+                    seen.insert(fam.to_string());
+                }
+            }
+        }
+        fonts.extend(seen);
+    }
+    if fonts.len() == 1 {
+        for f in [
+            "JetBrains Mono",
+            "Cascadia Code",
+            "Fira Code",
+            "DejaVu Sans Mono",
+            "Noto Sans Mono",
+        ] {
+            fonts.push(f.to_string());
+        }
+    }
+    fonts
+}
+
+fn open_settings(parent: &adw::ApplicationWindow) {
+    let st = SETTINGS
+        .with(|s| s.borrow().clone())
+        .unwrap_or(AppSettings {
+            font_family: "monospace".into(),
+            font_size: 13,
+        });
+    let dialog = gtk4::Window::builder()
+        .title("Settings")
+        .transient_for(parent)
+        .modal(true)
+        .default_width(420)
+        .build();
+    let fonts = monospace_fonts();
+    let font_list = gtk4::StringList::new(
+        &fonts
+            .iter()
+            .map(std::string::String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    let font_dropdown = gtk4::DropDown::new(Some(font_list), None::<gtk4::Expression>);
+    if let Some(pos) = fonts.iter().position(|f| f == &st.font_family) {
+        font_dropdown.set_selected(u32::try_from(pos).unwrap_or(u32::MAX));
+    }
+    let size_spin = gtk4::SpinButton::with_range(9.0, 24.0, 1.0);
+    size_spin.set_value(f64::from(st.font_size));
+    let preview = gtk4::Label::new(Some("AaBbCc 0123"));
+    preview.set_xalign(0.0);
+    let apply = {
+        let fonts = fonts.clone();
+        let font_dropdown = font_dropdown.clone();
+        let size_spin = size_spin.clone();
+        move || {
+            let idx = font_dropdown.selected() as usize;
+            let family = fonts
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| "monospace".into());
+            let size = size_spin.value_as_int().cast_unsigned();
+            let new = AppSettings {
+                font_family: family,
+                font_size: size,
+            };
+            SETTINGS.with(|s| *s.borrow_mut() = Some(new.clone()));
+            save_settings(&new);
+            apply_css(&new);
+        }
+    };
+    {
+        let apply = apply.clone();
+        font_dropdown.connect_selected_notify(move |_| apply());
+    }
+    {
+        let apply = apply.clone();
+        size_spin.connect_value_changed(move |_| apply());
+    }
+    let grid = gtk4::Grid::new();
+    grid.set_row_spacing(12);
+    grid.set_column_spacing(12);
+    grid.set_margin_start(16);
+    grid.set_margin_end(16);
+    grid.set_margin_top(16);
+    grid.set_margin_bottom(16);
+    let font_label = gtk4::Label::new(Some("Font"));
+    font_label.set_xalign(0.0);
+    let size_label = gtk4::Label::new(Some("Size"));
+    size_label.set_xalign(0.0);
+    grid.attach(&font_label, 0, 0, 1, 1);
+    grid.attach(&font_dropdown, 1, 0, 1, 1);
+    grid.attach(&size_label, 0, 1, 1, 1);
+    grid.attach(&size_spin, 1, 1, 1, 1);
+    grid.attach(&preview, 0, 2, 2, 1);
+    dialog.set_child(Some(&grid));
+    let key = gtk4::EventControllerKey::new();
+    let dialog2 = dialog.clone();
+    key.connect_key_pressed(move |_, keyval, _, _| {
+        if keyval == gtk4::gdk::Key::Escape {
+            dialog2.close();
+            gtk4::glib::Propagation::Stop
+        } else {
+            gtk4::glib::Propagation::Proceed
+        }
+    });
+    dialog.add_controller(key);
+    dialog.present();
+}
+
+#[cfg(test)]
+mod diff_tests {
+    use super::*;
+
+    #[test]
+    fn parses_line_numbers_and_anchor() {
+        let diff = "diff --git a/main.rs b/main.rs\n--- a/main.rs\n+++ b/main.rs\n@@ -1,3 +1,4 @@\n fn main() {\n-    println!(\"hello\");\n+    println!(\"hello, ryugu\");\n+    println!(\"welcome\");\n }\n";
+        let lines = parse_diff_lines(" M main.rs\n", diff);
+        let added: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.text.starts_with('+') && l.selectable)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(lines[added[0]].new_no, Some(2));
+        assert_eq!(lines[added[1]].new_no, Some(3));
+        assert_eq!(
+            diff_anchor_text(&lines, &added).as_deref(),
+            Some("main.rs:2-3")
+        );
+        let body = diff_comment_body(&lines, &added, "Please combine these lines.");
+        assert!(body.contains("Review comment on `main.rs:2-3`"));
+        assert!(body.contains("+    println!(\"welcome\");"));
+    }
+}

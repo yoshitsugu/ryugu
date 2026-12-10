@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/ryugu-core",
+    "crates/ryugu-client",
     "crates/rex-adapter",
     "crates/ryugu-daemon",
 ]

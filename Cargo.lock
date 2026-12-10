@@ -145,6 +145,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ryugu-client"
+version = "0.16.3"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ryugu-core"
 version = "0.16.3"
 dependencies = [

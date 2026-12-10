@@ -241,6 +241,7 @@ impl WorkerBackend for ProcessBackend {
         }
         // New session => own process group, so terminate() can kill the
         // whole tree the agent spawns.
+        // SAFETY: the closure only calls setsid, which is async-signal-safe.
         unsafe {
             cmd.pre_exec(|| {
                 if libc::setsid() == -1 {
@@ -261,7 +262,12 @@ impl WorkerBackend for ProcessBackend {
 
     fn terminate(&self, handle: &str) -> Result<(), String> {
         let pid: i32 = handle.parse().map_err(|_| "bad handle".to_string())?;
+        // kill(0) and kill(-1) would signal our own group or every process.
+        if pid <= 1 {
+            return Err("bad handle".into());
+        }
         // Negative pid = process group.
+        // SAFETY: kill has no memory preconditions.
         let rc = unsafe { libc::kill(-pid, libc::SIGTERM) };
         if rc == 0 {
             return Ok(());
@@ -275,6 +281,7 @@ impl WorkerBackend for ProcessBackend {
 
     fn is_alive(&self, handle: &str) -> Option<bool> {
         let pid: i32 = handle.parse().ok()?;
+        // SAFETY: kill has no memory preconditions.
         let rc = unsafe { libc::kill(pid, 0) };
         if rc == 0 {
             Some(true)
@@ -778,14 +785,25 @@ impl WorkerBackend for RexBackend {
             .and_then(|s| self.remote_hosts.get(s))
         {
             let path = format!("{state_dir}/rex-{}.exit", target.correlation_id);
-            let _ = Command::new("ssh")
-                .args([
-                    "-o",
-                    "BatchMode=yes",
-                    ssh,
-                    &format!("printf '130\\n' > {}", shell_quote(&path)),
-                ])
-                .output();
+            let mut command = Command::new("ssh");
+            command.args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                ssh,
+                &format!("printf '130\\n' > {}", shell_quote(&path)),
+            ]);
+            // Without this marker the attempt stays cancelling, so allow
+            // as long as a remote spawn before giving up.
+            match run_bounded_command(command, REX_SPAWN_TIMEOUT, 64 * 1024) {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => eprintln!(
+                    "rex-adapter: writing remote exit marker {path} failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+                Err(e) => eprintln!("rex-adapter: writing remote exit marker {path} failed: {e}"),
+            }
             self.exit_cache
                 .lock()
                 .unwrap()

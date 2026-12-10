@@ -314,6 +314,21 @@ if "You are the Ryugu manager agent" in prompt:
                 if block.get("kind") == "sidecar":
                     block_id = block["block_id"]
         actions = [{"type": "sidecar_op", "op": "close", "block_id": block_id}]
+    elif "mock arbitrary worker command" in body:
+        actions = [{
+            "type": "enqueue",
+            "title": "must not run",
+            "brief": "must not run",
+            "worker_name": "must-not-run",
+            "worker_cmd": ["sh", "-lc", "echo arbitrary"],
+        }]
+    elif "mock arbitrary sidecar command" in body:
+        actions = [{
+            "type": "sidecar",
+            "worker_id": latest_worker,
+            "name": "must-not-run",
+            "command": "echo arbitrary",
+        }]
     elif "mock sidecar" in body:
         actions = [{
             "type": "sidecar",
@@ -560,6 +575,21 @@ def main() -> int:
             "manager sidecar close",
             not any(
                 b["kind"] == "sidecar" and b["name"] == "mock-tests"
+                for w in h.snapshot()["workers"]
+                for b in w["blocks"]
+            ),
+        )
+        task_count = len(h.snapshot()["tasks"])
+        h.cli("chat", "--text", "mock arbitrary worker command")
+        check(
+            "manager arbitrary worker command rejected",
+            len(h.snapshot()["tasks"]) == task_count,
+        )
+        h.cli("chat", "--text", "mock arbitrary sidecar command")
+        check(
+            "manager arbitrary sidecar command rejected",
+            not any(
+                b["kind"] == "sidecar" and b["name"] == "must-not-run"
                 for w in h.snapshot()["workers"]
                 for b in w["blocks"]
             ),

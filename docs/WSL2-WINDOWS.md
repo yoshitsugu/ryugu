@@ -15,7 +15,7 @@ Desktop PC
   ryugu-daemon / SQLite / manager / workers
 ```
 
-This procedure targets v0.16.3. Phase 0 verification on a real desktop and
+This procedure targets v0.16.4. Phase 0 verification on a real desktop and
 real laptop is not complete, and it should not be treated as
 hardware-verified until the final verification items are finished.
 
@@ -30,7 +30,7 @@ may be used as-is.
 | Desktop host name or IP | `desktop.local` | A VPN name or LAN IP is also acceptable |
 | Desktop user name | `<desktop-user>` | SSH login user |
 | Desktop-side daemon socket | `/run/user/1000/ryugu/ryugu.sock` | Depends on UID and actual placement |
-| Ryugu distribution | `ryugu-0.16.3-linux-x86_64.tar.gz` | x86_64 version |
+| Ryugu distribution | `ryugu-0.16.4-linux-x86_64.tar.gz` | x86_64 version |
 
 Put the operator token and SSH private key in the WSL home directory, not in
 `/mnt/c/...` on the Windows side. This is because Unix permissions may not be
@@ -65,7 +65,7 @@ cat /etc/os-release
 uname -m
 ```
 
-Verify that `uname -m` is `x86_64`. Ryugu v0.16.3 requires glibc 2.39 or
+Verify that `uname -m` is `x86_64`. Ryugu v0.16.4 requires glibc 2.39 or
 later, GTK 4.12 or later, and libadwaita 1.5 or later. A normal Arch Linux
 system should satisfy these after a system update.
 
@@ -100,10 +100,10 @@ Windows user name.
 
 ```bash
 cd ~
-cp /mnt/c/Users/<WindowsUser>/Downloads/ryugu-0.16.3-linux-x86_64.tar.gz ~/
-sha256sum ryugu-0.16.3-linux-x86_64.tar.gz
-tar -xzf ryugu-0.16.3-linux-x86_64.tar.gz
-cd ryugu-0.16.3-linux-x86_64
+cp /mnt/c/Users/<WindowsUser>/Downloads/ryugu-0.16.4-linux-x86_64.tar.gz ~/
+sha256sum ryugu-0.16.4-linux-x86_64.tar.gz
+tar -xzf ryugu-0.16.4-linux-x86_64.tar.gz
+cd ryugu-0.16.4-linux-x86_64
 ./install.sh
 ```
 

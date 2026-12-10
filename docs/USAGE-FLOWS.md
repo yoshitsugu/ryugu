@@ -1,0 +1,186 @@
+# Ryugu daily usage flows
+
+This document separates flows that work with the current implementation
+(simulated reception and simulated or local-process workers) from flows
+expected after connecting a real agent.
+
+## Assumptions
+
+- The daemon stays running (preferably under `systemd --user`). Open the app
+  only when needed.
+- Enter every request in natural language in RECEPTION on the left.
+- Only items that need a decision collect in INBOX at the lower center.
+- Apart from Allow, Deny, and comment replies, operate Ryugu through
+  natural-language instructions to reception.
+
+## Flow 1: Start the day
+
+1. Open the app and check yesterday's remaining work from the WORKERS emoji.
+   - ✅ done / ❌ failed / ⚠️ needs attention / ⏳ queued
+2. If an item is ⚠️ (for example, it became unknown after a daemon restart),
+   tell reception what to do.
+   - Examples: "Requeue TEST2" and "Resolve test100 as failed."
+3. Clear any remaining 🔐 or ❓ cards in INBOX first.
+4. Adjust the day's worker limit using the limit in the WORKERS heading
+   (for example, 2 on a day with heavy work or 4 on a day with many small
+   fixes).
+
+## Flow 2: Add a new request
+
+1. Write the request in RECEPTION. Example:
+   "Add tests for authentication."
+2. Reception restates it and spends one round confirming the target
+   repository and completion criteria.
+3. Reply, and it enters the queue as a structured task (⏳).
+4. When a slot opens, a worker starts automatically (⚙️). If a repository is
+   specified, it works in a dedicated worktree and branch,
+   `ryugu/<id>-a1`.
+5. To abandon a request before it is queued, tell reception to cancel it;
+   the request thread closes.
+
+Keep each request to a unit one worker can finish in one attempt. Split
+larger work into multiple tasks during the conversation with reception.
+
+## Flow 3: Handle permission requests (the daily core)
+
+1. When a worker waits for permission, it changes from ⚙️ to 🔐 and a card
+   appears in INBOX.
+2. Selecting the card shows a structured view in DETAIL on the right:
+   the decision needed, background, impact, and recommendation with its
+   rationale.
+3. Choose ✓ Allow if it looks right, or ✕ Deny if it does not. To proceed
+   with conditions, write them in the comment field and choose ➤ Send.
+4. Answering resumes the worker. Old cards expire, so the same request
+   cannot be answered twice.
+
+Each card is self-contained, so there is no need to visit the worker's
+screen. For a difficult decision, the design lets you read only the
+recommendation and impact.
+
+## Flow 4: Answer a question
+
+1. When a worker stops for a specification decision, it becomes ❓ and a
+   question card appears in INBOX.
+2. Check the background and options, including the recommendation, in
+   DETAIL; enter an answer in the comment field and send it.
+3. The answer goes only to that worker. Other workers do not stop.
+
+## Flow 5: Manage parallel work
+
+1. Enter several requests in succession. They run concurrently up to the
+   limit, and the rest wait as ⏳.
+2. Ask reception to prioritize, defer, or stop a task:
+   - "Hold CSV speedup."
+   - "Resume Add tests for authentication."
+   - "Cancel TEST10."
+   - For a failed task, say "Retry <task>."
+3. To stop everything, use ⏸ (Pause) in the WORKERS heading. Running
+   workers continue; only new assignments stop.
+4. Check status by asking reception "What is the status?" or by viewing
+   WORKERS.
+
+## Flow 6: Review and integrate completed work
+
+1. Select a ✅ task to see its result summary and the tail of the worker log
+   in DETAIL.
+2. Artifacts remain in the worktree. Review the diff and commit or merge it
+   yourself if it is acceptable; Ryugu does not merge automatically.
+3. For a ❌ task, inspect the cause at the end of the log, ask reception to
+   retry it, or rewrite the request as a new task.
+
+## Flow 6.5: WORKERS, QUEUE, follow-ups, and DETAIL display
+
+- WORKERS lists agents, while QUEUE lists requests (tasks). Even if one
+  worker handles several requests in sequence, it has only one WORKERS row.
+- Give each new worker a lowercase kebab-case name of two or three words,
+  such as `haskell-fibonacci`. If the manager forgets to name it, the daemon
+  creates a fallback name from the title.
+- Follow-ups such as "Show the code you just created" and "Fix that result"
+  normally return to the most recent relevant worker. Even when phrased as a
+  new request, do not create another worker if the work depends on an
+  existing artifact or context.
+- Ask the manager to change the DETAIL sections and their order.
+  Examples: "Show only result, summary, and brief in DETAIL" and
+  "Reset DETAIL to the defaults."
+  Available sections are summary, brief, attempt, worktree, branch,
+  worker_log, rex_session, blocks, result, changed_files, tests, and
+  open_issues.
+
+## Flow 7: End the day
+
+1. Empty INBOX; do not leave decisions waiting overnight.
+2. Running workers may be left as they are. If the daemon remains running,
+   work continues after the app closes.
+3. Return to Flow 1 the next morning. If the daemon itself was restarted,
+   attempts that were running become ⚠️, so requeue or resolve them as
+   failed.
+
+## Flow 8: Standing agents (scheduled tasks)
+
+Submit the same task definition as a normal worker on a schedule.
+
+1. Register it with reception in natural language.
+   - "Every day at 9, check for dependency updates."
+   - "Every 30 minutes, check CI status" or "Every 2 hours, <task>."
+2. It appears with ⏰ under SCHEDULES in the lower center column.
+3. At the scheduled time, it enters the queue as a normal task. Worker
+   slots, INBOX, and result reporting follow the normal flow.
+4. If the previous run has not finished, skip that occurrence rather than
+   running it twice. Missed occurrences during downtime are not run in a
+   batch.
+5. Ask reception to "List scheduled tasks." Stop or delete schedules through
+   the CLI (`ryugu-cli schedules`, `schedule-disable`, and
+   `schedule-delete`) or through a real reception agent.
+
+## Flow 9: Sidecars
+
+With the Rex backend, use `▦` at the upper right of the selected worker to
+start a sidecar in the same persistent session and worktree. You can view or
+stop existing sidecars, use the shell and git presets, or start an arbitrary
+command. You can also ask the manager, for example, to "Run the tests beside
+this worker." Closing a sidecar tab leaves its block in place; use `×` in the
+popover to stop the block.
+
+## Expected flow after connecting a real agent
+
+- Reception becomes a real agent, such as Claude Code, and can split
+  requests, infer repositories, and propose completion criteria.
+- Workers run in Rex sessions, and Claude Code permission requests become
+  INBOX cards directly (the Phase 0 spike has passed).
+- DETAIL embeds the worker terminal so it can be operated directly when
+  necessary.
+- Voice input drafts reception requests and comments. It is not used to
+  approve Allow or Deny.
+
+## Flow 10: Adopt Rex sessions, use remote hosts, and hand off
+
+- Use ⇲ at the upper right of the UI to choose a host (local or a configured
+  remote host) and adopt an existing Rex session as a worker. From the CLI,
+  use `ryugu-cli rex-sessions` and `ryugu-cli adopt --session LABEL`.
+- For remote placement, ask the manager to "Do it on the build host" or run
+  `ryugu-cli enqueue --host build ...`. The `repo_path` is a path on that
+  host.
+- To continue on another device, use `⋮` at the right end of the worker row
+  and choose Handoff, or use 📱 at the upper right of the UI, to check the
+  host and session label. Open that session in the Rex client. From the CLI,
+  use `ryugu-cli handoff --worker ID`.
+
+## Flow 11: Move the control device from desktop to laptop
+
+1. Leave the daemon and manager state running normally on the desktop.
+2. Start `ryugu-app --profile desktop` on the laptop. The GUI starts SSH Unix
+   socket forwarding and becomes Connected after an authenticated handshake
+   and snapshot retrieval.
+3. Check the destination, state, and last update time at the left end of the
+   status bar. Example:
+   `🖥 Remote: Desktop ● Connected · updated 19:52:10`.
+4. If the desktop is asleep, powered off, or unreachable over SSH, the state
+   becomes Disconnected and changes are disabled. Use `Reconnect` when
+   needed, or explicitly switch to `⌂ Local`. Local is a separate state on
+   the laptop daemon; desktop state is not synchronized to it.
+5. If the response to a manager message or diff comment is lost, retry with
+   the same operation ID to avoid duplicate execution. Inbox answers and
+   terminal input are not resent automatically; refresh and check the state.
+
+See `docs/REMOTE-GUI-DESIGN.md` for initial profile setup and token
+revocation.

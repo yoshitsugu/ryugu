@@ -1,0 +1,110 @@
+# Ryugu
+
+[![CI](https://github.com/yoshitsugu/ryugu/actions/workflows/ci.yml/badge.svg)](https://github.com/yoshitsugu/ryugu/actions/workflows/ci.yml)
+
+Ryugu (竜宮) is a Linux desktop app for running several coding agents
+without losing track of them. A manager receives requests, assigns them to
+workers within a concurrency limit, and collects permission requests and
+questions in one inbox.
+
+![Ryugu UI](docs/ui.png)
+
+> **Status:** experimental. The core workflow is implemented, but some
+> integrations still need verification on real hardware.
+
+## What it does
+
+- Queues requests and limits how many workers run at once
+- Keeps follow-up requests with the same worker, session, and worktree
+- Shows permission requests and questions as structured inbox cards
+- Displays worker diffs and sends line-level review comments back to the
+  worker
+- Supports schedules, sidecar terminals, session adoption, and handoff
+- Can place workers on remote hosts and connect a laptop GUI to a desktop
+  daemon over SSH
+
+## Quick start
+
+Requirements: Rust 1.100.1 or later, GTK 4.12 or later, and libadwaita 1.5 or
+later.
+
+```bash
+cargo build --workspace
+./target/debug/ryugu-daemon --allowed-root ~/src &
+./target/debug/ryugu-app
+```
+
+The default manager and workers are simulations, so this starts without an
+external agent. State is stored in `~/.local/state/ryugu`.
+
+Send a request from the GUI, or use the CLI:
+
+```bash
+./target/debug/ryugu-cli chat --text "Add tests for authentication"
+./target/debug/ryugu-cli status
+./target/debug/ryugu-cli limit --n 2
+```
+
+## How it works
+
+```text
+GUI / CLI ── Unix socket ── ryugu-daemon ── workers
+                                  │
+                                  └── SQLite
+```
+
+- `ryugu-daemon` owns the queue, worker limit, inbox, schedules, and
+  history.
+- `ryugu-app` is the GTK4/libadwaita interface.
+- `ryugu-cli` provides operator and worker commands.
+- `ryugu-core` contains the state machine and validated domain types.
+- `ryugu-client` handles local and SSH-forwarded daemon connections.
+- `rex-adapter` abstracts local-process and Rex worker backends.
+
+When a Git repository is specified, each worker gets a dedicated worktree
+and branch. Follow-up tasks reuse them. Worktrees are never deleted
+automatically.
+
+## Safety model
+
+- External operations are recorded before execution.
+- Unknown outcomes are not retried automatically.
+- Permission cards accept only one answer.
+- Worker capabilities are scoped to one attempt and stored hashed.
+- Repository access can be restricted with `--allowed-root`.
+- Remote GUI access uses SSH-forwarded Unix sockets, not a public TCP port.
+
+Ryugu assumes a trusted local user and repository. It does not provide
+strong isolation between processes running under the same UID.
+
+## Documentation
+
+- [Usage flows](docs/USAGE-FLOWS.md)
+- [Manager design](docs/MANAGER.md)
+- [Domain model](docs/DOMAIN-MODEL.md)
+- [Rex integration](docs/REX-INTEGRATION.md)
+- [Remote GUI design](docs/REMOTE-GUI-DESIGN.md)
+- [Windows and WSL2 setup](docs/WSL2-WINDOWS.md)
+- [UI design rules](docs/UI-DESIGN-RULES.md)
+
+## Development
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+scripts/full-verification.sh
+scripts/cargo-deny-check.sh
+```
+
+## Known limitations
+
+- Terminal tabs use captured output, not a full embedded PTY.
+- Voice input is not implemented.
+- Remote GUI and some Rex integrations still need real-hardware
+  verification.
+- Distribution packaging is currently a tarball plus `install.sh`.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

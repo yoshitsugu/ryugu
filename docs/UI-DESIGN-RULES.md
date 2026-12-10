@@ -1,0 +1,84 @@
+# Ryugu UI design rules
+
+Ryugu uses one compact size throughout: size coordinates padding,
+gaps, and spacing across the interface rather than
+being chosen independently for each component. Padding changes only a
+component's own inset; gap changes only the space between siblings. Emphasis
+and surface depth carry hierarchy before extra borders or colors are added.
+
+## Size tokens
+
+All layout values come from this scale. Do not introduce one-off values.
+
+| Token | Value | Use |
+| --- | ---: | --- |
+| `space-2xs` | 2px | optical adjustment inside a control |
+| `space-xs` | 4px | icon-to-label and tab-close gaps |
+| `space-sm` | 6px | gaps between sibling controls and stacked sections |
+| `space-md` | 8px | pane inset, content inset, control horizontal padding |
+| `space-lg` | 12px | settings grid gaps |
+| `space-xl` | 16px | dialog inset and pane text alignment offset |
+
+Derived sizes:
+
+- Control height: **28px** for entries, buttons, tabs, and icon buttons.
+- Tertiary inline action: **24×24px**; tab close: **20×20px**.
+- Single-line list row: **28px**; two-line list row: **46px** at the default
+  13px content font.
+- Diff line: **20px**; diff file header: **28px**, with `space-md` above it.
+- Corner radius: **4px** for controls, tabs, and list rows. Diff data rows are
+  square because they form a continuous grid.
+- Border: **1px**. Selection indicator: **2px**.
+- Fixed control widths are multiples of 8px: icon 28px (height-derived),
+  Send 80px, Allow/Deny 96px, diff anchor 128px. The diff gutter is
+  adaptive (32–64px) based on the largest line number shown, so code gets
+  the remaining width.
+
+## Alignment
+
+- Every pane has an 8px inset.
+- Pane titles, tab labels, list-row text, and detail text start 16px from the
+  column edge: 8px pane inset plus 8px content inset.
+- Sibling controls use a 6px gap. Stacked sections use a 6px gap.
+- Bottom control rows in adjacent columns share the 28px control height and
+  the same bottom inset, so their baselines align.
+
+## Typography
+
+- Chrome (tabs, buttons, entries, pane titles, status): system sans.
+- Content (chat, lists, detail, terminal, diff): the user's configured font.
+- Sizes: caption 10px, metadata 11px, body/control 13px. The configured
+  content size replaces 13px for content only; chrome stays fixed so controls
+  do not change height when the content font changes.
+- Pane titles are 10px semibold uppercase with slight letter spacing.
+  Hierarchy comes from size, weight, and color, not additional boxes.
+
+## Emphasis and depth
+
+- Depth −1: detail/diff reading surface.
+- Depth 0: manager, workers, queue, and inbox panes.
+- Depth +1: entries, buttons, checked tabs, file headers, and hover states.
+- Primary emphasis is reserved for the main send action and focus/selection.
+  Allow and Deny use semantic colors at secondary emphasis.
+- Ghost/inline actions have no border or fill until hover.
+
+## Clipping
+
+Long content must not push neighboring controls out of alignment.
+
+- Worker, inbox, queue, and schedule rows: fixed line count, ellipsis.
+- Chat and detail: wrap, because the text itself is the content.
+- Diff and terminal: no wrap; horizontal scrolling.
+- Tab titles: truncate to a fixed character budget; full names remain in the
+  underlying data and tooltips where applicable.
+
+## Review checklist
+
+Before adding or changing UI:
+
+1. Can every margin, padding, gap, height, and width be named with a token
+   above?
+2. Does the new control align with the 16px text edge and 28px control row?
+3. Is hierarchy expressed by emphasis/depth before a new border or color?
+4. What happens with a long Japanese title, a long path, and an empty state?
+5. Verify in a screenshot at the default window size, not only by building.

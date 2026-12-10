@@ -1,0 +1,3828 @@
+//! SQLite persistence. The daemon is the only writer.
+//!
+//! Rules enforced here:
+//! - Every mutation runs in a BEGIN IMMEDIATE transaction, together
+//!   with its audit event.
+//! - Task selection + attempt creation + slot reservation are one
+//!   transaction; the slot is a persisted reservation, not a count of
+//!   "working" states.
+//! - External side effects are recorded in `operations` before they
+//!   happen (outbox). Unknown outcomes are kept, never retried blindly.
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ryugu_core::{
+    DetailConfig, DetailSection, DomainError, Priority, ScheduleTiming, SchedulerState, TaskStatus,
+    WorkerAssignment, WorkerLimit, ct_eq, sha256_hex,
+};
+
+pub use ryugu_core::{
+    EnqueueRequest, ScheduleSpec, UnvalidatedEnqueueRequest, UnvalidatedScheduleSpec,
+};
+
+pub type StoreResult<T> = Result<T, StoreError>;
+
+// One due schedule row: (id, title, brief, repo_path, priority, kind,
+// interval_secs, daily_hhmm, next_run_at, last_task_id).
+type DueSchedule = (
+    String,
+    String,
+    String,
+    Option<String>,
+    i64,
+    String,
+    Option<i64>,
+    Option<String>,
+    i64,
+    Option<String>,
+);
+
+// Open block row scanned for Rex-event matching: (block_id, worker_id,
+// attempt_id, program_state, rex_block_id, label, rex_session_id).
+type BlockMatchRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+);
+
+// Matched block: (block_id, worker_id, attempt_id, previous program_state).
+type BlockMatch = (String, String, Option<String>, Option<String>);
+
+#[derive(Debug)]
+pub enum StoreError {
+    /// Caller-visible, stable error code + message.
+    Rejected(&'static str, String),
+    Db(rusqlite::Error),
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreError::Rejected(code, msg) => write!(f, "{code}: {msg}"),
+            StoreError::Db(e) => write!(f, "db error: {e}"),
+        }
+    }
+}
+impl std::error::Error for StoreError {}
+impl From<DomainError> for StoreError {
+    fn from(e: DomainError) -> Self {
+        StoreError::Rejected("invalid_argument", e.to_string())
+    }
+}
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        StoreError::Db(e)
+    }
+}
+
+fn rejected<T>(code: &'static str, msg: impl Into<String>) -> StoreResult<T> {
+    Err(StoreError::Rejected(code, msg.into()))
+}
+
+pub fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+pub fn random_hex(bytes: usize) -> String {
+    use std::io::Read;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = vec![0u8; bytes];
+    let mut f = std::fs::File::open("/dev/urandom").expect("urandom");
+    f.read_exact(&mut buf).expect("urandom read");
+    let mut out = String::with_capacity(bytes * 2);
+    for b in &buf {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+fn new_id(prefix: &str) -> String {
+    format!("{prefix}_{}", random_hex(10))
+}
+
+fn new_uuid() -> String {
+    format!(
+        "{}-{}-4{}-a{}-{}",
+        random_hex(4),
+        random_hex(2),
+        &random_hex(2)[1..],
+        &random_hex(2)[1..],
+        random_hex(6)
+    )
+}
+
+const SCHEMA: &str = r"
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    brief TEXT NOT NULL,
+    repo_path TEXT,
+    priority INTEGER NOT NULL DEFAULT 0,
+    enqueue_seq INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    idempotency_key TEXT UNIQUE,
+    origin_request_id TEXT,
+    result_json TEXT,
+    worker_id TEXT,
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workers (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    repo_path TEXT,
+    claude_session_id TEXT NOT NULL,
+    host TEXT NOT NULL DEFAULT 'local',
+    rex_session_label TEXT,
+    rex_session_id TEXT,
+    rex_state TEXT NOT NULL DEFAULT 'unknown',
+    adopted INTEGER NOT NULL DEFAULT 0,
+    client_count INTEGER NOT NULL DEFAULT 0,
+    last_seen_at INTEGER,
+    restored_at INTEGER,
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS worker_blocks (
+    id TEXT PRIMARY KEY,
+    worker_id TEXT NOT NULL REFERENCES workers(id),
+    kind TEXT NOT NULL, -- agent | sidecar
+    name TEXT NOT NULL,
+    label TEXT NOT NULL,
+    handle TEXT NOT NULL,
+    command_json TEXT,
+    cwd TEXT,
+    state TEXT NOT NULL DEFAULT 'open', -- open | closed
+    attempt_id TEXT REFERENCES attempts(id),
+    rex_block_id TEXT,
+    program_state TEXT,
+    program_kind TEXT,
+    program_msg TEXT,
+    program_app TEXT,
+    program_title TEXT,
+    program_progress INTEGER,
+    pwd TEXT,
+    title TEXT,
+    resume_json TEXT,
+    last_event_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS worker_blocks_open_name
+    ON worker_blocks(worker_id, kind, name) WHERE state='open';
+CREATE TABLE IF NOT EXISTS manager_alerts (
+    task_id TEXT PRIMARY KEY,
+    alert_key TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS attempts (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    attempt_no INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    agent_state TEXT NOT NULL DEFAULT 'unknown',
+    backend_handle TEXT,
+    worktree_path TEXT,
+    branch TEXT,
+    base_commit TEXT,
+    capability_hash TEXT NOT NULL,
+    slot_released_at INTEGER,
+    exit_reason TEXT,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    UNIQUE(task_id, attempt_no)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS attempts_one_unreleased
+    ON attempts(task_id) WHERE slot_released_at IS NULL;
+CREATE TABLE IF NOT EXISTS operations (
+    id TEXT PRIMARY KEY,
+    attempt_id TEXT NOT NULL REFERENCES attempts(id),
+    kind TEXT NOT NULL,
+    state TEXT NOT NULL, -- pending | confirmed | failed | unknown
+    detail TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS inbox_items (
+    request_id TEXT PRIMARY KEY,
+    task_id TEXT REFERENCES tasks(id),
+    attempt_id TEXT REFERENCES attempts(id),
+    kind TEXT NOT NULL, -- permission | question | reception_question
+    payload_json TEXT NOT NULL,
+    dedupe_key TEXT,
+    revision INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'open', -- open | answered | expired
+    answer_json TEXT,
+    created_at INTEGER NOT NULL,
+    answered_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS inbox_open_dedupe
+    ON inbox_items(dedupe_key) WHERE dedupe_key IS NOT NULL AND status = 'open';
+CREATE TABLE IF NOT EXISTS decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id TEXT NOT NULL REFERENCES inbox_items(request_id),
+    actor TEXT NOT NULL,
+    decision_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reception_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    role TEXT NOT NULL, -- user | reception | system
+    body TEXT NOT NULL,
+    meta_json TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS schedules (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    brief TEXT NOT NULL,
+    repo_path TEXT,
+    priority INTEGER NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL, -- interval | daily
+    interval_secs INTEGER,
+    daily_hhmm TEXT,
+    next_run_at INTEGER NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_task_id TEXT,
+    last_fired_at INTEGER,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS client_operations (
+    operation_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS manager_turns (
+    id TEXT PRIMARY KEY,
+    message_id INTEGER NOT NULL UNIQUE REFERENCES reception_messages(id),
+    operation_id TEXT UNIQUE,
+    state TEXT NOT NULL, -- queued | running | completed | failed | unknown
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS manager_turns_state_created
+    ON manager_turns(state, created_at);
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+";
+
+/// Next local-time HH:MM strictly after `now` (unix seconds).
+pub fn next_daily(now: i64, hhmm: &str) -> Option<i64> {
+    let (h, m) = hhmm.split_once(':')?;
+    let h: i32 = h.parse().ok()?;
+    let m: i32 = m.parse().ok()?;
+    if !(0..24).contains(&h) || !(0..60).contains(&m) {
+        return None;
+    }
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        let t = now as libc::time_t;
+        if libc::localtime_r(&raw const t, &raw mut tm).is_null() {
+            return None;
+        }
+        tm.tm_hour = h;
+        tm.tm_min = m;
+        tm.tm_sec = 0;
+        tm.tm_isdst = -1;
+        let mut cand = libc::mktime(&raw mut tm) as i64;
+        if cand <= now {
+            tm.tm_mday += 1;
+            tm.tm_isdst = -1;
+            cand = libc::mktime(&raw mut tm) as i64;
+        }
+        Some(cand)
+    }
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+#[derive(Debug, Clone)]
+pub struct Claim {
+    pub task_id: String,
+    pub title: String,
+    pub brief: String,
+    pub repo_path: Option<String>,
+    pub attempt_id: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub attempt_no: i64,
+    pub operation_id: String,
+    pub capability: String,
+    pub worker_id: String,
+    pub claude_session_id: String,
+    pub worker_cmd: Option<Vec<String>>,
+    pub rex_session_label: String,
+    pub host: String,
+}
+
+pub fn rex_session_label(worker_id: &str) -> String {
+    let short: String = worker_id
+        .trim_start_matches("worker_")
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(16)
+        .collect();
+    format!("ryugu-worker-{short}")
+}
+
+fn kebab_words(text: &str, max_words: usize) -> Vec<String> {
+    text.to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|part| !part.is_empty())
+        .take(max_words)
+        .map(|part| part.chars().take(16).collect::<String>())
+        .collect()
+}
+
+fn is_kebab_worker_name(name: &str) -> bool {
+    let words: Vec<&str> = name.split('-').collect();
+    (2..=3).contains(&words.len())
+        && words.iter().all(|word| {
+            !word.is_empty()
+                && word.len() <= 24
+                && word
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        })
+}
+
+fn default_worker_name(title: &str, worker_id: &str) -> String {
+    let mut words = kebab_words(title, 3);
+    if words.is_empty() {
+        let short: String = worker_id
+            .trim_start_matches("worker_")
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(6)
+            .collect();
+        words = vec!["worker".to_string(), short];
+    } else if words.len() == 1 {
+        words.push("worker".to_string());
+    }
+    words.join("-")
+}
+
+fn normalized_worker_name(name: Option<&str>, title: &str, worker_id: &str) -> String {
+    let candidate = name.map_or_else(
+        || default_worker_name(title, worker_id),
+        |name| {
+            let words = kebab_words(name, 3);
+            if words.len() >= 2 {
+                words.join("-")
+            } else {
+                default_worker_name(title, worker_id)
+            }
+        },
+    );
+    if is_kebab_worker_name(&candidate) {
+        candidate
+    } else {
+        default_worker_name(title, worker_id)
+    }
+}
+
+fn unique_worker_name(
+    conn: &Connection,
+    base: &str,
+    exclude_worker_id: &str,
+) -> StoreResult<String> {
+    let mut candidate = base.to_string();
+    let mut suffix = 2;
+    loop {
+        let exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM workers WHERE title=?1 AND id<>?2 AND archived=0",
+            params![candidate, exclude_worker_id],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            return Ok(candidate);
+        }
+        let suffix_text = format!("-{suffix}");
+        let keep = 48_usize.saturating_sub(suffix_text.len());
+        candidate = format!(
+            "{}{suffix_text}",
+            base.chars().take(keep).collect::<String>()
+        );
+        suffix += 1;
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ManagerTurn {
+    pub id: String,
+    pub message_id: i64,
+    pub body: String,
+    pub operation_id: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub struct SidecarRecord<'a> {
+    pub worker_id: &'a str,
+    pub name: &'a str,
+    pub label: &'a str,
+    pub handle: &'a str,
+    pub command: &'a Value,
+    pub cwd: &'a str,
+    pub session_label: &'a str,
+    pub rex_session_id: Option<&'a str>,
+    pub rex_block_id: Option<&'a str>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> StoreResult<Self> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;
+             PRAGMA synchronous = FULL;",
+        )?;
+        Self::initialize(conn)
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> StoreResult<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        Self::initialize(conn)
+    }
+
+    fn initialize(conn: Connection) -> StoreResult<Self> {
+        conn.execute_batch(SCHEMA)?;
+        for migration in [
+            "ALTER TABLE tasks ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE tasks ADD COLUMN worker_id TEXT",
+            "ALTER TABLE tasks ADD COLUMN worker_cmd_json TEXT",
+            "ALTER TABLE workers ADD COLUMN host TEXT NOT NULL DEFAULT 'local'",
+            "ALTER TABLE workers ADD COLUMN rex_session_label TEXT",
+            "ALTER TABLE workers ADD COLUMN rex_session_id TEXT",
+            "ALTER TABLE workers ADD COLUMN rex_state TEXT NOT NULL DEFAULT 'unknown'",
+            "ALTER TABLE workers ADD COLUMN adopted INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE workers ADD COLUMN client_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE workers ADD COLUMN last_seen_at INTEGER",
+            "ALTER TABLE workers ADD COLUMN restored_at INTEGER",
+            "ALTER TABLE worker_blocks ADD COLUMN rex_block_id TEXT",
+            "ALTER TABLE worker_blocks ADD COLUMN program_state TEXT",
+            "ALTER TABLE worker_blocks ADD COLUMN program_kind TEXT",
+            "ALTER TABLE worker_blocks ADD COLUMN program_msg TEXT",
+            "ALTER TABLE worker_blocks ADD COLUMN program_app TEXT",
+            "ALTER TABLE worker_blocks ADD COLUMN program_title TEXT",
+            "ALTER TABLE worker_blocks ADD COLUMN program_progress INTEGER",
+            "ALTER TABLE worker_blocks ADD COLUMN pwd TEXT",
+            "ALTER TABLE worker_blocks ADD COLUMN title TEXT",
+            "ALTER TABLE worker_blocks ADD COLUMN resume_json TEXT",
+            "ALTER TABLE worker_blocks ADD COLUMN last_event_at INTEGER",
+            "ALTER TABLE manager_alerts ADD COLUMN alert_key TEXT",
+            "ALTER TABLE schedules ADD COLUMN idempotency_key TEXT",
+        ] {
+            let _ = conn.execute(migration, []);
+        }
+        // Backfill: pre-worker tasks each get their own worker.
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, repo_path, created_at FROM tasks WHERE worker_id IS NULL",
+            )?;
+            let rows: Vec<(String, String, Option<String>, i64)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<Result<_, _>>()?;
+            drop(stmt);
+            for (task_id, title, repo_path, created_at) in rows {
+                let wid = new_id("worker");
+                conn.execute(
+                    "INSERT INTO workers(id,title,repo_path,claude_session_id,rex_session_label,created_at,updated_at)
+                     VALUES (?1,?2,?3,?4,?5,?6,?6)",
+                    params![wid, title, repo_path, new_uuid(), rex_session_label(&wid), created_at],
+                )?;
+                conn.execute(
+                    "UPDATE tasks SET worker_id=?2 WHERE id=?1",
+                    params![task_id, wid],
+                )?;
+            }
+        }
+        {
+            let mut stmt =
+                conn.prepare("SELECT id FROM workers WHERE rex_session_label IS NULL")?;
+            let ids: Vec<String> = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            drop(stmt);
+            for id in ids {
+                conn.execute(
+                    "UPDATE workers SET rex_session_label=?2 WHERE id=?1",
+                    params![id, rex_session_label(&id)],
+                )?;
+            }
+        }
+        let _ = conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS manager_alerts_key ON manager_alerts(alert_key)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS schedules_idempotency
+             ON schedules(idempotency_key) WHERE idempotency_key IS NOT NULL",
+            [],
+        );
+        // A turn that was running when the previous daemon stopped may have
+        // produced partial actions. Do not replay it automatically.
+        conn.execute(
+            "UPDATE manager_turns SET state='unknown', finished_at=?1,
+             error='daemon restarted while manager turn was running'
+             WHERE state='running'",
+            [now_secs()],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO settings(key, value) VALUES ('worker_limit', '2'), ('paused', '0')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO settings(key, value) VALUES ('daemon_id', ?1)",
+            [format!("daemon_{}", random_hex(16))],
+        )?;
+        // One-time repair for workers created before default naming was
+        // enforced: their title is a task title, not an agent name.
+        // User-chosen names that differ from task titles are left alone.
+        let naming_done: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key='worker_naming_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if naming_done.is_none() {
+            let rows: Vec<(String, String)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT w.id, w.title FROM workers w
+                     WHERE w.archived=0 AND EXISTS (
+                       SELECT 1 FROM tasks t WHERE t.worker_id=w.id AND t.title=w.title
+                     )",
+                )?;
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?
+            };
+            for (worker_id, title) in rows {
+                if is_kebab_worker_name(&title) {
+                    continue;
+                }
+                let base = default_worker_name(&title, &worker_id);
+                let name = unique_worker_name(&conn, &base, &worker_id)?;
+                conn.execute(
+                    "UPDATE workers SET title=?2 WHERE id=?1",
+                    params![worker_id, name],
+                )?;
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES ('worker_naming_v1', '1')",
+                [],
+            )?;
+        }
+        Ok(Store { conn })
+    }
+
+    fn event(tx: &rusqlite::Transaction, kind: &str, payload: &Value) -> StoreResult<()> {
+        tx.execute(
+            "INSERT INTO events(event_type, payload_json, created_at) VALUES (?1, ?2, ?3)",
+            params![kind, payload.to_string(), now_secs()],
+        )?;
+        Ok(())
+    }
+
+    fn log_event(&self, kind: &str, payload: &Value) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO events(event_type, payload_json, created_at) VALUES (?1, ?2, ?3)",
+            params![kind, payload.to_string(), now_secs()],
+        )?;
+        Ok(())
+    }
+
+    fn setting(&self, key: &str) -> StoreResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn daemon_id(&self) -> StoreResult<String> {
+        Ok(self
+            .setting("daemon_id")?
+            .unwrap_or_else(|| "daemon_unknown".to_owned()))
+    }
+
+    pub fn set_setting(&mut self, key: &str, value: &str) -> StoreResult<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO settings(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Self::event(&tx, "setting_changed", &json!({"key": key, "value": value}))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn detail_config(&self) -> Value {
+        let configured = self
+            .setting("detail_config_json")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|value| {
+                let items = value["sections"].as_array()?;
+                let names = items
+                    .iter()
+                    .map(Value::as_str)
+                    .collect::<Option<Vec<_>>>()?;
+                DetailConfig::parse_strings(names).ok()
+            })
+            .unwrap_or_default();
+        let defaults = DetailConfig::default();
+        json!({
+            "sections": configured.section_names(),
+            "default_sections": defaults.section_names(),
+            "available_sections": DetailSection::ALL.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            "is_default": configured.is_default(),
+        })
+    }
+
+    pub fn set_detail_config(&mut self, config: &DetailConfig) -> StoreResult<Value> {
+        self.set_setting(
+            "detail_config_json",
+            &json!({"sections": config.section_names()}).to_string(),
+        )?;
+        Ok(self.detail_config())
+    }
+
+    pub fn reset_detail_config(&mut self) -> StoreResult<Value> {
+        self.set_detail_config(&DetailConfig::default())
+    }
+
+    pub fn worker_limit(&self) -> WorkerLimit {
+        self.setting("worker_limit")
+            .ok()
+            .flatten()
+            .and_then(|v| WorkerLimit::parse(&v).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_worker_limit(&mut self, limit: WorkerLimit) -> StoreResult<()> {
+        self.set_setting("worker_limit", &limit.get().to_string())
+    }
+
+    pub fn set_paused(&mut self, paused: bool) -> StoreResult<()> {
+        self.set_setting("paused", if paused { "1" } else { "0" })
+    }
+
+    pub fn paused(&self) -> bool {
+        self.setting("paused").ok().flatten().as_deref() == Some("1")
+    }
+
+    pub fn reserved_slots(&self) -> StoreResult<u32> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM attempts WHERE slot_released_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
+    pub fn unknown_attempts(&self) -> StoreResult<u32> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM attempts WHERE state = 'unknown' AND slot_released_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
+    // ---- enqueue ----------------------------------------------------
+
+    pub fn enqueue(
+        &mut self,
+        title: &str,
+        brief: &str,
+        repo_path: Option<&str>,
+        priority: i64,
+        idempotency_key: Option<&str>,
+        origin_request_id: Option<&str>,
+    ) -> StoreResult<Value> {
+        self.enqueue_request(EnqueueRequest::parse(UnvalidatedEnqueueRequest {
+            title,
+            brief,
+            repo_path,
+            priority,
+            idempotency_key,
+            origin_request_id,
+            ..UnvalidatedEnqueueRequest::default()
+        })?)
+    }
+
+    pub fn enqueue_request(&mut self, req: EnqueueRequest) -> StoreResult<Value> {
+        let EnqueueRequest {
+            title,
+            brief,
+            repo_path,
+            priority,
+            idempotency_key,
+            origin_request_id,
+            assignment,
+            host,
+        } = req;
+        let title = title.as_str().to_owned();
+        let brief = brief.as_str().to_owned();
+        let priority = priority.get();
+        let origin_request_id = origin_request_id.map(|id| id.as_str().to_owned());
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(key) = &idempotency_key {
+            let existing: Option<(String, Option<String>, Option<String>)> = tx
+                .query_row(
+                    "SELECT t.id, t.worker_id, w.title FROM tasks t
+                     LEFT JOIN workers w ON w.id=t.worker_id
+                     WHERE t.idempotency_key = ?1",
+                    [key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((id, existing_worker_id, existing_worker_name)) = existing {
+                return Ok(json!({
+                    "task_id": id,
+                    "worker_id": existing_worker_id,
+                    "worker_name": existing_worker_name,
+                    "deduplicated": true,
+                }));
+            }
+        }
+        let seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(enqueue_seq), 0) + 1 FROM tasks",
+            [],
+            |r| r.get(0),
+        )?;
+        let id = new_id("task");
+        let now = now_secs();
+        let requested_worker_id = match &assignment {
+            WorkerAssignment::ExistingWorker(worker_id) => Some(worker_id.as_str().to_owned()),
+            WorkerAssignment::ContinuationOf(task_id) => {
+                let found: Option<Option<String>> = tx
+                    .query_row(
+                        "SELECT worker_id FROM tasks WHERE id=?1",
+                        [task_id.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match found {
+                    Some(Some(wid)) => Some(wid),
+                    Some(None) => {
+                        return rejected("invalid_argument", "continuation task has no worker");
+                    }
+                    None => return rejected("not_found", "continuation task not found"),
+                }
+            }
+            WorkerAssignment::NewWorker { .. } => None,
+        };
+        let (worker_id, resolved_worker_name) = if let Some(wid) = requested_worker_id {
+            let existing_name: Option<String> = tx
+                .query_row("SELECT title FROM workers WHERE id=?1", [&wid], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let Some(existing_name) = existing_name else {
+                return rejected("not_found", "worker not found");
+            };
+            tx.execute(
+                "UPDATE workers SET updated_at=?2 WHERE id=?1",
+                params![wid, now],
+            )?;
+            (wid, existing_name)
+        } else {
+            let WorkerAssignment::NewWorker { requested_name } = &assignment else {
+                unreachable!("existing and continuation assignments resolved above");
+            };
+            let wid = new_id("worker");
+            let session = new_uuid();
+            let base_name = normalized_worker_name(requested_name.as_deref(), &title, &wid);
+            let name = unique_worker_name(&tx, &base_name, &wid)?;
+            tx.execute(
+                "INSERT INTO workers(id,title,repo_path,claude_session_id,host,rex_session_label,created_at,updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?7)",
+                params![
+                    wid,
+                    name,
+                    repo_path,
+                    session,
+                    host.as_deref().unwrap_or("local"),
+                    rex_session_label(&wid),
+                    now
+                ],
+            )?;
+            (wid, name)
+        };
+        tx.execute(
+            "INSERT INTO tasks(id, title, brief, repo_path, priority, enqueue_seq, status,
+                               idempotency_key, origin_request_id, worker_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?10, ?10)",
+            params![
+                id,
+                title,
+                brief,
+                repo_path,
+                priority,
+                seq,
+                idempotency_key,
+                origin_request_id,
+                worker_id,
+                now
+            ],
+        )?;
+        Self::event(
+            &tx,
+            "task_enqueued",
+            &json!({"task_id": id, "title": title, "priority": priority}),
+        )?;
+        tx.commit()?;
+        Ok(json!({
+            "task_id": id,
+            "worker_id": worker_id,
+            "worker_name": resolved_worker_name,
+            "deduplicated": false,
+        }))
+    }
+
+    // ---- dispatch ---------------------------------------------------
+
+    /// Claim the next queued task if a slot is available. Selection,
+    /// attempt creation, slot reservation and the pending spawn
+    /// operation commit atomically.
+    pub fn claim_next(&mut self) -> StoreResult<Option<Claim>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let paused: Option<String> = tx
+            .query_row("SELECT value FROM settings WHERE key='paused'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let unknown: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM attempts WHERE state='unknown' AND slot_released_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let worker_limit = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key='worker_limit'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|v| WorkerLimit::parse(&v).ok())
+            .unwrap_or_default();
+        let reserved: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM attempts WHERE slot_released_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let scheduler = SchedulerState {
+            paused: paused.as_deref() == Some("1"),
+            reconcile_complete: unknown == 0,
+            reserved_slots: u32::try_from(reserved).unwrap_or(u32::MAX),
+            worker_limit,
+        };
+        if !scheduler.can_dispatch() {
+            return Ok(None);
+        }
+        let host_limits: std::collections::HashMap<String, u32> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key='host_limits'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default();
+        let mut stmt = tx.prepare(
+            "SELECT t.id, t.title, t.brief, t.repo_path, t.worker_id, w.claude_session_id,
+                    t.worker_cmd_json, w.rex_session_label, COALESCE(w.host,'local'),
+                    (SELECT COUNT(*) FROM attempts a JOIN tasks at ON at.id=a.task_id
+                     JOIN workers aw ON aw.id=at.worker_id
+                     WHERE a.slot_released_at IS NULL AND aw.host=w.host)
+             FROM tasks t LEFT JOIN workers w ON w.id = t.worker_id
+             WHERE t.status='queued'
+               AND NOT EXISTS (SELECT 1 FROM tasks t2
+                               WHERE t2.worker_id = t.worker_id AND t2.status='active')
+             ORDER BY t.priority DESC, t.enqueue_seq ASC",
+        )?;
+        let candidates = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, i64>(9)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let Some((
+            task_id,
+            title,
+            brief,
+            repo_path,
+            worker_id,
+            claude_session_id,
+            worker_cmd_json,
+            rex_label,
+            host,
+            _host_reserved,
+        )) = candidates.into_iter().find(|candidate| {
+            host_limits
+                .get(&candidate.8)
+                .is_none_or(|limit| candidate.9 < i64::from(*limit))
+        })
+        else {
+            return Ok(None);
+        };
+        let attempt_no: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(attempt_no), 0) + 1 FROM attempts WHERE task_id = ?1",
+            [&task_id],
+            |r| r.get(0),
+        )?;
+        let attempt_id = new_id("attempt");
+        let operation_id = new_id("op");
+        let capability = random_hex(32);
+        let now = now_secs();
+        tx.execute(
+            "INSERT INTO attempts(id, task_id, attempt_no, state, capability_hash, started_at)
+             VALUES (?1, ?2, ?3, 'preparing', ?4, ?5)",
+            params![
+                attempt_id,
+                task_id,
+                attempt_no,
+                sha256_hex(capability.as_bytes()),
+                now
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO operations(id, attempt_id, kind, state, created_at, updated_at)
+             VALUES (?1, ?2, 'spawn_worker', 'pending', ?3, ?3)",
+            params![operation_id, attempt_id, now],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET status='active', revision=revision+1, updated_at=?2 WHERE id=?1",
+            params![task_id, now],
+        )?;
+        Self::event(
+            &tx,
+            "task_dispatched",
+            &json!({"task_id": task_id, "attempt_id": attempt_id, "attempt_no": attempt_no}),
+        )?;
+        tx.commit()?;
+        let rex_session_label = rex_label
+            .unwrap_or_else(|| rex_session_label(worker_id.as_deref().unwrap_or(&task_id)));
+        Ok(Some(Claim {
+            task_id,
+            title,
+            brief,
+            repo_path,
+            attempt_id,
+            attempt_no,
+            operation_id,
+            capability,
+            worker_id: worker_id.unwrap_or_default(),
+            claude_session_id: claude_session_id.unwrap_or_default(),
+            worker_cmd: worker_cmd_json.and_then(|j| serde_json::from_str(&j).ok()),
+            rex_session_label,
+            host,
+        }))
+    }
+
+    pub fn set_attempt_workspace(
+        &mut self,
+        attempt_id: &str,
+        worktree_path: &str,
+        branch: Option<&str>,
+        base_commit: Option<&str>,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE attempts SET worktree_path=?2, branch=?3, base_commit=?4 WHERE id=?1",
+            params![attempt_id, worktree_path, branch, base_commit],
+        )?;
+        Ok(())
+    }
+
+    /// Spawn succeeded. Returns the task status so the caller can
+    /// terminate immediately if a cancel raced with the spawn.
+    pub fn confirm_spawn(
+        &mut self,
+        operation_id: &str,
+        attempt_id: &str,
+        handle: &str,
+        rex_session_id: Option<&str>,
+        rex_block_id: Option<&str>,
+    ) -> StoreResult<String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_secs();
+        tx.execute(
+            "UPDATE operations SET state='confirmed', updated_at=?2 WHERE id=?1 AND state='pending'",
+            params![operation_id, now],
+        )?;
+        tx.execute(
+            "UPDATE attempts SET state='running', backend_handle=?2 WHERE id=?1",
+            params![attempt_id, handle],
+        )?;
+        let (status, worker_id): (String, Option<String>) = tx.query_row(
+            "SELECT t.status, t.worker_id FROM tasks t JOIN attempts a ON a.task_id=t.id WHERE a.id=?1",
+            [attempt_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if let Some(worker_id) = worker_id {
+            let tail: String = attempt_id
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .collect();
+            let label = format!("agent-{}", &tail[tail.len().saturating_sub(10)..]);
+            if handle.starts_with("rex:") {
+                tx.execute(
+                    "UPDATE workers SET rex_session_id=COALESCE(?2, rex_session_id),
+                     rex_state='online', last_seen_at=?3, updated_at=?3 WHERE id=?1",
+                    params![worker_id, rex_session_id, now],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO worker_blocks
+                 (id, worker_id, kind, name, label, handle, state, attempt_id, rex_block_id, created_at, updated_at)
+                 SELECT ?1,?2,'agent',?3,?4,?5,'open',?6,?8,?7,?7
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM worker_blocks WHERE attempt_id=?6 AND kind='agent'
+                 )",
+                params![
+                    new_id("block"),
+                    worker_id,
+                    label,
+                    label,
+                    handle,
+                    attempt_id,
+                    now,
+                    rex_block_id
+                ],
+            )?;
+        }
+        Self::event(
+            &tx,
+            "worker_started",
+            &json!({"attempt_id": attempt_id, "handle": handle}),
+        )?;
+        tx.commit()?;
+        Ok(status)
+    }
+
+    pub fn fail_spawn(
+        &mut self,
+        operation_id: &str,
+        attempt_id: &str,
+        reason: &str,
+    ) -> StoreResult<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_secs();
+        tx.execute(
+            "UPDATE operations SET state='failed', detail=?2, updated_at=?3 WHERE id=?1",
+            params![operation_id, reason, now],
+        )?;
+        tx.execute(
+            "UPDATE attempts SET state='exited', agent_state='exited', slot_released_at=?2, ended_at=?2, exit_reason=?3
+             WHERE id=?1",
+            params![attempt_id, now, reason],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET status='failed', revision=revision+1, updated_at=?2
+             WHERE id=(SELECT task_id FROM attempts WHERE id=?1) AND status IN ('active','cancelling')",
+            params![attempt_id, now],
+        )?;
+        Self::event(
+            &tx,
+            "worker_spawn_failed",
+            &json!({"attempt_id": attempt_id, "reason": reason}),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Observed worker exit. A task that never reported a result is
+    /// failed, never silently done.
+    pub fn worker_exited(&mut self, attempt_id: &str, exit_code: i32) -> StoreResult<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_secs();
+        let changed = tx.execute(
+            "UPDATE attempts SET state='exited', agent_state='exited', slot_released_at=?2, ended_at=?2,
+                    exit_reason=?3
+             WHERE id=?1 AND slot_released_at IS NULL",
+            params![attempt_id, now, format!("exit_code={exit_code}")],
+        )?;
+        if changed == 0 {
+            return Ok(()); // already finalized
+        }
+        // Expire still-open inbox items for this attempt.
+        tx.execute(
+            "UPDATE inbox_items SET status='expired', revision=revision+1
+             WHERE attempt_id=?1 AND status='open'",
+            [attempt_id],
+        )?;
+        let task_id: String = tx.query_row(
+            "SELECT task_id FROM attempts WHERE id=?1",
+            [attempt_id],
+            |r| r.get(0),
+        )?;
+        let status: String =
+            tx.query_row("SELECT status FROM tasks WHERE id=?1", [&task_id], |r| {
+                r.get(0)
+            })?;
+        let next = match status.as_str() {
+            "active" => Some("failed"),
+            "cancelling" => Some("cancelled"),
+            _ => None, // done / needs_attention keep their state
+        };
+        if let Some(next) = next {
+            tx.execute(
+                "UPDATE tasks SET status=?2, revision=revision+1, updated_at=?3 WHERE id=?1",
+                params![task_id, next, now],
+            )?;
+        }
+        Self::event(
+            &tx,
+            "worker_exited",
+            &json!({"attempt_id": attempt_id, "task_id": task_id, "exit_code": exit_code,
+                   "task_status": next.unwrap_or(&status)}),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn running_attempts(&self) -> StoreResult<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, backend_handle FROM attempts
+             WHERE state='running' AND backend_handle IS NOT NULL AND slot_released_at IS NULL",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // ---- worker-facing ----------------------------------------------
+
+    fn verify_capability(&self, attempt_id: &str, capability: &str) -> StoreResult<String> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT task_id, capability_hash FROM attempts WHERE id=?1 AND slot_released_at IS NULL",
+                [attempt_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let Some((task_id, hash)) = row else {
+            return rejected("unauthorized", "unknown or finished attempt");
+        };
+        if !ct_eq(&sha256_hex(capability.as_bytes()), &hash) {
+            return rejected("unauthorized", "bad capability");
+        }
+        Ok(task_id)
+    }
+
+    pub fn progress(
+        &mut self,
+        attempt_id: &str,
+        capability: &str,
+        agent_state: &str,
+    ) -> StoreResult<Value> {
+        self.verify_capability(attempt_id, capability)?;
+        if !matches!(
+            agent_state,
+            "busy" | "idle" | "waiting_permission" | "waiting_question" | "unknown"
+        ) {
+            return rejected("invalid_argument", "bad agent_state");
+        }
+        self.conn.execute(
+            "UPDATE attempts SET agent_state=?2 WHERE id=?1",
+            params![attempt_id, agent_state],
+        )?;
+        Ok(json!({"ok": true}))
+    }
+
+    pub fn ask_human(
+        &mut self,
+        attempt_id: Option<&str>,
+        capability: Option<&str>,
+        kind: &str,
+        payload: &Value,
+        dedupe_key: Option<&str>,
+    ) -> StoreResult<Value> {
+        if !matches!(kind, "permission" | "question" | "reception_question") {
+            return rejected("invalid_argument", "bad kind");
+        }
+        // Structured-card contract (HARNESS.md): these fields are
+        // required so a human can decide without extra context.
+        for field in [
+            "summary",
+            "decision_needed",
+            "background",
+            "impact",
+            "recommendation",
+        ] {
+            match payload.get(field).and_then(|v| v.as_str()) {
+                Some(s) if !s.trim().is_empty() => {}
+                _ => {
+                    return rejected(
+                        "invalid_argument",
+                        format!("payload.{field} is required (structured card)"),
+                    );
+                }
+            }
+        }
+        let task_id = match (attempt_id, capability) {
+            (Some(a), Some(c)) => Some(self.verify_capability(a, c)?),
+            (None, None) => None, // reception question; auth checked by caller
+            _ => return rejected("unauthorized", "attempt_id and capability must pair"),
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(key) = dedupe_key {
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT request_id FROM inbox_items WHERE dedupe_key=?1 AND status='open' AND attempt_id IS ?2",
+                    params![key, attempt_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = existing {
+                return Ok(json!({"request_id": id, "deduplicated": true}));
+            }
+        }
+        let request_id = new_id("req");
+        let now = now_secs();
+        tx.execute(
+            "INSERT INTO inbox_items(request_id, task_id, attempt_id, kind, payload_json,
+                                     dedupe_key, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                request_id,
+                task_id,
+                attempt_id,
+                kind,
+                payload.to_string(),
+                dedupe_key,
+                now
+            ],
+        )?;
+        if let Some(a) = attempt_id {
+            let state = if kind == "permission" {
+                "waiting_permission"
+            } else {
+                "waiting_question"
+            };
+            tx.execute(
+                "UPDATE attempts SET agent_state=?2 WHERE id=?1",
+                params![a, state],
+            )?;
+        }
+        Self::event(
+            &tx,
+            "inbox_opened",
+            &json!({"request_id": request_id, "task_id": task_id, "kind": kind}),
+        )?;
+        tx.commit()?;
+        Ok(json!({"request_id": request_id, "deduplicated": false}))
+    }
+
+    pub fn inbox_answer(&self, request_id: &str) -> StoreResult<Value> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT status, answer_json, revision FROM inbox_items WHERE request_id=?1",
+                [request_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((status, answer, revision)) = row else {
+            return rejected("not_found", "unknown request_id");
+        };
+        Ok(json!({
+            "status": status,
+            "revision": revision,
+            "answer": answer.and_then(|a| serde_json::from_str::<Value>(&a).ok()),
+        }))
+    }
+
+    /// Answer lookup with ownership check: a worker may only read
+    /// answers for its own attempt's requests.
+    pub fn inbox_answer_authorized(
+        &self,
+        request_id: &str,
+        attempt_id: Option<&str>,
+        capability: Option<&str>,
+    ) -> StoreResult<Value> {
+        let owner: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT attempt_id FROM inbox_items WHERE request_id=?1",
+                [request_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(owner) = owner else {
+            return rejected("not_found", "unknown request_id");
+        };
+        match (owner, attempt_id, capability) {
+            (Some(owner_attempt), Some(a), Some(c)) => {
+                if owner_attempt != a {
+                    return rejected("unauthorized", "request belongs to another attempt");
+                }
+                // Capability check without the slot-release condition:
+                // the answer may be read just after exit/expiry.
+                let hash: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT capability_hash FROM attempts WHERE id=?1",
+                        [a],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match hash {
+                    Some(h) if ct_eq(&sha256_hex(c.as_bytes()), &h) => {}
+                    _ => return rejected("unauthorized", "bad capability"),
+                }
+            }
+            (None, None, None) => {} // reception question
+            _ => return rejected("unauthorized", "request belongs to another attempt"),
+        }
+        self.inbox_answer(request_id)
+    }
+
+    pub fn mark_operation_unknown(&mut self, operation_id: &str, detail: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE operations SET state='unknown', detail=?2, updated_at=?3
+             WHERE id=?1 AND state='pending'",
+            params![operation_id, detail, now_secs()],
+        )?;
+        Ok(())
+    }
+
+    pub fn report_result(
+        &mut self,
+        attempt_id: &str,
+        capability: &str,
+        result: &Value,
+    ) -> StoreResult<Value> {
+        let task_id = self.verify_capability(attempt_id, capability)?;
+        {
+            let field = "summary";
+            match result.get(field).and_then(|v| v.as_str()) {
+                Some(s) if !s.trim().is_empty() => {}
+                _ => return rejected("invalid_argument", format!("result.{field} is required")),
+            }
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_secs();
+        let status: String =
+            tx.query_row("SELECT status FROM tasks WHERE id=?1", [&task_id], |r| {
+                r.get(0)
+            })?;
+        let cur = TaskStatus::from_db_str(&status).unwrap_or(TaskStatus::NeedsAttention);
+        if !cur.can_transition_to(TaskStatus::Done) {
+            return rejected(
+                "conflict",
+                format!("task in state {status} cannot accept a result"),
+            );
+        }
+        tx.execute(
+            "UPDATE tasks SET status='done', result_json=?2, revision=revision+1, updated_at=?3
+             WHERE id=?1",
+            params![task_id, result.to_string(), now],
+        )?;
+        tx.execute(
+            "UPDATE inbox_items SET status='expired', revision=revision+1
+             WHERE attempt_id=?1 AND status='open'",
+            [attempt_id],
+        )?;
+        Self::event(
+            &tx,
+            "task_done",
+            &json!({"task_id": task_id, "attempt_id": attempt_id}),
+        )?;
+        tx.commit()?;
+        Ok(json!({"ok": true, "task_id": task_id}))
+    }
+
+    // ---- operator-facing --------------------------------------------
+
+    pub fn answer_inbox(
+        &mut self,
+        request_id: &str,
+        expected_revision: i64,
+        answer: &Value,
+        actor: &str,
+    ) -> StoreResult<Value> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = tx
+            .query_row(
+                "SELECT status, revision, attempt_id FROM inbox_items WHERE request_id=?1",
+                [request_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((status, revision, attempt_id)) = row else {
+            return rejected("not_found", "unknown request_id");
+        };
+        if status != "open" {
+            return rejected("conflict", format!("request already {status}"));
+        }
+        if revision != expected_revision {
+            return rejected(
+                "stale_revision",
+                format!("card revision {expected_revision} != current {revision}; reload"),
+            );
+        }
+        let now = now_secs();
+        // Conditional update is the single-answer guard even if two
+        // operators race: only one can flip open -> answered.
+        let changed = tx.execute(
+            "UPDATE inbox_items SET status='answered', answer_json=?2, answered_at=?3,
+                    revision=revision+1
+             WHERE request_id=?1 AND status='open' AND revision=?4",
+            params![request_id, answer.to_string(), now, expected_revision],
+        )?;
+        if changed == 0 {
+            return rejected("conflict", "request was answered concurrently");
+        }
+        tx.execute(
+            "INSERT INTO decisions(request_id, actor, decision_json, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![request_id, actor, answer.to_string(), now],
+        )?;
+        if let Some(a) = attempt_id {
+            tx.execute(
+                "UPDATE attempts SET agent_state='busy' WHERE id=?1 AND slot_released_at IS NULL",
+                [a],
+            )?;
+        }
+        Self::event(
+            &tx,
+            "inbox_answered",
+            &json!({"request_id": request_id, "actor": actor}),
+        )?;
+        tx.commit()?;
+        Ok(json!({"ok": true}))
+    }
+
+    fn task_status(&self, task_id: &str) -> StoreResult<TaskStatus> {
+        let s: Option<String> = self
+            .conn
+            .query_row("SELECT status FROM tasks WHERE id=?1", [task_id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        match s {
+            Some(s) => Ok(TaskStatus::from_db_str(&s).unwrap_or(TaskStatus::NeedsAttention)),
+            None => rejected("not_found", "unknown task_id"),
+        }
+    }
+
+    fn transition(&mut self, task_id: &str, to: TaskStatus, event_kind: &str) -> StoreResult<()> {
+        let cur = self.task_status(task_id)?;
+        if !cur.can_transition_to(to) {
+            return rejected(
+                "conflict",
+                format!("cannot move {} -> {}", cur.as_str(), to.as_str()),
+            );
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Re-check inside the transaction to avoid TOCTOU.
+        let changed = tx.execute(
+            "UPDATE tasks SET status=?2, revision=revision+1, updated_at=?3
+             WHERE id=?1 AND status=?4",
+            params![task_id, to.as_str(), now_secs(), cur.as_str()],
+        )?;
+        if changed == 0 {
+            return rejected("conflict", "task state changed concurrently");
+        }
+        Self::event(
+            &tx,
+            event_kind,
+            &json!({"task_id": task_id, "to": to.as_str()}),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn hold_task(&mut self, task_id: &str) -> StoreResult<Value> {
+        self.transition(task_id, TaskStatus::Held, "task_held")?;
+        Ok(json!({"ok": true}))
+    }
+    pub fn resume_task(&mut self, task_id: &str) -> StoreResult<Value> {
+        self.transition(task_id, TaskStatus::Queued, "task_resumed")?;
+        Ok(json!({"ok": true}))
+    }
+    pub fn retry_task(&mut self, task_id: &str) -> StoreResult<Value> {
+        let cur = self.task_status(task_id)?;
+        if !matches!(cur, TaskStatus::Failed | TaskStatus::Cancelled) {
+            return rejected("conflict", "only failed/cancelled tasks can be retried");
+        }
+        self.transition(task_id, TaskStatus::Queued, "task_retried")?;
+        Ok(json!({"ok": true}))
+    }
+
+    /// Returns the backend handle to terminate, if a worker is running.
+    pub fn cancel_task(&mut self, task_id: &str) -> StoreResult<Option<String>> {
+        let cur = self.task_status(task_id)?;
+        match cur {
+            TaskStatus::Queued | TaskStatus::Held => {
+                self.transition(task_id, TaskStatus::Cancelled, "task_cancelled")?;
+                Ok(None)
+            }
+            TaskStatus::Active => {
+                self.transition(task_id, TaskStatus::Cancelling, "task_cancelling")?;
+                let handle: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT backend_handle FROM attempts
+                         WHERE task_id=?1 AND slot_released_at IS NULL",
+                        [task_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                Ok(handle)
+            }
+            TaskStatus::Cancelling => Ok(None),
+            _ => rejected("conflict", format!("task is {}", cur.as_str())),
+        }
+    }
+
+    pub fn set_priority(&mut self, task_id: &str, priority: Priority) -> StoreResult<Value> {
+        let cur = self.task_status(task_id)?;
+        if cur != TaskStatus::Queued {
+            return rejected("conflict", "priority can change only while queued");
+        }
+        self.conn.execute(
+            "UPDATE tasks SET priority=?2, revision=revision+1, updated_at=?3 WHERE id=?1",
+            params![task_id, priority.get(), now_secs()],
+        )?;
+        Ok(json!({"ok": true}))
+    }
+
+    /// Operator resolution of an unknown attempt after reconciliation:
+    /// release the slot and fail (or re-queue) the task. Never deletes
+    /// the worktree; artifacts stay for manual recovery.
+    pub fn resolve_unknown(&mut self, attempt_id: &str, action: &str) -> StoreResult<Value> {
+        if !matches!(action, "fail" | "requeue") {
+            return rejected("invalid_argument", "action must be fail|requeue");
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_secs();
+        let changed = tx.execute(
+            "UPDATE attempts SET state='exited', agent_state='exited', slot_released_at=?2, ended_at=?2,
+                    exit_reason='resolved_unknown_by_operator'
+             WHERE id=?1 AND state='unknown' AND slot_released_at IS NULL",
+            params![attempt_id, now],
+        )?;
+        if changed == 0 {
+            return rejected("conflict", "attempt is not unknown");
+        }
+        tx.execute(
+            "UPDATE inbox_items SET status='expired', revision=revision+1
+             WHERE attempt_id=?1 AND status='open'",
+            [attempt_id],
+        )?;
+        let task_id: String = tx.query_row(
+            "SELECT task_id FROM attempts WHERE id=?1",
+            [attempt_id],
+            |r| r.get(0),
+        )?;
+        let to = if action == "requeue" {
+            "queued"
+        } else {
+            "failed"
+        };
+        tx.execute(
+            "UPDATE tasks SET status=?2, revision=revision+1, updated_at=?3
+             WHERE id=?1 AND status='needs_attention'",
+            params![task_id, to, now],
+        )?;
+        Self::event(
+            &tx,
+            "unknown_resolved",
+            &json!({"attempt_id": attempt_id, "task_id": task_id, "action": action}),
+        )?;
+        tx.commit()?;
+        Ok(json!({"ok": true, "task_id": task_id}))
+    }
+
+    // ---- reconciliation & snapshot ----------------------------------
+
+    /// On daemon startup, any unreleased attempt belongs to a previous
+    /// daemon incarnation. Its worker may or may not be alive; mark it
+    /// unknown, hold the slot, block new dispatch, and surface it.
+    /// Returns the number of unknown attempts.
+    pub fn reconcile_on_startup(&mut self) -> StoreResult<u32> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_secs();
+        tx.execute(
+            "UPDATE operations SET state='unknown', updated_at=?1 WHERE state='pending'",
+            [now],
+        )?;
+        let changed = tx.execute(
+            "UPDATE attempts SET state='unknown', agent_state='unknown'
+             WHERE slot_released_at IS NULL AND state != 'unknown'",
+            [],
+        )?;
+        // Cards from the previous incarnation are stale: expire them
+        // so nobody approves a request whose worker state is unknown.
+        tx.execute(
+            "UPDATE inbox_items SET status='expired', revision=revision+1
+             WHERE status='open' AND attempt_id IN
+                   (SELECT id FROM attempts WHERE state='unknown'
+                    AND slot_released_at IS NULL)",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET status='needs_attention', revision=revision+1, updated_at=?1
+             WHERE status IN ('active','cancelling')
+               AND id IN (SELECT task_id FROM attempts WHERE state='unknown'
+                          AND slot_released_at IS NULL)",
+            [now],
+        )?;
+        if changed > 0 {
+            Self::event(
+                &tx,
+                "reconcile_unknown",
+                &json!({"unknown_attempts": changed}),
+            )?;
+        }
+        tx.commit()?;
+        self.unknown_attempts()
+    }
+
+    pub fn add_reception_message(
+        &mut self,
+        role: &str,
+        body: &str,
+        meta: Option<&Value>,
+    ) -> StoreResult<Value> {
+        if !matches!(role, "user" | "reception" | "system") {
+            return rejected("invalid_argument", "unknown reception role");
+        }
+        if body.trim().is_empty() || body.chars().count() > 8000 {
+            return rejected("invalid_argument", "message must be 1..=8000 chars");
+        }
+        self.conn.execute(
+            "INSERT INTO reception_messages (role, body, meta_json, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                role,
+                body,
+                meta.map(std::string::ToString::to_string),
+                now_secs()
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(json!({"id": id, "role": role, "body": body, "meta": meta}))
+    }
+
+    pub fn reception_history(&self, limit: i64) -> StoreResult<Vec<Value>> {
+        let limit = limit.clamp(1, 500);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, role, body, meta_json, created_at FROM (
+                 SELECT * FROM reception_messages ORDER BY id DESC LIMIT ?1
+             ) ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![limit], |r| {
+                Ok(json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "role": r.get::<_, String>(1)?,
+                    "body": r.get::<_, String>(2)?,
+                    "meta": r.get::<_, Option<String>>(3)?
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                    "created_at": r.get::<_, i64>(4)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    fn validate_operation_id(operation_id: &str) -> StoreResult<()> {
+        let valid = (8..=128).contains(&operation_id.len())
+            && operation_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':'));
+        if valid {
+            Ok(())
+        } else {
+            rejected("invalid_argument", "invalid operation_id")
+        }
+    }
+
+    pub fn operation_status(&self, operation_id: &str) -> StoreResult<Value> {
+        Self::validate_operation_id(operation_id)?;
+        let row = self
+            .conn
+            .query_row(
+                "SELECT kind, result_json, created_at FROM client_operations
+                 WHERE operation_id=?1",
+                [operation_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((kind, result, created_at)) = row else {
+            return Ok(json!({"found": false, "operation_id": operation_id}));
+        };
+        let turn_state: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT state FROM manager_turns WHERE operation_id=?1",
+                [operation_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(json!({
+            "found": true,
+            "operation_id": operation_id,
+            "kind": kind,
+            "result": serde_json::from_str::<Value>(&result).unwrap_or(Value::Null),
+            "turn_state": turn_state,
+            "created_at": created_at,
+        }))
+    }
+
+    pub fn submit_manager_message(
+        &mut self,
+        body: &str,
+        operation_id: Option<&str>,
+    ) -> StoreResult<Value> {
+        if body.trim().is_empty() || body.chars().count() > 8000 {
+            return rejected("invalid_argument", "message must be 1..=8000 chars");
+        }
+        if let Some(operation_id) = operation_id {
+            Self::validate_operation_id(operation_id)?;
+        }
+        let request_hash = sha256_hex(body.as_bytes());
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(operation_id) = operation_id {
+            let existing = tx
+                .query_row(
+                    "SELECT kind, request_hash, result_json FROM client_operations
+                     WHERE operation_id=?1",
+                    [operation_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((kind, hash, result)) = existing {
+                if kind != "reception_send" || hash != request_hash {
+                    return rejected(
+                        "operation_conflict",
+                        "operation_id was already used for a different request",
+                    );
+                }
+                let mut value =
+                    serde_json::from_str::<Value>(&result).unwrap_or_else(|_| json!({}));
+                value["deduplicated"] = json!(true);
+                return Ok(value);
+            }
+        }
+        let now = now_secs();
+        // Flush queued alerts before the user message so this turn's
+        // history (bounded by message_id) includes the summary.
+        let pending: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key='pending_alerts'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let alerts: Vec<String> = pending
+            .as_deref()
+            .and_then(|value| serde_json::from_str(value).ok())
+            .unwrap_or_default();
+        if !alerts.is_empty() {
+            tx.execute(
+                "INSERT INTO settings(key, value) VALUES ('pending_alerts', '[]')
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO reception_messages(role, body, meta_json, created_at)
+                 VALUES ('reception', ?1, NULL, ?2)",
+                params![
+                    format!(
+                        "⚠️ {} alert(s) arrived while you were away: {}",
+                        alerts.len(),
+                        alerts.join(", ")
+                    ),
+                    now
+                ],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO reception_messages(role, body, meta_json, created_at)
+             VALUES ('user', ?1, NULL, ?2)",
+            params![body, now],
+        )?;
+        let message_id = tx.last_insert_rowid();
+        let turn_id = new_id("turn");
+        tx.execute(
+            "INSERT INTO manager_turns(id, message_id, operation_id, state, created_at)
+             VALUES (?1, ?2, ?3, 'queued', ?4)",
+            params![turn_id, message_id, operation_id, now],
+        )?;
+        let result = json!({
+            "id": message_id,
+            "role": "user",
+            "body": body,
+            "turn_id": turn_id,
+            "operation_id": operation_id,
+            "deduplicated": false,
+        });
+        if let Some(operation_id) = operation_id {
+            tx.execute(
+                "INSERT INTO client_operations(operation_id, kind, request_hash, result_json, created_at)
+                 VALUES (?1, 'reception_send', ?2, ?3, ?4)",
+                params![operation_id, request_hash, result.to_string(), now],
+            )?;
+        }
+        Self::event(
+            &tx,
+            "manager_turn_queued",
+            &json!({"turn_id": turn_id, "message_id": message_id}),
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub fn claim_next_manager_turn(&mut self) -> StoreResult<Option<ManagerTurn>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = tx
+            .query_row(
+                "SELECT t.id, t.message_id, m.body, t.operation_id
+                 FROM manager_turns t JOIN reception_messages m ON m.id=t.message_id
+                 WHERE t.state='queued' ORDER BY t.created_at ASC, t.rowid ASC LIMIT 1",
+                [],
+                |r| {
+                    Ok(ManagerTurn {
+                        id: r.get(0)?,
+                        message_id: r.get(1)?,
+                        body: r.get(2)?,
+                        operation_id: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(turn) = row else {
+            return Ok(None);
+        };
+        tx.execute(
+            "UPDATE manager_turns SET state='running', attempts=attempts+1,
+             started_at=?2, error=NULL WHERE id=?1 AND state='queued'",
+            params![turn.id, now_secs()],
+        )?;
+        tx.commit()?;
+        Ok(Some(turn))
+    }
+
+    pub fn finish_manager_turn(&mut self, turn_id: &str, error: Option<&str>) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE manager_turns SET state=?2, error=?3, finished_at=?4 WHERE id=?1 AND state='running'",
+            params![
+                turn_id,
+                if error.is_some() {
+                    "failed"
+                } else {
+                    "completed"
+                },
+                error,
+                now_secs()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn manager_busy(&self) -> bool {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM manager_turns WHERE state IN ('queued','running')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .is_ok_and(|count| count > 0)
+    }
+
+    pub fn reception_history_until(&self, message_id: i64, limit: i64) -> StoreResult<Vec<Value>> {
+        let limit = limit.clamp(1, 500);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, role, body, meta_json, created_at FROM (
+                 SELECT * FROM reception_messages WHERE id<=?1 ORDER BY id DESC LIMIT ?2
+             ) ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![message_id, limit], |r| {
+                Ok(json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "role": r.get::<_, String>(1)?,
+                    "body": r.get::<_, String>(2)?,
+                    "meta": r.get::<_, Option<String>>(3)?
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                    "created_at": r.get::<_, i64>(4)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn record_client_operation(
+        &mut self,
+        operation_id: &str,
+        kind: &str,
+        request_hash: &str,
+        result: &Value,
+    ) -> StoreResult<Value> {
+        Self::validate_operation_id(operation_id)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = tx
+            .query_row(
+                "SELECT kind, request_hash, result_json FROM client_operations
+                 WHERE operation_id=?1",
+                [operation_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((existing_kind, existing_hash, existing_result)) = existing {
+            if existing_kind != kind || existing_hash != request_hash {
+                return rejected(
+                    "operation_conflict",
+                    "operation_id was already used for a different request",
+                );
+            }
+            let mut value =
+                serde_json::from_str::<Value>(&existing_result).unwrap_or_else(|_| json!({}));
+            value["deduplicated"] = json!(true);
+            return Ok(value);
+        }
+        tx.execute(
+            "INSERT INTO client_operations(operation_id, kind, request_hash, result_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![operation_id, kind, request_hash, result.to_string(), now_secs()],
+        )?;
+        tx.commit()?;
+        Ok(result.clone())
+    }
+
+    // ---- schedules (recurring agents) -------------------------------
+    // A schedule is a standing task definition. When due, the daemon
+    // enqueues an ordinary task from it; the worker path is identical
+    // to a one-off request. Missed slots are not caught up in a burst,
+    // and a slot is skipped while the previous run is still pending.
+
+    pub fn create_schedule(&mut self, spec: &ScheduleSpec) -> StoreResult<Value> {
+        if let Some(key) = &spec.idempotency_key {
+            let existing = self
+                .conn
+                .query_row(
+                    "SELECT id, next_run_at FROM schedules WHERE idempotency_key=?1",
+                    [key],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()?;
+            if let Some((id, next)) = existing {
+                return Ok(json!({
+                    "schedule_id": id,
+                    "next_run_at": next,
+                    "deduplicated": true,
+                }));
+            }
+        }
+        let now = now_secs();
+        let next = match spec.timing {
+            ScheduleTiming::Interval(interval) => now + interval.get(),
+            ScheduleTiming::Daily(time) => next_daily(now, &time.to_string()).ok_or_else(|| {
+                StoreError::Rejected("invalid_argument", "daily_hhmm must be HH:MM".into())
+            })?,
+        };
+        let id = new_id("sched");
+        self.conn.execute(
+            "INSERT INTO schedules(
+                 id,title,brief,repo_path,priority,kind,interval_secs,daily_hhmm,
+                 next_run_at,enabled,created_at,idempotency_key)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,1,?10,?11)",
+            params![
+                id,
+                spec.title.as_str(),
+                spec.brief.as_str(),
+                spec.repo_path,
+                spec.priority.get(),
+                spec.timing.kind(),
+                spec.timing.interval_secs(),
+                spec.timing.daily_hhmm(),
+                next,
+                now,
+                spec.idempotency_key
+            ],
+        )?;
+        self.log_event(
+            "schedule_created",
+            &json!({"schedule_id": id, "title": spec.title.as_str()}),
+        )?;
+        Ok(json!({"schedule_id": id, "next_run_at": next, "deduplicated": false}))
+    }
+
+    pub fn list_schedules(&self) -> StoreResult<Value> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,title,brief,repo_path,priority,kind,interval_secs,daily_hhmm,next_run_at,enabled,last_task_id,last_fired_at
+             FROM schedules ORDER BY created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(json!({
+                    "schedule_id": r.get::<_, String>(0)?,
+                    "title": r.get::<_, String>(1)?,
+                    "brief": r.get::<_, String>(2)?,
+                    "repo_path": r.get::<_, Option<String>>(3)?,
+                    "priority": r.get::<_, i64>(4)?,
+                    "kind": r.get::<_, String>(5)?,
+                    "interval_secs": r.get::<_, Option<i64>>(6)?,
+                    "daily_hhmm": r.get::<_, Option<String>>(7)?,
+                    "next_run_at": r.get::<_, i64>(8)?,
+                    "enabled": r.get::<_, i64>(9)? != 0,
+                    "last_task_id": r.get::<_, Option<String>>(10)?,
+                    "last_fired_at": r.get::<_, Option<i64>>(11)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!(rows))
+    }
+
+    pub fn set_schedule_enabled(&mut self, schedule_id: &str, enabled: bool) -> StoreResult<Value> {
+        let n = self.conn.execute(
+            "UPDATE schedules SET enabled=?2 WHERE id=?1",
+            params![schedule_id, i64::from(enabled)],
+        )?;
+        if n == 0 {
+            return rejected("not_found", "schedule not found");
+        }
+        Ok(json!({"ok": true, "enabled": enabled}))
+    }
+
+    pub fn delete_schedule(&mut self, schedule_id: &str) -> StoreResult<Value> {
+        let n = self
+            .conn
+            .execute("DELETE FROM schedules WHERE id=?1", params![schedule_id])?;
+        if n == 0 {
+            return rejected("not_found", "schedule not found");
+        }
+        Ok(json!({"ok": true}))
+    }
+
+    /// Fire due schedules: enqueue one ordinary task per due schedule.
+    pub fn fire_due_schedules(&mut self, now: i64) -> StoreResult<Vec<String>> {
+        let due: Vec<DueSchedule> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id,title,brief,repo_path,priority,kind,interval_secs,daily_hhmm,next_run_at,last_task_id
+                 FROM schedules WHERE enabled=1 AND next_run_at<=?1",
+            )?;
+            let rows = stmt.query_map(params![now], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut fired = Vec::new();
+        for (id, title, brief, repo, priority, kind, iv, hhmm, slot, last_task) in due {
+            // Advance first so a failure cannot refire in a tight loop.
+            let next = match kind.as_str() {
+                "interval" => {
+                    let iv = iv.unwrap_or(3600).max(60);
+                    let mut n = slot + iv;
+                    while n <= now {
+                        n += iv;
+                    }
+                    n
+                }
+                _ => next_daily(now, hhmm.as_deref().unwrap_or("09:00")).unwrap_or(now + 86_400),
+            };
+            // Skip while the previous run is still pending (no overlap).
+            let pending = match &last_task {
+                Some(tid) => self
+                    .conn
+                    .query_row("SELECT status FROM tasks WHERE id=?1", params![tid], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .is_ok_and(|st| {
+                        matches!(
+                            st.as_str(),
+                            "queued" | "active" | "held" | "needs_attention"
+                        )
+                    }),
+                None => false,
+            };
+            self.conn.execute(
+                "UPDATE schedules SET next_run_at=?2 WHERE id=?1",
+                params![id, next],
+            )?;
+            if pending {
+                self.log_event(
+                    "schedule_skipped_pending",
+                    &json!({"schedule_id": id, "last_task_id": last_task}),
+                )?;
+                continue;
+            }
+            let key = format!("schedule:{id}:{slot}");
+            let v = self.enqueue(&title, &brief, repo.as_deref(), priority, Some(&key), None)?;
+            let task_id = v["task_id"].as_str().unwrap_or("").to_string();
+            self.conn.execute(
+                "UPDATE schedules SET last_task_id=?2, last_fired_at=?3 WHERE id=?1",
+                params![id, task_id, now],
+            )?;
+            self.log_event(
+                "schedule_fired",
+                &json!({"schedule_id": id, "task_id": task_id}),
+            )?;
+            fired.push(task_id);
+        }
+        Ok(fired)
+    }
+
+    /// Archive finished tasks beyond the most recent `keep`.
+    /// Archived tasks stay in the DB (history) but leave the UI list.
+    pub fn archive_finished(&mut self, keep: i64) -> StoreResult<Value> {
+        let n = self.conn.execute(
+            "UPDATE tasks SET archived=1
+             WHERE archived=0 AND status IN ('done','failed','cancelled')
+               AND id NOT IN (
+                 SELECT id FROM tasks
+                 WHERE archived=0 AND status IN ('done','failed','cancelled')
+                 ORDER BY updated_at DESC LIMIT ?1
+               )",
+            params![keep],
+        )?;
+        Ok(json!({"ok": true, "archived": n}))
+    }
+
+    pub fn archived_tasks(&self) -> StoreResult<Value> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, status, updated_at, worker_id FROM tasks
+             WHERE archived=1 ORDER BY updated_at DESC LIMIT 100",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(json!({
+                    "task_id": r.get::<_, String>(0)?,
+                    "title": r.get::<_, String>(1)?,
+                    "status": r.get::<_, String>(2)?,
+                    "updated_at": r.get::<_, i64>(3)?,
+                    "worker_id": r.get::<_, Option<String>>(4)?,
+                    "attempt": Value::Null,
+                    "brief": "",
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!(rows))
+    }
+
+    pub fn worker_worktree(&self, worker_id: &str) -> StoreResult<Option<String>> {
+        let v = self
+            .conn
+            .query_row(
+                "SELECT a.worktree_path FROM attempts a JOIN tasks t ON t.id=a.task_id
+                 WHERE t.worker_id=?1 AND a.worktree_path IS NOT NULL
+                 ORDER BY t.enqueue_seq DESC, a.attempt_no DESC LIMIT 1",
+                params![worker_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(v)
+    }
+
+    pub fn worker_handle_for_attempt(
+        &self,
+        task_id: &str,
+        expected_attempt_id: Option<&str>,
+    ) -> StoreResult<Value> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, backend_handle, state FROM attempts WHERE task_id=?1
+                 ORDER BY attempt_no DESC LIMIT 1",
+                [task_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((attempt_id, handle, state)) = row else {
+            return Ok(json!({"attempt_id": null, "handle": null, "state": null}));
+        };
+        if let Some(expected) = expected_attempt_id
+            && expected != attempt_id
+        {
+            return rejected(
+                "stale_target",
+                "terminal target attempt changed; reopen the terminal tab",
+            );
+        }
+        Ok(json!({"attempt_id": attempt_id, "handle": handle, "state": state}))
+    }
+
+    pub fn worker_diff_context(&self, worker_id: &str) -> StoreResult<Value> {
+        let context = self.worker_context(worker_id)?;
+        let row = self
+            .conn
+            .query_row(
+                "SELECT a.id, a.base_commit, a.worktree_path
+                 FROM attempts a JOIN tasks t ON t.id=a.task_id
+                 WHERE t.worker_id=?1
+                 ORDER BY t.enqueue_seq DESC, a.attempt_no DESC LIMIT 1",
+                [worker_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (attempt_id, base_commit, worktree_path) =
+            row.map_or((None, None, None), |(a, b, w)| (Some(a), b, w));
+        Ok(json!({
+            "worker_id": worker_id,
+            "host": context["host"],
+            "attempt_id": attempt_id,
+            "base_commit": base_commit,
+            "worktree_path": worktree_path.or_else(|| {
+                context["worktree_path"].as_str().map(str::to_owned)
+            }),
+        }))
+    }
+
+    pub fn attempt_context(&self, attempt_id: &str) -> StoreResult<Value> {
+        if attempt_id.is_empty()
+            || attempt_id.len() > 128
+            || !attempt_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return rejected("invalid_argument", "invalid attempt_id");
+        }
+        let row = self
+            .conn
+            .query_row(
+                "SELECT a.task_id, a.state, t.worker_id, COALESCE(w.host,'local')
+                 FROM attempts a JOIN tasks t ON t.id=a.task_id
+                 LEFT JOIN workers w ON w.id=t.worker_id
+                 WHERE a.id=?1",
+                [attempt_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((task_id, state, worker_id, host)) = row else {
+            return rejected("not_found", "attempt not found");
+        };
+        Ok(json!({
+            "attempt_id": attempt_id,
+            "task_id": task_id,
+            "state": state,
+            "worker_id": worker_id,
+            "host": host,
+        }))
+    }
+
+    pub fn worker_context(&self, worker_id: &str) -> StoreResult<Value> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT title, repo_path, rex_session_label, host FROM workers WHERE id=?1",
+                [worker_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((title, repo_path, label, host)) = row else {
+            return rejected("not_found", "worker not found");
+        };
+        let agent_label: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT label FROM worker_blocks
+                 WHERE worker_id=?1 AND kind='agent' AND state='open'
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                [worker_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(json!({
+            "worker_id": worker_id,
+            "title": title,
+            "repo_path": repo_path,
+            "rex_session_label": label.unwrap_or_else(|| rex_session_label(worker_id)),
+            "host": host,
+            "worktree_path": self.worker_worktree(worker_id)?,
+            "agent_label": agent_label,
+            "blocks": self.worker_blocks(worker_id)?,
+        }))
+    }
+
+    pub fn worker_blocks(&self, worker_id: &str) -> StoreResult<Value> {
+        Ok(json!(
+            self.all_open_blocks()?
+                .into_iter()
+                .filter(|b| b["worker_id"] == worker_id)
+                .collect::<Vec<_>>()
+        ))
+    }
+
+    fn all_open_blocks(&self) -> StoreResult<Vec<Value>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, worker_id, kind, name, label, command_json, cwd, state, attempt_id, created_at,
+                    rex_block_id, program_state, program_kind, program_msg, program_app,
+                    program_title, program_progress, pwd, title, resume_json, last_event_at
+             FROM worker_blocks WHERE state='open'
+             ORDER BY CASE kind WHEN 'agent' THEN 0 ELSE 1 END, created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(json!({
+                    "block_id": r.get::<_, String>(0)?,
+                    "worker_id": r.get::<_, String>(1)?,
+                    "kind": r.get::<_, String>(2)?,
+                    "name": r.get::<_, String>(3)?,
+                    "label": r.get::<_, String>(4)?,
+                    "command": r.get::<_, Option<String>>(5)?
+                        .and_then(|v| serde_json::from_str::<Value>(&v).ok()),
+                    "cwd": r.get::<_, Option<String>>(6)?,
+                    "state": r.get::<_, String>(7)?,
+                    "attempt_id": r.get::<_, Option<String>>(8)?,
+                    "created_at": r.get::<_, i64>(9)?,
+                    "rex_block_id": r.get::<_, Option<String>>(10)?,
+                    "program_state": r.get::<_, Option<String>>(11)?,
+                    "program_kind": r.get::<_, Option<String>>(12)?,
+                    "program_msg": r.get::<_, Option<String>>(13)?,
+                    "program_app": r.get::<_, Option<String>>(14)?,
+                    "program_title": r.get::<_, Option<String>>(15)?,
+                    "program_progress": r.get::<_, Option<i64>>(16)?,
+                    "pwd": r.get::<_, Option<String>>(17)?,
+                    "title": r.get::<_, Option<String>>(18)?,
+                    "resume": r.get::<_, Option<String>>(19)?
+                        .and_then(|v| serde_json::from_str::<Value>(&v).ok()),
+                    "last_event_at": r.get::<_, Option<i64>>(20)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn open_block_handles(&self) -> StoreResult<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT b.id, b.handle FROM worker_blocks b JOIN workers w ON w.id=b.worker_id
+             WHERE b.state='open' AND w.rex_state != 'missing' ORDER BY b.updated_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn open_sidecar(&self, worker_id: &str, name: &str) -> StoreResult<Option<Value>> {
+        let blocks = self.worker_blocks(worker_id)?;
+        Ok(blocks.as_array().and_then(|rows| {
+            rows.iter()
+                .find(|b| b["kind"] == "sidecar" && b["name"] == name)
+                .cloned()
+        }))
+    }
+
+    pub fn record_sidecar(&mut self, record: SidecarRecord<'_>) -> StoreResult<Value> {
+        let id = new_id("block");
+        let now = now_secs();
+        self.conn.execute(
+            "UPDATE workers SET rex_session_label=?2,
+             rex_session_id=COALESCE(?4, rex_session_id), rex_state='online',
+             last_seen_at=?3, updated_at=?3 WHERE id=?1",
+            params![
+                record.worker_id,
+                record.session_label,
+                now,
+                record.rex_session_id
+            ],
+        )?;
+        self.conn.execute(
+            "INSERT INTO worker_blocks
+             (id, worker_id, kind, name, label, handle, command_json, cwd, state, rex_block_id, created_at, updated_at)
+             VALUES (?1,?2,'sidecar',?3,?4,?5,?6,?7,'open',?9,?8,?8)",
+            params![
+                id,
+                record.worker_id,
+                record.name,
+                record.label,
+                record.handle,
+                record.command.to_string(),
+                record.cwd,
+                now,
+                record.rex_block_id
+            ],
+        )?;
+        Ok(json!({
+            "block_id": id, "worker_id": record.worker_id, "kind": "sidecar",
+            "name": record.name, "label": record.label,
+            "command": record.command, "cwd": record.cwd, "state": "open",
+        }))
+    }
+
+    pub fn get_block(&self, block_id: &str) -> StoreResult<Value> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, worker_id, kind, name, label, handle, command_json, cwd, state
+                 FROM worker_blocks WHERE id=?1",
+                [block_id],
+                |r| {
+                    Ok(json!({
+                        "block_id": r.get::<_, String>(0)?,
+                        "worker_id": r.get::<_, String>(1)?,
+                        "kind": r.get::<_, String>(2)?,
+                        "name": r.get::<_, String>(3)?,
+                        "label": r.get::<_, String>(4)?,
+                        "handle": r.get::<_, String>(5)?,
+                        "command": r.get::<_, Option<String>>(6)?
+                            .and_then(|v| serde_json::from_str::<Value>(&v).ok()),
+                        "cwd": r.get::<_, Option<String>>(7)?,
+                        "state": r.get::<_, String>(8)?,
+                    }))
+                },
+            )
+            .optional()?;
+        match row {
+            Some(v) => Ok(v),
+            None => rejected("not_found", "block not found"),
+        }
+    }
+
+    pub fn mark_block_closed(&mut self, block_id: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE worker_blocks SET state='closed', updated_at=?2 WHERE id=?1",
+            params![block_id, now_secs()],
+        )?;
+        Ok(())
+    }
+
+    /// Agent blocks beyond the newest `keep`, for pruning before a
+    /// follow-up attempt starts. Sidecars are never pruned here.
+    pub fn stale_agent_blocks(
+        &self,
+        worker_id: &str,
+        keep: usize,
+    ) -> StoreResult<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, handle FROM worker_blocks
+             WHERE worker_id=?1 AND kind='agent' AND state='open'
+             ORDER BY created_at DESC, rowid DESC",
+        )?;
+        let rows = stmt
+            .query_map([worker_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().skip(keep).collect())
+    }
+
+    pub fn list_workers(&self) -> StoreResult<Value> {
+        let mut stmt = self.conn.prepare(
+            "SELECT w.id, w.title, w.repo_path, w.updated_at, w.host, w.rex_session_label,
+                    w.rex_session_id, w.rex_state, w.adopted, w.client_count, w.last_seen_at, w.restored_at,
+                    (SELECT t.id FROM tasks t WHERE t.worker_id=w.id
+                     ORDER BY t.enqueue_seq DESC LIMIT 1),
+                    (SELECT t.title FROM tasks t WHERE t.worker_id=w.id
+                     ORDER BY t.enqueue_seq DESC LIMIT 1),
+                    (SELECT t.status FROM tasks t WHERE t.worker_id=w.id
+                     ORDER BY t.enqueue_seq DESC LIMIT 1),
+                    (SELECT COUNT(*) FROM tasks t WHERE t.worker_id=w.id AND t.status='queued'),
+                    (SELECT a.agent_state FROM attempts a JOIN tasks t ON t.id=a.task_id
+                     WHERE t.worker_id=w.id ORDER BY t.enqueue_seq DESC, a.attempt_no DESC LIMIT 1)
+             FROM workers w WHERE w.archived=0 ORDER BY w.updated_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(json!({
+                    "worker_id": r.get::<_, String>(0)?,
+                    "title": r.get::<_, String>(1)?,
+                    "repo_path": r.get::<_, Option<String>>(2)?,
+                    "updated_at": r.get::<_, i64>(3)?,
+                    "host": r.get::<_, String>(4)?,
+                    "rex_session_label": r.get::<_, Option<String>>(5)?,
+                    "rex_session_id": r.get::<_, Option<String>>(6)?,
+                    "rex_state": r.get::<_, String>(7)?,
+                    "adopted": r.get::<_, i64>(8)? != 0,
+                    "client_count": r.get::<_, i64>(9)?,
+                    "last_seen_at": r.get::<_, Option<i64>>(10)?,
+                    "restored_at": r.get::<_, Option<i64>>(11)?,
+                    "latest_task_id": r.get::<_, Option<String>>(12)?,
+                    "latest_task_title": r.get::<_, Option<String>>(13)?,
+                    "latest_task_status": r.get::<_, Option<String>>(14)?,
+                    "queued": r.get::<_, i64>(15)?,
+                    "agent_state": r.get::<_, Option<String>>(16)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let blocks = self.all_open_blocks()?;
+        let mut rows = rows;
+        for row in &mut rows {
+            let worker_id = row["worker_id"].as_str().unwrap_or("").to_string();
+            if row["rex_session_label"].is_null() {
+                row["rex_session_label"] = json!(rex_session_label(&worker_id));
+            }
+            row["blocks"] = json!(
+                blocks
+                    .iter()
+                    .filter(|b| b["worker_id"] == worker_id.as_str())
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
+        }
+        Ok(json!(rows))
+    }
+
+    fn find_block_for_rex_event(
+        &self,
+        rex_block_id: Option<&str>,
+        label: Option<&str>,
+        session_id: Option<&str>,
+    ) -> StoreResult<Option<BlockMatch>> {
+        // (block_id, worker_id, attempt_id, previous program_state)
+        // Prefer the immutable Rex block ID; fall back to label within
+        // the session, then to a unique label. This tolerates events
+        // arriving before creation IDs were recorded.
+        let mut stmt = self.conn.prepare(
+            "SELECT b.id, b.worker_id, b.attempt_id, b.program_state,
+                    b.rex_block_id, b.label, w.rex_session_id
+             FROM worker_blocks b JOIN workers w ON w.id=b.worker_id
+             WHERE b.state='open'
+             ORDER BY b.updated_at DESC",
+        )?;
+        let rows: Vec<BlockMatchRow> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        let pick = |row: &BlockMatchRow| {
+            Some((row.0.clone(), row.1.clone(), row.2.clone(), row.3.clone()))
+        };
+        if let Some(id) = rex_block_id
+            && let Some(row) = rows.iter().find(|row| row.4.as_deref() == Some(id))
+        {
+            return Ok(pick(row));
+        }
+        if let Some(label) = label {
+            let labelled: Vec<_> = rows.iter().filter(|row| row.5 == label).collect();
+            if let Some(session_id) = session_id
+                && let Some(row) = labelled
+                    .iter()
+                    .find(|row| row.6.as_deref() == Some(session_id))
+            {
+                return Ok(pick(row));
+            }
+            if labelled.len() == 1 {
+                return Ok(pick(labelled[0]));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn rex_program_status_by_handle(
+        &mut self,
+        handle: &str,
+        record: &Value,
+    ) -> StoreResult<()> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT rex_block_id, label FROM worker_blocks WHERE handle=?1 AND state='open'",
+                [handle],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        if let Some((rex_block_id, label)) = row {
+            self.rex_program_status(rex_block_id.as_deref(), Some(&label), None, record)?;
+        }
+        Ok(())
+    }
+
+    pub fn workers_for_reconcile(&self) -> StoreResult<Vec<Value>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, host, rex_session_label, rex_session_id, rex_state
+             FROM workers WHERE archived=0 AND rex_session_label IS NOT NULL",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(json!({
+                    "worker_id": r.get::<_, String>(0)?,
+                    "host": r.get::<_, String>(1)?,
+                    "rex_session_label": r.get::<_, Option<String>>(2)?,
+                    "rex_session_id": r.get::<_, Option<String>>(3)?,
+                    "rex_state": r.get::<_, String>(4)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn mark_worker_rex_state(
+        &mut self,
+        worker_id: &str,
+        state: &str,
+        session_id: Option<&str>,
+    ) -> StoreResult<()> {
+        let previous: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT rex_state, title FROM workers WHERE id=?1",
+                [worker_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let now = now_secs();
+        self.conn.execute(
+            "UPDATE workers SET rex_state=?2,
+             rex_session_id=COALESCE(?3, rex_session_id),
+             last_seen_at=CASE WHEN ?2='online' THEN ?4 ELSE last_seen_at END,
+             restored_at=CASE WHEN rex_state='missing' AND ?2='online' THEN ?4 ELSE restored_at END
+             WHERE id=?1",
+            params![worker_id, state, session_id, now],
+        )?;
+        if let Some((previous, title)) = previous
+            && previous == "missing"
+            && state == "online"
+        {
+            self.add_reception_message(
+                "reception",
+                &format!("The Rex session for \"{title}\" was restored."),
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn reconcile_worker_blocks(
+        &mut self,
+        worker_id: &str,
+        existing: &[(Option<String>, Option<String>)],
+    ) -> StoreResult<()> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, rex_block_id, label FROM worker_blocks
+             WHERE worker_id=?1 AND state='open'",
+        )?;
+        let rows: Vec<(String, Option<String>, String)> = stmt
+            .query_map([worker_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+        for (block_id, rex_block_id, label) in rows {
+            let present = existing.iter().any(|(id, existing_label)| {
+                (rex_block_id.is_some() && id == &rex_block_id)
+                    || existing_label.as_deref() == Some(label.as_str())
+            });
+            if present {
+                if let Some((id, _)) = existing
+                    .iter()
+                    .find(|(_, existing_label)| existing_label.as_deref() == Some(label.as_str()))
+                {
+                    self.conn.execute(
+                        "UPDATE worker_blocks SET rex_block_id=COALESCE(?2, rex_block_id),
+                         last_event_at=?3 WHERE id=?1",
+                        params![block_id, id, now_secs()],
+                    )?;
+                }
+            } else {
+                self.mark_block_closed(&block_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve unknown attempts when Rex evidence is decisive:
+    /// agent block gone, or program reported done/error. Working or
+    /// blocked attempts stay unknown (dispatch remains paused) because
+    /// Ryugu cannot prove the original worker is still the owner.
+    pub fn auto_resolve_unknown_from_rex(&mut self) -> StoreResult<u32> {
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id, t.status, b.state, b.program_state
+             FROM attempts a JOIN tasks t ON t.id=a.task_id
+             LEFT JOIN worker_blocks b ON b.attempt_id=a.id AND b.kind='agent'
+             WHERE a.state='unknown' AND a.slot_released_at IS NULL",
+        )?;
+        let rows: Vec<(String, String, Option<String>, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+        let mut resolved = 0;
+        for (attempt_id, task_status, block_state, program_state) in rows {
+            let decisive = block_state.as_deref() == Some("closed")
+                || matches!(program_state.as_deref(), Some("done" | "error"));
+            if !decisive {
+                continue;
+            }
+            if task_status == "done" {
+                self.worker_exited(&attempt_id, 0)?;
+            } else {
+                self.resolve_unknown(&attempt_id, "fail")?;
+            }
+            resolved += 1;
+        }
+        Ok(resolved)
+    }
+
+    pub fn rex_block_created(
+        &mut self,
+        rex_block_id: Option<&str>,
+        label: Option<&str>,
+        session_id: Option<&str>,
+    ) -> StoreResult<()> {
+        if let Some((block_id, worker_id, _, _)) =
+            self.find_block_for_rex_event(rex_block_id, label, session_id)?
+        {
+            let now = now_secs();
+            self.conn.execute(
+                "UPDATE worker_blocks SET rex_block_id=COALESCE(?2, rex_block_id),
+                 last_event_at=?3, updated_at=?3 WHERE id=?1",
+                params![block_id, rex_block_id, now],
+            )?;
+            self.conn.execute(
+                "UPDATE workers SET rex_session_id=COALESCE(?2, rex_session_id),
+                 rex_state='online', last_seen_at=?3 WHERE id=?1",
+                params![worker_id, session_id, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn rex_program_status(
+        &mut self,
+        rex_block_id: Option<&str>,
+        label: Option<&str>,
+        session_id: Option<&str>,
+        record: &Value,
+    ) -> StoreResult<()> {
+        let Some((block_id, worker_id, attempt_id, previous)) =
+            self.find_block_for_rex_event(rex_block_id, label, session_id)?
+        else {
+            return Ok(());
+        };
+        let state = record["state"].as_str().unwrap_or("idle");
+        if !matches!(
+            state,
+            "idle" | "working" | "done" | "blocked" | "error" | "clear"
+        ) {
+            return Ok(());
+        }
+        let now = now_secs();
+        if state == "clear" {
+            self.conn.execute(
+                "UPDATE worker_blocks SET program_state=NULL, program_kind=NULL,
+                 program_msg=NULL, program_progress=NULL, last_event_at=?2, updated_at=?2
+                 WHERE id=?1",
+                params![block_id, now],
+            )?;
+            return Ok(());
+        }
+        // msg/title arrive decoded in events; tolerate base64-looking
+        // values from program_status queries by leaving them as-is if
+        // they are not plain text with spaces.
+        let text = |key: &str| {
+            record[key]
+                .as_str()
+                .map(|v| v.chars().take(500).collect::<String>())
+        };
+        self.conn.execute(
+            "UPDATE worker_blocks SET rex_block_id=COALESCE(?2, rex_block_id),
+             program_state=?3, program_kind=?4, program_msg=?5, program_app=?6,
+             program_title=?7, program_progress=?8, last_event_at=?9, updated_at=?9
+             WHERE id=?1",
+            params![
+                block_id,
+                rex_block_id,
+                state,
+                text("kind"),
+                text("msg"),
+                text("app"),
+                text("title"),
+                record["progress"].as_i64(),
+                now
+            ],
+        )?;
+        self.conn.execute(
+            "UPDATE workers SET rex_state='online', last_seen_at=?2 WHERE id=?1",
+            params![worker_id, now],
+        )?;
+        if let Some(attempt_id) = &attempt_id {
+            let agent_state = match (state, record["kind"].as_str()) {
+                ("working", _) => "busy",
+                ("blocked", Some("permission")) => "waiting_permission",
+                ("blocked", _) => "waiting_question",
+                ("idle" | "done" | "error", _) => "idle",
+                _ => "unknown",
+            };
+            self.conn.execute(
+                "UPDATE attempts SET agent_state=?2 WHERE id=?1 AND slot_released_at IS NULL",
+                params![attempt_id, agent_state],
+            )?;
+        }
+        if state == "blocked" && previous.as_deref() != Some("blocked") {
+            let worker_title: String = self.conn.query_row(
+                "SELECT title FROM workers WHERE id=?1",
+                [&worker_id],
+                |r| r.get(0),
+            )?;
+            let detail = text("msg").unwrap_or_else(|| "waiting for input".into());
+            let alert_key = format!("blocked:{block_id}:{now}");
+            let inserted = self.conn.execute(
+                "INSERT OR IGNORE INTO manager_alerts(task_id, alert_key, created_at)
+                 VALUES (?1, ?2, ?3)",
+                params![alert_key, alert_key, now],
+            )?;
+            if inserted > 0 {
+                self.add_reception_message(
+                    "reception",
+                    &format!("⚠️ \"{worker_title}\" is waiting for input: {detail}"),
+                    None,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn rex_block_metadata(
+        &mut self,
+        rex_block_id: Option<&str>,
+        label: Option<&str>,
+        session_id: Option<&str>,
+        pwd: Option<&str>,
+        title: Option<&str>,
+        resume: Option<&Value>,
+    ) -> StoreResult<()> {
+        if let Some((block_id, worker_id, _, _)) =
+            self.find_block_for_rex_event(rex_block_id, label, session_id)?
+        {
+            let now = now_secs();
+            self.conn.execute(
+                "UPDATE worker_blocks SET rex_block_id=COALESCE(?2, rex_block_id),
+                 pwd=COALESCE(?3, pwd), title=COALESCE(?4, title),
+                 resume_json=COALESCE(?5, resume_json), last_event_at=?6, updated_at=?6
+                 WHERE id=?1",
+                params![
+                    block_id,
+                    rex_block_id,
+                    pwd,
+                    title,
+                    resume.map(std::string::ToString::to_string),
+                    now
+                ],
+            )?;
+            self.conn.execute(
+                "UPDATE workers SET rex_state='online', last_seen_at=?2 WHERE id=?1",
+                params![worker_id, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn rex_block_closed(
+        &mut self,
+        rex_block_id: Option<&str>,
+        label: Option<&str>,
+        session_id: Option<&str>,
+    ) -> StoreResult<()> {
+        if let Some((block_id, _, _, _)) =
+            self.find_block_for_rex_event(rex_block_id, label, session_id)?
+        {
+            self.mark_block_closed(&block_id)?;
+        }
+        Ok(())
+    }
+
+    pub fn rex_child_exited(
+        &mut self,
+        rex_block_id: Option<&str>,
+        label: Option<&str>,
+        session_id: Option<&str>,
+        exit_code: i32,
+    ) -> StoreResult<()> {
+        if let Some((_, _, Some(attempt_id), _)) =
+            self.find_block_for_rex_event(rex_block_id, label, session_id)?
+        {
+            self.worker_exited(&attempt_id, exit_code)?;
+        }
+        Ok(())
+    }
+
+    pub fn rex_session_presence(
+        &mut self,
+        session_id: Option<&str>,
+        label: Option<&str>,
+        state: &str,
+        client_delta: i64,
+    ) -> StoreResult<()> {
+        let now = now_secs();
+        self.conn.execute(
+            "UPDATE workers SET rex_state=?3, last_seen_at=?4,
+             client_count=MAX(0, client_count + ?5),
+             restored_at=CASE WHEN rex_state='missing' AND ?3='online' THEN ?4 ELSE restored_at END
+             WHERE (?1 IS NOT NULL AND rex_session_id=?1)
+                OR (?1 IS NULL AND ?2 IS NOT NULL AND rex_session_label=?2)",
+            params![session_id, label, state, now, client_delta],
+        )?;
+        Ok(())
+    }
+
+    /// Manager attention alerts: one chat message per task that
+    /// enters failed / `needs_attention`.
+    pub fn manager_alerts(&mut self) -> StoreResult<()> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, status FROM tasks
+             WHERE status IN ('failed','needs_attention')
+               AND id NOT IN (SELECT task_id FROM manager_alerts)",
+        )?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+        // Pacing: if an alert is already unread (no user message
+        // since), queue further alerts instead of flooding the chat.
+        let last_user: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(id),0) FROM reception_messages WHERE role='user'",
+            [],
+            |r| r.get(0),
+        )?;
+        let last_alert: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(id),0) FROM reception_messages
+             WHERE role='reception' AND body LIKE '⚠️%'",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut unread = last_alert > last_user;
+        for (id, title, status) in rows {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO manager_alerts(task_id, created_at) VALUES (?1, ?2)",
+                params![id, now_secs()],
+            )?;
+            if unread {
+                let pending = self.setting("pending_alerts")?.unwrap_or_default();
+                let mut list: Vec<String> = serde_json::from_str(&pending).unwrap_or_default();
+                list.push(format!("\"{title}\" {status}"));
+                self.set_setting("pending_alerts", &serde_json::to_string(&list).unwrap())?;
+            } else {
+                self.add_reception_message(
+                    "reception",
+                    &format!("⚠️ \"{title}\" is now {status}. Check DETAIL."),
+                    None,
+                )?;
+                unread = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn adopt_worker(
+        &mut self,
+        name: &str,
+        session_label: &str,
+        session_id: Option<&str>,
+        host: &str,
+        repo_path: Option<&str>,
+        blocks: &[Value],
+    ) -> StoreResult<Value> {
+        if let Some(existing) = self
+            .conn
+            .query_row(
+                "SELECT id FROM workers WHERE host=?1 AND rex_session_label=?2 AND archived=0",
+                params![host, session_label],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Ok(json!({"worker_id": existing, "adopted": true, "existing": true}));
+        }
+        let worker_id = new_id("worker");
+        let now = now_secs();
+        self.conn.execute(
+            "INSERT INTO workers
+             (id,title,repo_path,claude_session_id,host,rex_session_label,rex_session_id,
+              rex_state,adopted,last_seen_at,created_at,updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,'online',1,?8,?8,?8)",
+            params![
+                worker_id,
+                name,
+                repo_path,
+                new_uuid(),
+                host,
+                session_label,
+                session_id,
+                now
+            ],
+        )?;
+        for block in blocks {
+            let label = block["label"].as_str().unwrap_or("");
+            if label.is_empty() || label == "anchor" {
+                continue;
+            }
+            let name = block["name"].as_str().unwrap_or(label);
+            self.conn.execute(
+                "INSERT OR IGNORE INTO worker_blocks
+                 (id,worker_id,kind,name,label,handle,state,rex_block_id,created_at,updated_at)
+                 VALUES (?1,?2,'sidecar',?3,?4,?5,'open',?6,?7,?7)",
+                params![
+                    new_id("block"),
+                    worker_id,
+                    name,
+                    label,
+                    block["handle"].as_str().unwrap_or(""),
+                    block["rex_block_id"].as_str(),
+                    now
+                ],
+            )?;
+        }
+        Ok(json!({"worker_id": worker_id, "adopted": true, "existing": false}))
+    }
+
+    pub fn rename_worker(&mut self, worker_id: &str, name: &str) -> StoreResult<()> {
+        if name.trim().is_empty() || name.chars().count() > 100 {
+            return rejected("invalid_argument", "name must be 1..=100 chars");
+        }
+        let n = self.conn.execute(
+            "UPDATE workers SET title=?2, updated_at=?3 WHERE id=?1",
+            params![worker_id, name.trim(), now_secs()],
+        )?;
+        if n == 0 {
+            return rejected("not_found", "worker not found");
+        }
+        Ok(())
+    }
+
+    pub fn set_task_worker_cmd(&mut self, task_id: &str, cmd: &Value) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE tasks SET worker_cmd_json=?2 WHERE id=?1",
+            params![task_id, cmd.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn snapshot(&self) -> StoreResult<Value> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, t.title, t.brief, t.repo_path, t.priority, t.enqueue_seq,
+                    t.status, t.revision, t.result_json, t.created_at, t.updated_at,
+                    a.id, a.attempt_no, a.state, a.agent_state, a.worktree_path,
+                    a.branch, a.base_commit, t.worker_id
+             FROM tasks t
+             LEFT JOIN attempts a ON a.task_id = t.id
+                  AND a.attempt_no = (SELECT MAX(attempt_no) FROM attempts WHERE task_id = t.id)
+             WHERE t.archived = 0
+             ORDER BY t.enqueue_seq ASC",
+        )?;
+        let tasks = stmt
+            .query_map([], |r| {
+                Ok(json!({
+                    "task_id": r.get::<_, String>(0)?,
+                    "title": r.get::<_, String>(1)?,
+                    "brief": r.get::<_, String>(2)?,
+                    "repo_path": r.get::<_, Option<String>>(3)?,
+                    "priority": r.get::<_, i64>(4)?,
+                    "enqueue_seq": r.get::<_, i64>(5)?,
+                    "status": r.get::<_, String>(6)?,
+                    "revision": r.get::<_, i64>(7)?,
+                    "result": r.get::<_, Option<String>>(8)?
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                    "created_at": r.get::<_, i64>(9)?,
+                    "updated_at": r.get::<_, i64>(10)?,
+                    "worker_id": r.get::<_, Option<String>>(18)?,
+                    "attempt": match r.get::<_, Option<String>>(11)? {
+                        Some(id) => json!({
+                            "attempt_id": id,
+                            "attempt_no": r.get::<_, Option<i64>>(12)?,
+                            "state": r.get::<_, Option<String>>(13)?,
+                            "agent_state": r.get::<_, Option<String>>(14)?,
+                            "worktree_path": r.get::<_, Option<String>>(15)?,
+                            "branch": r.get::<_, Option<String>>(16)?,
+                            "base_commit": r.get::<_, Option<String>>(17)?,
+                        }),
+                        None => Value::Null,
+                    },
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let mut stmt = self.conn.prepare(
+            "SELECT request_id, task_id, attempt_id, kind, payload_json, revision, created_at
+             FROM inbox_items WHERE status='open' ORDER BY created_at ASC",
+        )?;
+        let inbox = stmt
+            .query_map([], |r| {
+                Ok(json!({
+                    "request_id": r.get::<_, String>(0)?,
+                    "task_id": r.get::<_, Option<String>>(1)?,
+                    "attempt_id": r.get::<_, Option<String>>(2)?,
+                    "kind": r.get::<_, String>(3)?,
+                    "payload": serde_json::from_str::<Value>(&r.get::<_, String>(4)?)
+                        .unwrap_or(Value::Null),
+                    "revision": r.get::<_, i64>(5)?,
+                    "created_at": r.get::<_, i64>(6)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let last_seq: i64 =
+            self.conn
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+        Ok(json!({
+            "tasks": tasks,
+            "inbox": inbox,
+            "worker_limit": self.worker_limit().get(),
+            "paused": self.paused(),
+            "reserved_slots": self.reserved_slots()?,
+            "unknown_attempts": self.unknown_attempts()?,
+            "reception_messages": self.reception_history(100)?,
+            "schedules": self.list_schedules()?,
+            "archived_tasks": self.archived_tasks()?,
+            "workers": self.list_workers()?,
+            "detail_config": self.detail_config(),
+            "last_seq": last_seq,
+        }))
+    }
+
+    pub fn events_since(&self, seq: i64, limit: i64) -> StoreResult<Value> {
+        let limit = limit.clamp(1, 1000);
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, event_type, payload_json, created_at FROM events
+             WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
+        )?;
+        let events = stmt
+            .query_map(params![seq, limit], |r| {
+                Ok(json!({
+                    "seq": r.get::<_, i64>(0)?,
+                    "type": r.get::<_, String>(1)?,
+                    "payload": serde_json::from_str::<Value>(&r.get::<_, String>(2)?)
+                        .unwrap_or(Value::Null),
+                    "created_at": r.get::<_, i64>(3)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!({"events": events}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enqueue(s: &mut Store, title: &str) -> String {
+        s.enqueue(title, "brief", None, 0, None, None).unwrap()["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn schedule_fires_once_and_skips_while_pending() {
+        let mut s = Store::open_in_memory().unwrap();
+        let v = s
+            .create_schedule(
+                &ScheduleSpec::parse(UnvalidatedScheduleSpec {
+                    title: "daily report",
+                    brief: "brief",
+                    repo_path: None,
+                    priority: 0,
+                    kind: "interval",
+                    interval_secs: Some(3600),
+                    daily_hhmm: None,
+                    idempotency_key: None,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let id = v["schedule_id"].as_str().unwrap().to_string();
+        let now = now_secs();
+        s.conn
+            .execute(
+                "UPDATE schedules SET next_run_at=?1 WHERE id=?2",
+                params![now - 10, id],
+            )
+            .unwrap();
+        let fired = s.fire_due_schedules(now).unwrap();
+        assert_eq!(fired.len(), 1);
+        // Next slot advanced; forcing due again skips while task pending.
+        s.conn
+            .execute(
+                "UPDATE schedules SET next_run_at=?1 WHERE id=?2",
+                params![now - 10, id],
+            )
+            .unwrap();
+        let fired = s.fire_due_schedules(now).unwrap();
+        assert_eq!(fired, [] as [std::string::String; 0]);
+        let snap = s.snapshot().unwrap();
+        assert_eq!(snap["schedules"].as_array().unwrap().len(), 1);
+        assert_eq!(snap["tasks"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reception_messages_roundtrip() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.add_reception_message("user", "hello", None).unwrap();
+        s.add_reception_message(
+            "reception",
+            "Enqueued: hello",
+            Some(&json!({"task_id": "task_x"})),
+        )
+        .unwrap();
+        let hist = s.reception_history(10).unwrap();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0]["body"], "hello");
+        assert_eq!(hist[1]["meta"]["task_id"], "task_x");
+        assert!(s.add_reception_message("bogus", "x", None).is_err());
+    }
+
+    #[test]
+    fn slot_limit_includes_preparing_attempts() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.set_worker_limit(WorkerLimit::new(2).unwrap()).unwrap();
+        for i in 0..4 {
+            enqueue(&mut s, &format!("t{i}"));
+        }
+        assert!(s.claim_next().unwrap().is_some());
+        assert!(s.claim_next().unwrap().is_some());
+        // Both attempts are still 'preparing' (dispatching): no third.
+        assert!(s.claim_next().unwrap().is_none());
+        assert_eq!(s.reserved_slots().unwrap(), 2);
+    }
+
+    #[test]
+    fn enqueue_idempotency() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = s.enqueue("x", "b", None, 0, Some("k1"), None).unwrap();
+        let b = s.enqueue("x", "b", None, 0, Some("k1"), None).unwrap();
+        assert_eq!(a["task_id"], b["task_id"]);
+        assert_eq!(b["deduplicated"], true);
+    }
+
+    #[test]
+    fn priority_then_fifo_dispatch() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.set_worker_limit(WorkerLimit::new(1).unwrap()).unwrap();
+        enqueue(&mut s, "low");
+        s.enqueue("high", "b", None, 10, None, None).unwrap();
+        let claim = s.claim_next().unwrap().unwrap();
+        assert_eq!(claim.title, "high");
+    }
+
+    #[test]
+    fn paused_scheduler_does_not_dispatch() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "t");
+        s.set_paused(true).unwrap();
+        assert!(s.claim_next().unwrap().is_none());
+    }
+
+    #[test]
+    fn answer_is_single_and_revision_checked() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "t");
+        let claim = s.claim_next().unwrap().unwrap();
+        let payload = json!({
+            "summary": "s", "decision_needed": "d", "background": "b",
+            "impact": "i", "recommendation": "r"
+        });
+        let req = s
+            .ask_human(
+                Some(&claim.attempt_id),
+                Some(&claim.capability),
+                "permission",
+                &payload,
+                None,
+            )
+            .unwrap();
+        let rid = req["request_id"].as_str().unwrap().to_string();
+        // Stale revision rejected.
+        assert!(
+            s.answer_inbox(&rid, 99, &json!({"decision": "allow"}), "op")
+                .is_err()
+        );
+        s.answer_inbox(&rid, 1, &json!({"decision": "allow"}), "op")
+            .unwrap();
+        // Second answer rejected.
+        assert!(
+            s.answer_inbox(&rid, 2, &json!({"decision": "deny"}), "op")
+                .is_err()
+        );
+        let ans = s.inbox_answer(&rid).unwrap();
+        assert_eq!(ans["answer"]["decision"], "allow");
+    }
+
+    #[test]
+    fn ask_human_requires_structured_card() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "t");
+        let claim = s.claim_next().unwrap().unwrap();
+        let err = s.ask_human(
+            Some(&claim.attempt_id),
+            Some(&claim.capability),
+            "question",
+            &json!({"summary": "only"}),
+            None,
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn worker_cannot_act_for_other_attempt() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "a");
+        enqueue(&mut s, "b");
+        let c1 = s.claim_next().unwrap().unwrap();
+        let c2 = s.claim_next().unwrap().unwrap();
+        // c1's capability against c2's attempt must fail.
+        assert!(
+            s.report_result(&c2.attempt_id, &c1.capability, &json!({"summary": "x"}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn exit_without_report_fails_task_and_releases_slot() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.set_worker_limit(WorkerLimit::new(1).unwrap()).unwrap();
+        let t = enqueue(&mut s, "t");
+        let claim = s.claim_next().unwrap().unwrap();
+        s.confirm_spawn(&claim.operation_id, &claim.attempt_id, "123", None, None)
+            .unwrap();
+        s.worker_exited(&claim.attempt_id, 1).unwrap();
+        assert_eq!(s.reserved_slots().unwrap(), 0);
+        let snap = s.snapshot().unwrap();
+        assert_eq!(snap["tasks"][0]["task_id"], t);
+        assert_eq!(snap["tasks"][0]["status"], "failed");
+        // Retry is possible and creates a new attempt number.
+        s.retry_task(&t).unwrap();
+        let claim2 = s.claim_next().unwrap().unwrap();
+        assert_eq!(claim2.attempt_no, 2);
+    }
+
+    #[test]
+    fn report_then_exit_is_done() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "t");
+        let claim = s.claim_next().unwrap().unwrap();
+        s.report_result(
+            &claim.attempt_id,
+            &claim.capability,
+            &json!({"summary": "done"}),
+        )
+        .unwrap();
+        s.worker_exited(&claim.attempt_id, 0).unwrap();
+        let snap = s.snapshot().unwrap();
+        assert_eq!(snap["tasks"][0]["status"], "done");
+        assert_eq!(snap["reserved_slots"], 0);
+    }
+
+    #[test]
+    fn reconcile_blocks_dispatch_until_resolved() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "t1");
+        enqueue(&mut s, "t2");
+        let claim = s.claim_next().unwrap().unwrap();
+        // Simulate daemon restart with a live attempt.
+        let unknown = s.reconcile_on_startup().unwrap();
+        assert_eq!(unknown, 1);
+        assert!(s.claim_next().unwrap().is_none(), "dispatch must wait");
+        let snap = s.snapshot().unwrap();
+        assert_eq!(snap["tasks"][0]["status"], "needs_attention");
+        s.resolve_unknown(&claim.attempt_id, "requeue").unwrap();
+        assert!(s.claim_next().unwrap().is_some());
+    }
+
+    #[test]
+    fn cancel_queued_and_active() {
+        let mut s = Store::open_in_memory().unwrap();
+        let t1 = enqueue(&mut s, "queued");
+        assert!(s.cancel_task(&t1).unwrap().is_none());
+        let t2 = enqueue(&mut s, "active");
+        let claim = s.claim_next().unwrap().unwrap();
+        s.confirm_spawn(&claim.operation_id, &claim.attempt_id, "42", None, None)
+            .unwrap();
+        assert_eq!(s.cancel_task(&t2).unwrap().as_deref(), Some("42"));
+        s.worker_exited(&claim.attempt_id, -1).unwrap();
+        let snap = s.snapshot().unwrap();
+        let statuses: Vec<&str> = snap["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(statuses, vec!["cancelled", "cancelled"]);
+    }
+
+    #[test]
+    fn new_workers_get_kebab_names_and_continuations_reuse_worker() {
+        let mut s = Store::open_in_memory().unwrap();
+        let first = s
+            .enqueue_request(
+                EnqueueRequest::parse(UnvalidatedEnqueueRequest {
+                    title: "Haskell fibonacci",
+                    brief: "brief",
+                    ..UnvalidatedEnqueueRequest::default()
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(first["worker_name"], "haskell-fibonacci");
+        let follow_up = s
+            .enqueue_request(
+                EnqueueRequest::parse(UnvalidatedEnqueueRequest {
+                    title: "Report the full Haskell fibonacci source code",
+                    brief: "show the code",
+                    continuation_of_task_id: first["task_id"].as_str(),
+                    ..UnvalidatedEnqueueRequest::default()
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(follow_up["worker_id"], first["worker_id"]);
+        assert_eq!(follow_up["worker_name"], "haskell-fibonacci");
+        let snap = s.snapshot().unwrap();
+        assert_eq!(snap["workers"].as_array().unwrap().len(), 1);
+        assert_eq!(snap["tasks"].as_array().unwrap().len(), 2);
+
+        let named = s
+            .enqueue_request(
+                EnqueueRequest::parse(UnvalidatedEnqueueRequest {
+                    title: "Add authentication tests",
+                    brief: "brief",
+                    worker_name: Some("Auth Tests"),
+                    ..UnvalidatedEnqueueRequest::default()
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(named["worker_name"], "auth-tests");
+
+        let fallback = s
+            .enqueue_request(
+                EnqueueRequest::parse(UnvalidatedEnqueueRequest {
+                    title: "CSV speedup",
+                    brief: "brief",
+                    ..UnvalidatedEnqueueRequest::default()
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(fallback["worker_name"], "csv-speedup");
+    }
+
+    #[test]
+    fn detail_config_can_be_customized_and_reset() {
+        let mut s = Store::open_in_memory().unwrap();
+        assert_eq!(s.detail_config()["is_default"], true);
+        let config = s
+            .set_detail_config(&DetailConfig::parse_strings(["result", "summary"]).unwrap())
+            .unwrap();
+        assert_eq!(config["sections"], json!(["result", "summary"]));
+        assert_eq!(config["is_default"], false);
+        assert!(DetailConfig::parse_strings(["unknown"]).is_err());
+        let reset = s.reset_detail_config().unwrap();
+        assert_eq!(reset["is_default"], true);
+        assert_eq!(
+            reset["sections"],
+            json!(DetailConfig::default().section_names())
+        );
+    }
+
+    #[test]
+    fn persistent_session_blocks_and_sidecar_snapshot() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "t");
+        let claim = s.claim_next().unwrap().unwrap();
+        let handle = format!(
+            "rex:v1:{}:agent-test:{}",
+            claim.rex_session_label, claim.attempt_id
+        );
+        s.confirm_spawn(
+            &claim.operation_id,
+            &claim.attempt_id,
+            &handle,
+            Some("session:test"),
+            Some("block:test"),
+        )
+        .unwrap();
+        // Confirming again must not duplicate the agent block.
+        s.confirm_spawn(
+            &claim.operation_id,
+            &claim.attempt_id,
+            &handle,
+            Some("session:test"),
+            Some("block:test"),
+        )
+        .unwrap();
+        let command = json!(["sh", "-lc", "cargo test"]);
+        let sidecar = s
+            .record_sidecar(SidecarRecord {
+                worker_id: &claim.worker_id,
+                name: "tests",
+                label: "sidecar-tests",
+                handle: "rex:v1:session:sidecar-tests:sidecar-1",
+                command: &command,
+                cwd: "/tmp",
+                session_label: &claim.rex_session_label,
+                rex_session_id: Some("session:test"),
+                rex_block_id: Some("block:sidecar"),
+            })
+            .unwrap();
+        let snap = s.snapshot().unwrap();
+        assert_eq!(snap["tasks"][0]["worker_id"], claim.worker_id);
+        let worker = &snap["workers"][0];
+        assert_eq!(worker["rex_session_label"], claim.rex_session_label);
+        let blocks = worker["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["kind"], "agent");
+        assert_eq!(blocks[1]["kind"], "sidecar");
+        assert!(blocks.iter().all(|b| b.get("handle").is_none()));
+        s.mark_block_closed(sidecar["block_id"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            s.worker_blocks(&claim.worker_id)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn events_have_monotonic_seq() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "t");
+        let ev = s.events_since(0, 100).unwrap();
+        let seqs: Vec<i64> = ev["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["seq"].as_i64().unwrap())
+            .collect();
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]));
+        assert_ne!(seqs, [] as [i64; 0]);
+    }
+    #[test]
+    fn manager_submission_is_idempotent_and_turns_are_fifo() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.set_setting("pending_alerts", r#"["task failed"]"#)
+            .unwrap();
+        let first = s
+            .submit_manager_message("first", Some("op_first_123"))
+            .unwrap();
+        let duplicate = s
+            .submit_manager_message("first", Some("op_first_123"))
+            .unwrap();
+        assert_eq!(first["turn_id"], duplicate["turn_id"]);
+        assert_eq!(duplicate["deduplicated"], true);
+        assert!(
+            s.submit_manager_message("different", Some("op_first_123"))
+                .is_err()
+        );
+        let second = s
+            .submit_manager_message("second", Some("op_second_123"))
+            .unwrap();
+
+        let history = s
+            .reception_history_until(first["id"].as_i64().unwrap(), 50)
+            .unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(history[0]["body"].as_str().unwrap().contains("task failed"));
+        assert_eq!(history[1]["body"], "first");
+
+        let turn = s.claim_next_manager_turn().unwrap().unwrap();
+        assert_eq!(turn.body, "first");
+        assert!(s.manager_busy());
+        s.finish_manager_turn(&turn.id, None).unwrap();
+        let status = s.operation_status("op_first_123").unwrap();
+        assert_eq!(status["found"], true);
+        assert_eq!(status["turn_state"], "completed");
+        let turn = s.claim_next_manager_turn().unwrap().unwrap();
+        assert_eq!(turn.message_id, second["id"].as_i64().unwrap());
+    }
+
+    #[test]
+    fn manager_restart_marks_running_unknown_and_keeps_queued() {
+        let path = std::env::temp_dir().join(format!(
+            "ryugu-manager-turn-test-{}-{}.db",
+            std::process::id(),
+            random_hex(4)
+        ));
+        {
+            let mut s = Store::open(&path).unwrap();
+            s.submit_manager_message("running", Some("op_running_123"))
+                .unwrap();
+            s.submit_manager_message("queued", Some("op_queued_123"))
+                .unwrap();
+            assert_eq!(
+                s.claim_next_manager_turn().unwrap().unwrap().body,
+                "running"
+            );
+        }
+        let mut s = Store::open(&path).unwrap();
+        assert_eq!(
+            s.operation_status("op_running_123").unwrap()["turn_state"],
+            "unknown"
+        );
+        assert_eq!(s.claim_next_manager_turn().unwrap().unwrap().body, "queued");
+        drop(s);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn client_operation_and_schedule_idempotency_detect_conflicts() {
+        let mut s = Store::open_in_memory().unwrap();
+        let result = json!({"task_id": "task_1"});
+        s.record_client_operation("op_comment_123", "comment_worker", "hash-a", &result)
+            .unwrap();
+        let duplicate = s
+            .record_client_operation("op_comment_123", "comment_worker", "hash-a", &result)
+            .unwrap();
+        assert_eq!(duplicate["deduplicated"], true);
+        assert!(
+            s.record_client_operation("op_comment_123", "comment_worker", "hash-b", &result)
+                .is_err()
+        );
+
+        let spec = ScheduleSpec::parse(UnvalidatedScheduleSpec {
+            title: "daily",
+            brief: "brief",
+            repo_path: None,
+            priority: 0,
+            kind: "interval",
+            interval_secs: Some(3600),
+            daily_hhmm: None,
+            idempotency_key: Some("manager:turn:0"),
+        })
+        .unwrap();
+        let first = s.create_schedule(&spec).unwrap();
+        let duplicate = s.create_schedule(&spec).unwrap();
+        assert_eq!(first["schedule_id"], duplicate["schedule_id"]);
+        assert_eq!(duplicate["deduplicated"], true);
+    }
+
+    #[test]
+    fn terminal_target_and_attempt_context_are_pinned() {
+        let mut s = Store::open_in_memory().unwrap();
+        let task_id = enqueue(&mut s, "t");
+        let claim = s.claim_next().unwrap().unwrap();
+        s.confirm_spawn(&claim.operation_id, &claim.attempt_id, "handle", None, None)
+            .unwrap();
+        let target = s
+            .worker_handle_for_attempt(&task_id, Some(&claim.attempt_id))
+            .unwrap();
+        assert_eq!(target["state"], "running");
+        assert!(
+            s.worker_handle_for_attempt(&task_id, Some("attempt_old"))
+                .is_err()
+        );
+        assert_eq!(
+            s.attempt_context(&claim.attempt_id).unwrap()["task_id"],
+            task_id
+        );
+        assert!(s.attempt_context("../etc/passwd").is_err());
+        assert!(s.attempt_context("attempt_missing").is_err());
+    }
+}

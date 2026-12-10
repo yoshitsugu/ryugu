@@ -1,0 +1,31 @@
+{
+  "backend": "rex",
+  "allowed_roots": [
+    "/home/you/src"
+  ],
+  "manager_cmd": [
+    "ryugu-cli",
+    "claude-manager"
+  ],
+  "manager_label": "manager (claude)",
+  "worker_cmd": [
+    "ryugu-cli",
+    "claude-worker"
+  ],
+  "rex_hosts": [
+    {
+      "name": "build",
+      "server": "ssh://you@build.example.com",
+      "ssh": "you@build.example.com",
+      "state_dir": "/home/you/.local/state/ryugu",
+      "socket": "/home/you/.local/state/ryugu/ryugu.sock",
+      "workspace_root": "/home/you/.local/state/ryugu",
+      "cli": "ryugu-cli",
+      "worker_cmd": [
+        "ryugu-cli",
+        "claude-worker"
+      ],
+      "worker_limit": 2
+    }
+  ]
+}

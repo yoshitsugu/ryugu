@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ryugu-cli permission-hook",
+            "timeout": 3600
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,15 @@
+[Unit]
+Description=Ryugu agent orchestrator daemon
+After=network.target
+
+[Service]
+# Edit --allowed-root to the parent directory of your repositories
+# (repeat the flag for several); repos outside it are rejected.
+ExecStart=%h/.local/bin/ryugu-daemon --allowed-root %h/src
+Restart=on-failure
+# State (DB, tokens, worktrees) lives in ~/.local/state/ryugu (0700).
+# Note: this unit does not enable linger; whether workers survive
+# logout depends on the user manager settings.
+
+[Install]
+WantedBy=default.target

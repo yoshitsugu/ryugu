@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Ryugu
+Comment=Agent orchestrator client
+Exec=ryugu-app
+Icon=dev.ryugu.Ryugu
+Categories=Development;
+Terminal=false

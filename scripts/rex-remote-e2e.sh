@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Remote Rex host placement with fake rex (-S) and fake ssh.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+BIN="$PWD/target/debug"
+STATE="$(mktemp -d /tmp/ryugu-rex-remote.XXXXXX)"
+export HOME="$STATE/home"
+export RYUGU_STATE_DIR="$STATE" RYUGU_SOCKET="$STATE/ryugu.sock"
+export FAKE_REX_STATE="$STATE/fake-rex" FAKE_REX_LOG="$STATE/fake-rex.log"
+mkdir -p "$HOME/.config/ryugu" "$STATE/bin" "$STATE/remote-state" "$STATE/remote-work"
+cat > "$STATE/bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+# fake ssh: skip -o options and target, run the script locally
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) shift 2;;
+    *) shift; break;;
+  esac
+done
+exec sh -c "$1"
+EOF
+chmod +x "$STATE/bin/ssh"
+export PATH="$STATE/bin:$PATH"
+cat > "$HOME/.config/ryugu/config.json" <<EOF
+{"rex_hosts":[{"name":"build","server":"fake-build","ssh":"fakehost",
+ "state_dir":"$STATE/remote-state","socket":"$RYUGU_SOCKET",
+ "workspace_root":"$STATE/remote-work","cli":"$BIN/ryugu-cli",
+ "worker_cmd":["$BIN/ryugu-cli","simulated-worker"],"worker_limit":1}]}
+EOF
+"$BIN/ryugu-daemon" --state-dir "$STATE" --socket "$RYUGU_SOCKET" \
+  --backend rex --rex-bin "$PWD/scripts/fake-rex.sh" 2>"$STATE/daemon.log" &
+DAEMON_PID=$!
+trap 'kill $DAEMON_PID 2>/dev/null || true' EXIT
+for _ in $(seq 1 50); do [ -S "$RYUGU_SOCKET" ] && break; sleep 0.1; done
+CLI="$BIN/ryugu-cli"
+$CLI enqueue --title "remote task" --brief "remote" --host build >/dev/null
+sleep 1
+$CLI inbox | grep -oE 'req_[0-9a-f]+' | while read -r req; do
+  $CLI answer --request "$req" --revision 1 --decision allow >/dev/null
+done
+for _ in $(seq 1 80); do $CLI status | grep -q ' done ' && break; sleep 0.2; done
+$CLI status | grep -q 'host=build'
+$CLI status | grep -q ' done '
+grep -q '^-S fake-build' "$FAKE_REX_LOG"
+# env file was placed on the remote state dir with 0600
+ls "$STATE/remote-state"/rex-attempt_*.env >/dev/null
+[ "$(stat -c %a "$STATE"/remote-state/rex-attempt_*.env)" = "600" ]
+# remote sidecar
+WORKER="$($CLI status | sed -n 's/^worker \(worker_[0-9a-f]*\).*/\1/p' | head -1)"
+$CLI sidecar --worker "$WORKER" --name tests --command "echo remote-sidecar" >/dev/null
+$CLI status | grep -q 'sidecar:tests'
+echo "REX REMOTE E2E OK"

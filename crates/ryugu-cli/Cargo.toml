@@ -1,0 +1,13 @@
+[package]
+name = "ryugu-cli"
+version = "0.16.3"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json = { workspace = true }
+ryugu-client = { version = "0.16.3", path = "../ryugu-client" }

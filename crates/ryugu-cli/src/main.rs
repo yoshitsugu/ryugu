@@ -1,0 +1,1209 @@
+//! ryugu-cli: operator / reception / worker command line.
+//!
+//! Operator commands read the operator token file (0600) from the
+//! state dir. Worker commands use `RYUGU_ATTEMPT_ID` + `RYUGU_CAPABILITY`
+//! from the environment the daemon set at spawn time.
+
+use ryugu_client::{
+    Connection, ConnectionProfile, Endpoint, call_endpoint, local_socket_path, new_operation_id,
+};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+static PROFILE_NAME: OnceLock<String> = OnceLock::new();
+static CONNECTION: OnceLock<Mutex<Option<Connection>>> = OnceLock::new();
+
+fn main() {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(pos) = args.iter().position(|arg| arg == "--profile") {
+        if pos + 1 < args.len() {
+            let _ = PROFILE_NAME.set(args[pos + 1].clone());
+            args.drain(pos..=pos + 1);
+        }
+    } else if let Some(pos) = args.iter().position(|arg| arg.starts_with("--profile=")) {
+        let name = args[pos].trim_start_matches("--profile=").to_owned();
+        let _ = PROFILE_NAME.set(name);
+        args.remove(pos);
+    }
+    if args.is_empty() {
+        usage();
+        std::process::exit(2);
+    }
+    let cmd = args[0].as_str();
+    let opts = parse_opts(&args[1..]);
+    let result = run(cmd, &opts);
+    match result {
+        Ok(()) => {}
+        Err(e) => {
+            eprintln!("ryugu-cli: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn usage() {
+    eprintln!(
+        "usage: ryugu-cli <command> [options]\n\
+         operator: [--profile NAME] chat --text TEXT [--operation-id ID] | chat-log\n\
+         \x20         enqueue --title T --brief B [--repo PATH] [--host H] [--priority N] [--worker ID] [--worker-name NAME] [--continuation-of TASK] [--idempotency-key K]\n\
+         \x20         detail-config [--sections summary,result,brief | --reset]\n\
+         \x20         status | inbox | events [--since N]\n\
+         \x20         answer --request ID --revision N (--decision allow|deny | --text TEXT)\n\
+         \x20         cancel|hold|resume|retry --task ID\n\
+         \x20         priority --task ID --priority N\n\
+         \x20         limit --n N | pause | resume-scheduler\n\
+         \x20         resolve-unknown --attempt ID --action fail|requeue\n\
+         \x20         schedule --title T --brief B (--every-secs N | --daily HH:MM) [--repo PATH]\n\
+         \x20         sidecar --worker ID --name NAME --command CMD\n\
+         \x20         sidecar-capture|sidecar-close --block ID | sidecar-send --block ID --text TEXT\n\
+         \x20         rex-sessions [--host H] | adopt (--session LABEL | --current) [--name N] [--host H]\n\
+         \x20         schedules | schedule-disable|schedule-enable|schedule-delete --schedule ID\n\
+         worker:   ask-human --kind permission|question --summary S --decision-needed D\n\
+         \x20                  --background B --impact I --recommendation R [--wait]\n\
+         \x20         report-result --summary S [--changed C] [--tests T] [--open-issues O]\n\
+         \x20         progress --state busy|idle|waiting_permission|waiting_question"
+    );
+}
+
+fn parse_opts(args: &[String]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(key) = a.strip_prefix("--") {
+            if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                map.insert(key.to_string(), args[i + 1].clone());
+                i += 2;
+            } else {
+                map.insert(key.to_string(), "true".to_string());
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    map
+}
+
+fn operator_connection() -> Result<Endpoint, String> {
+    let cell = CONNECTION.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().map_err(|_| "connection lock poisoned")?;
+    if guard.is_none() {
+        let name = PROFILE_NAME
+            .get()
+            .cloned()
+            .or_else(|| std::env::var("RYUGU_PROFILE").ok())
+            .unwrap_or_else(|| "local".to_owned());
+        let profile = ConnectionProfile::load(&name).map_err(|e| e.to_string())?;
+        *guard = Some(Connection::open(profile).map_err(|e| e.to_string())?);
+    }
+    Ok(guard.as_ref().expect("connection initialized").endpoint())
+}
+
+fn op(method: &str, params: &Value) -> Result<Value, String> {
+    let endpoint = operator_connection()?;
+    let timeout = match method {
+        "worker_diff" | "list_rex_sessions" | "adopt_rex_session" | "start_sidecar" => {
+            Duration::from_secs(20)
+        }
+        _ => Duration::from_secs(10),
+    };
+    call_endpoint(&endpoint, "operator", method, params, timeout).map_err(|e| e.to_string())
+}
+
+fn worker(method: &str, mut params: Value) -> Result<Value, String> {
+    let attempt = std::env::var("RYUGU_ATTEMPT_ID")
+        .map_err(|_| "RYUGU_ATTEMPT_ID is not set (worker context required)".to_string())?;
+    let capability =
+        std::env::var("RYUGU_CAPABILITY").map_err(|_| "RYUGU_CAPABILITY is not set".to_string())?;
+    params["attempt_id"] = json!(attempt);
+    let socket_path =
+        std::env::var("RYUGU_SOCKET").map_or_else(|_| local_socket_path(), PathBuf::from);
+    let endpoint = Endpoint {
+        socket_path,
+        token: capability,
+    };
+    let timeout = if method == "wait_answer" {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(10)
+    };
+    call_endpoint(&endpoint, "worker", method, &params, timeout).map_err(|e| e.to_string())
+}
+
+fn need<'a>(opts: &'a HashMap<String, String>, key: &str) -> Result<&'a str, String> {
+    opts.get(key)
+        .map(std::string::String::as_str)
+        .ok_or_else(|| format!("--{key} is required"))
+}
+
+fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
+    match cmd {
+        "enqueue" => {
+            let mut params = json!({
+                "title": need(opts, "title")?,
+                "brief": need(opts, "brief")?,
+            });
+            if let Some(r) = opts.get("repo") {
+                params["repo_path"] = json!(r);
+            }
+            if let Some(p) = opts.get("priority") {
+                params["priority"] = json!(p.parse::<i64>().map_err(|_| "bad --priority")?);
+            }
+            if let Some(w) = opts.get("worker") {
+                params["worker_id"] = json!(w);
+            }
+            if let Some(name) = opts.get("worker-name") {
+                params["worker_name"] = json!(name);
+            }
+            if let Some(task) = opts.get("continuation-of") {
+                params["continuation_of_task_id"] = json!(task);
+            }
+            if let Some(h) = opts.get("host") {
+                params["host"] = json!(h);
+            }
+            if let Some(k) = opts.get("idempotency-key") {
+                params["idempotency_key"] = json!(k);
+            }
+            let r = op("enqueue", &params)?;
+            println!("{}", r["task_id"].as_str().unwrap_or("?"));
+            if r["deduplicated"] == true {
+                eprintln!("(deduplicated: existing task returned)");
+            }
+            Ok(())
+        }
+        "detail-config" => {
+            let mut params = json!({});
+            if opts.contains_key("reset") {
+                params["reset"] = json!(true);
+            } else if let Some(sections) = opts.get("sections") {
+                params["sections"] = json!(
+                    sections
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|section| !section.is_empty())
+                        .collect::<Vec<_>>()
+                );
+            }
+            let config = op("detail_config", &params)?;
+            println!(
+                "{}",
+                config["sections"].as_array().map_or_default(|items| items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(","))
+            );
+            Ok(())
+        }
+        "handoff" => {
+            let v = op("handoff_info", &json!({"worker_id": need(opts, "worker")?}))?;
+            println!(
+                "{} host={} session={} rex={} clients={}",
+                v["title"].as_str().unwrap_or(""),
+                v["host"].as_str().unwrap_or("local"),
+                v["session_label"].as_str().unwrap_or(""),
+                v["rex_state"].as_str().unwrap_or("unknown"),
+                v["client_count"].as_i64().unwrap_or(0)
+            );
+            println!("{}", v["instruction"].as_str().unwrap_or(""));
+            Ok(())
+        }
+        "rex-sessions" => {
+            let host = opts
+                .get("host")
+                .map_or("local", std::string::String::as_str);
+            let v = op("list_rex_sessions", &json!({"host": host}))?;
+            for session in v["sessions"].as_array().cloned().unwrap_or_default() {
+                println!(
+                    "{} {}",
+                    session["label"].as_str().unwrap_or("?"),
+                    session["session_id"].as_str().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        "adopt" => {
+            let session = if opts.contains_key("current") {
+                std::env::var("REX_BLOCK")
+                    .map_err(|_| "--current requires REX_BLOCK (run inside Rex)".to_string())?
+            } else {
+                need(opts, "session")?.to_string()
+            };
+            let mut params = json!({
+                "session": session,
+                "host": opts.get("host").map_or("local", std::string::String::as_str),
+            });
+            if let Some(name) = opts.get("name") {
+                params["name"] = json!(name);
+            }
+            if let Some(repo) = opts.get("repo") {
+                params["repo_path"] = json!(repo);
+            }
+            let v = op("adopt_rex_session", &params)?;
+            println!("{}", v["worker_id"].as_str().unwrap_or("?"));
+            Ok(())
+        }
+        "sidecar" => {
+            let r = op(
+                "start_sidecar",
+                &json!({
+                    "worker_id": need(opts, "worker")?,
+                    "name": need(opts, "name")?,
+                    "command": need(opts, "command")?,
+                }),
+            )?;
+            println!("{}", r["block_id"].as_str().unwrap_or("?"));
+            Ok(())
+        }
+        "sidecar-capture" => {
+            let v = op("capture_block", &json!({"block_id": need(opts, "block")?}))?;
+            print!("{}", v["screen"].as_str().unwrap_or(""));
+            Ok(())
+        }
+        "sidecar-send" => {
+            op(
+                "send_block_input",
+                &json!({"block_id": need(opts, "block")?, "text": need(opts, "text")?}),
+            )?;
+            println!("ok");
+            Ok(())
+        }
+        "sidecar-close" => {
+            op("close_block", &json!({"block_id": need(opts, "block")?}))?;
+            println!("ok");
+            Ok(())
+        }
+        "capture" => {
+            let v = op("capture_worker", &json!({"task_id": need(opts, "task")?}))?;
+            print!("{}", v["screen"].as_str().unwrap_or(""));
+            Ok(())
+        }
+        "doctor" => {
+            fn check(name: &str, ok: bool, detail: &str) {
+                println!("{} {} {}", if ok { "PASS" } else { "FAIL" }, name, detail);
+            }
+            let home = std::env::var("HOME").unwrap_or_default();
+            {
+                let (name, path) = (
+                    "claude settings",
+                    format!("{home}/.config/ryugu/claude-settings.json"),
+                );
+                let p = std::path::Path::new(&path);
+                check(name, p.exists(), &path);
+            }
+            for bin in ["rex", "claude"] {
+                let found = std::env::var("PATH")
+                    .unwrap_or_default()
+                    .split(':')
+                    .any(|d| std::path::Path::new(d).join(bin).exists());
+                check(&format!("{bin} on PATH"), found, "");
+            }
+            match op("snapshot", &json!({})) {
+                Ok(snap) => {
+                    check("daemon reachable", true, "");
+                    let d = &snap["diagnostics"];
+                    println!("daemon_id: {}", d["daemon_id"].as_str().unwrap_or("?"));
+                    println!("backend: {}", d["backend"].as_str().unwrap_or("?"));
+                    println!("worker: {}", d["worker_argv"]);
+                    println!(
+                        "reception: {} ({})",
+                        d["reception_argv"],
+                        snap["reception_label"].as_str().unwrap_or("")
+                    );
+                    println!("allowed_roots: {}", d["allowed_roots"]);
+                    println!("hosts: {}", d["hosts"]);
+                    let tilde = d["worker_argv"].to_string().contains('~')
+                        || d["reception_argv"].to_string().contains('~');
+                    check(
+                        "no literal ~ in argv",
+                        !tilde,
+                        if tilde { "expand ~ to $HOME" } else { "" },
+                    );
+                }
+                Err(e) => check("daemon reachable", false, &e),
+            }
+            Ok(())
+        }
+        "status" => {
+            let snap = op("snapshot", &json!({}))?;
+            print_snapshot(&snap, true);
+            Ok(())
+        }
+        "inbox" => {
+            let snap = op("snapshot", &json!({}))?;
+            print_inbox(&snap);
+            Ok(())
+        }
+        "events" => {
+            let since: i64 = opts
+                .get("since")
+                .map(|s| s.parse().map_err(|_| "bad --since"))
+                .transpose()?
+                .unwrap_or(0);
+            let r = op("events_since", &json!({"seq": since, "limit": 200}))?;
+            for e in r["events"].as_array().cloned().unwrap_or_default() {
+                println!(
+                    "#{} {} {}",
+                    e["seq"],
+                    e["type"].as_str().unwrap_or(""),
+                    e["payload"]
+                );
+            }
+            Ok(())
+        }
+        "answer" => {
+            let answer = if let Some(d) = opts.get("decision") {
+                if d != "allow" && d != "deny" {
+                    return Err("--decision must be allow|deny".into());
+                }
+                json!({"decision": d})
+            } else if let Some(t) = opts.get("text") {
+                json!({"text": t})
+            } else {
+                return Err("--decision or --text is required".into());
+            };
+            op(
+                "answer_inbox",
+                &json!({
+                    "request_id": need(opts, "request")?,
+                    "expected_revision": need(opts, "revision")?
+                        .parse::<i64>().map_err(|_| "bad --revision")?,
+                    "answer": answer,
+                }),
+            )?;
+            println!("answered");
+            Ok(())
+        }
+        "cancel" | "hold" | "resume" | "retry" => {
+            let method = match cmd {
+                "cancel" => "cancel_task",
+                "hold" => "hold_task",
+                "resume" => "resume_task",
+                _ => "retry_task",
+            };
+            op(method, &json!({"task_id": need(opts, "task")?}))?;
+            println!("ok");
+            Ok(())
+        }
+        "priority" => {
+            op(
+                "set_priority",
+                &json!({
+                    "task_id": need(opts, "task")?,
+                    "priority": need(opts, "priority")?
+                        .parse::<i64>().map_err(|_| "bad --priority")?,
+                }),
+            )?;
+            println!("ok");
+            Ok(())
+        }
+        "limit" => {
+            let n: u64 = need(opts, "n")?.parse().map_err(|_| "bad --n")?;
+            op("set_worker_limit", &json!({"limit": n}))?;
+            println!("worker_limit={n}");
+            Ok(())
+        }
+        "pause" => {
+            op("pause_scheduler", &json!({}))?;
+            println!("paused");
+            Ok(())
+        }
+        "resume-scheduler" => {
+            op("resume_scheduler", &json!({}))?;
+            println!("resumed");
+            Ok(())
+        }
+        "resolve-unknown" => {
+            op(
+                "resolve_unknown",
+                &json!({
+                    "attempt_id": need(opts, "attempt")?,
+                    "action": need(opts, "action")?,
+                }),
+            )?;
+            println!("resolved");
+            Ok(())
+        }
+
+        "permission-hook" => {
+            permission_hook();
+            Ok(())
+        }
+        "claude-worker" => claude_worker(),
+        "claude-manager" => claude_manager(),
+        "ask-human" => {
+            let payload = json!({
+                "summary": need(opts, "summary")?,
+                "decision_needed": need(opts, "decision-needed")?,
+                "background": need(opts, "background")?,
+                "impact": need(opts, "impact")?,
+                "recommendation": need(opts, "recommendation")?,
+            });
+            let mut params = json!({
+                "kind": opts.get("kind").map_or("question", std::string::String::as_str),
+                "payload": payload,
+            });
+            if let Some(k) = opts.get("dedupe-key") {
+                params["dedupe_key"] = json!(k);
+            }
+            let r = worker("ask_human", params)?;
+            let request_id = r["request_id"].as_str().unwrap_or("").to_string();
+            println!("{request_id}");
+            if opts.contains_key("wait") {
+                let answer = wait_answer(&request_id)?;
+                println!("{answer}");
+            }
+            Ok(())
+        }
+        "report-result" => {
+            let mut result = json!({"summary": need(opts, "summary")?});
+            for (opt, field) in [
+                ("changed", "changed_files"),
+                ("tests", "tests_run"),
+                ("open-issues", "open_issues"),
+                ("commit", "commit_id"),
+            ] {
+                if let Some(v) = opts.get(opt) {
+                    result[field] = json!(v);
+                }
+            }
+            worker("report_result", json!({"result": result}))?;
+            println!("reported");
+            Ok(())
+        }
+        "progress" => {
+            worker("progress", json!({"agent_state": need(opts, "state")?}))?;
+            println!("ok");
+            Ok(())
+        }
+        "schedule" => {
+            let mut params = json!({
+                "title": need(opts, "title")?,
+                "brief": need(opts, "brief")?,
+            });
+            if let Some(repo) = opts.get("repo") {
+                params["repo_path"] = json!(repo);
+            }
+            if let Some(n) = opts.get("every-secs") {
+                params["kind"] = json!("interval");
+                params["interval_secs"] = json!(n.parse::<i64>().map_err(|_| "bad --every-secs")?);
+            } else if let Some(hhmm) = opts.get("daily") {
+                params["kind"] = json!("daily");
+                params["daily_hhmm"] = json!(hhmm);
+            } else {
+                return Err("schedule needs --every-secs N or --daily HH:MM".into());
+            }
+            let v = op("create_schedule", &params)?;
+            println!("{}", v["schedule_id"].as_str().unwrap_or(""));
+            Ok(())
+        }
+        "schedules" => {
+            let v = op("list_schedules", &json!({}))?;
+            for sc in v.as_array().cloned().unwrap_or_default() {
+                let when = if sc["kind"] == "daily" {
+                    format!("daily {}", sc["daily_hhmm"].as_str().unwrap_or(""))
+                } else {
+                    format!("every {}s", sc["interval_secs"].as_i64().unwrap_or(0))
+                };
+                println!(
+                    "{} {} {} next={} {}",
+                    sc["schedule_id"].as_str().unwrap_or(""),
+                    if sc["enabled"] == true { "on " } else { "off" },
+                    when,
+                    sc["next_run_at"].as_i64().unwrap_or(0),
+                    sc["title"].as_str().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        "schedule-disable" | "schedule-enable" => {
+            op(
+                "set_schedule_enabled",
+                &json!({"schedule_id": need(opts, "schedule")?, "enabled": cmd == "schedule-enable"}),
+            )?;
+            println!("ok");
+            Ok(())
+        }
+        "schedule-delete" => {
+            op(
+                "delete_schedule",
+                &json!({"schedule_id": need(opts, "schedule")?}),
+            )?;
+            println!("ok");
+            Ok(())
+        }
+        "chat" => {
+            let operation_id = opts
+                .get("operation-id")
+                .cloned()
+                .unwrap_or_else(new_operation_id);
+            let sent = op(
+                "reception_send",
+                &json!({"body": need(opts, "text")?, "operation_id": operation_id}),
+            )?;
+            let after = sent["id"].as_i64().unwrap_or(0);
+            // Wait for the reception agent to finish this turn.
+            for _ in 0..150 {
+                let snap = op("snapshot", &json!({}))?;
+                let new: Vec<&Value> = snap["reception_messages"].as_array().map_or_default(|a| {
+                    a.iter()
+                        .filter(|m| m["id"].as_i64().unwrap_or(0) > after)
+                        .collect()
+                });
+                if snap["reception_busy"] != true && !new.is_empty() {
+                    for m in new {
+                        println!(
+                            "{}: {}",
+                            m["role"].as_str().unwrap_or(""),
+                            m["body"].as_str().unwrap_or("")
+                        );
+                    }
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err("reception agent did not reply in time".into())
+        }
+        "chat-log" => {
+            let snap = op("snapshot", &json!({}))?;
+            for m in snap["reception_messages"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+            {
+                println!(
+                    "{}: {}",
+                    m["role"].as_str().unwrap_or(""),
+                    m["body"].as_str().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        "simulated-worker" => simulated_worker(),
+        "simulated-reception" => simulated_reception(),
+        _ => {
+            usage();
+            Err(format!("unknown command {cmd}"))
+        }
+    }
+}
+
+fn wait_answer(request_id: &str) -> Result<Value, String> {
+    // Poll in bounded server-side waits; no implicit approval on timeout.
+    loop {
+        let r = worker(
+            "wait_answer",
+            json!({"request_id": request_id, "timeout_ms": 20_000}),
+        )?;
+        if r["status"] != "open" {
+            return Ok(r);
+        }
+    }
+}
+
+fn print_snapshot(snap: &Value, with_tasks: bool) {
+    println!(
+        "workers: {}/{} reserved{}",
+        snap["reserved_slots"],
+        snap["worker_limit"],
+        if snap["paused"] == true {
+            " (scheduler paused)"
+        } else {
+            ""
+        }
+    );
+    if snap["unknown_attempts"].as_u64().unwrap_or(0) > 0 {
+        println!(
+            "WARNING: {} unknown attempt(s); dispatch paused until resolve-unknown",
+            snap["unknown_attempts"]
+        );
+    }
+    if with_tasks {
+        for t in snap["tasks"].as_array().cloned().unwrap_or_default() {
+            let attempt = &t["attempt"];
+            let extra = if attempt.is_null() {
+                String::new()
+            } else {
+                format!(
+                    " [attempt {} {} {} / {}]",
+                    attempt["attempt_no"],
+                    attempt["attempt_id"].as_str().unwrap_or(""),
+                    attempt["state"].as_str().unwrap_or(""),
+                    attempt["agent_state"].as_str().unwrap_or("")
+                )
+            };
+            println!(
+                "{} {:<15} p={:<4} {}{}",
+                t["task_id"].as_str().unwrap_or(""),
+                t["status"].as_str().unwrap_or(""),
+                t["priority"],
+                t["title"].as_str().unwrap_or(""),
+                extra
+            );
+            if let Some(wt) = attempt["worktree_path"].as_str() {
+                println!("    worktree: {wt}");
+            }
+            if !t["result"].is_null() {
+                println!(
+                    "    result: {}",
+                    t["result"]["summary"].as_str().unwrap_or("")
+                );
+            }
+        }
+    }
+    for w in snap["workers"].as_array().cloned().unwrap_or_default() {
+        let blocks: Vec<String> = w["blocks"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|b| {
+                format!(
+                    "{}:{}{}",
+                    b["kind"].as_str().unwrap_or(""),
+                    b["name"].as_str().unwrap_or(""),
+                    b["program_state"]
+                        .as_str()
+                        .map_or_default(|state| format!("[{state}]"))
+                )
+            })
+            .collect();
+        println!(
+            "worker {} {} host={} session={} rex={} blocks=[{}]",
+            w["worker_id"].as_str().unwrap_or(""),
+            w["title"].as_str().unwrap_or(""),
+            w["host"].as_str().unwrap_or("local"),
+            w["rex_session_label"].as_str().unwrap_or(""),
+            w["rex_state"].as_str().unwrap_or("unknown"),
+            blocks.join(",")
+        );
+    }
+    print_inbox(snap);
+}
+
+fn print_inbox(snap: &Value) {
+    let inbox = snap["inbox"].as_array().cloned().unwrap_or_default();
+    if inbox.is_empty() {
+        println!("inbox: empty");
+        return;
+    }
+    println!("inbox ({} open):", inbox.len());
+    for item in inbox {
+        let p = &item["payload"];
+        println!(
+            "- {} [{}] rev={} task={}",
+            item["request_id"].as_str().unwrap_or(""),
+            item["kind"].as_str().unwrap_or(""),
+            item["revision"],
+            item["task_id"].as_str().unwrap_or("-")
+        );
+        for (label, field) in [
+            ("summary", "summary"),
+            ("decision", "decision_needed"),
+            ("background", "background"),
+            ("impact", "impact"),
+            ("recommendation", "recommendation"),
+        ] {
+            if let Some(v) = p[field].as_str() {
+                println!("    {label}: {v}");
+            }
+        }
+    }
+}
+
+/// Demo worker used until a real Rex/Claude Code backend is wired:
+/// asks one permission card, waits for the answer, writes a file on
+/// allow, and reports the result.
+fn simulated_worker() -> Result<(), String> {
+    let title = std::env::var("RYUGU_TASK_TITLE").unwrap_or_else(|_| "task".into());
+    if let Ok(ms) = std::env::var("RYUGU_SIM_SLEEP_MS")
+        && let Ok(ms) = ms.parse::<u64>()
+    {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    worker("progress", json!({"agent_state": "busy"}))?;
+    let r = worker(
+        "ask_human",
+        json!({
+            "kind": "permission",
+            "payload": {
+                "summary": format!("Write ryugu-result.txt for task '{title}'"),
+                "decision_needed": "Allow creating ryugu-result.txt in the task workspace?",
+                "background": "Simulated worker finished its analysis step.",
+                "impact": "Creates one new file in the workspace; no existing files change.",
+                "recommendation": "Allow; the file is the task artifact.",
+            }
+        }),
+    )?;
+    let request_id = r["request_id"].as_str().unwrap_or("").to_string();
+    let answer = wait_answer(&request_id)?;
+    let decision = answer["answer"]["decision"].as_str().unwrap_or("");
+    if decision == "allow" {
+        std::fs::write(
+            "ryugu-result.txt",
+            format!("simulated result for {title}\n"),
+        )
+        .map_err(|e| e.to_string())?;
+        worker(
+            "report_result",
+            json!({"result": {
+                "summary": format!("Created ryugu-result.txt for '{title}'"),
+                "changed_files": "ryugu-result.txt (new)",
+                "tests_run": "none (simulated worker)",
+                "open_issues": "none",
+            }}),
+        )?;
+    } else {
+        worker(
+            "report_result",
+            json!({"result": {
+                "summary": format!("Permission denied for '{title}'; no file written"),
+                "changed_files": "none",
+                "tests_run": "none (simulated worker)",
+                "open_issues": "operator denied the permission card",
+            }}),
+        )?;
+    }
+    Ok(())
+}
+
+/// Demo reception agent: speaks the daemon's one-shot contract
+/// (JSON in on stdin, JSON-lines actions on stdout). It restates the
+/// request, asks one clarifying round, then enqueues a structured
+/// task. A real agent replaces this command via --reception-cmd-json.
+fn simulated_reception() -> Result<(), String> {
+    use std::io::Read;
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .map_err(|e| e.to_string())?;
+    let doc: Value = serde_json::from_str(&input).map_err(|e| e.to_string())?;
+    let messages = doc["messages"].as_array().cloned().unwrap_or_default();
+    // Current request segment: everything after the last enqueued/reset mark.
+    let boundary = messages
+        .iter()
+        .rposition(|m| !m["meta"]["task_id"].is_null() || m["meta"]["reset"] == true)
+        .map_or(0, |i| i + 1);
+    let segment = &messages[boundary..];
+    let user_msgs: Vec<&str> = segment
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["body"].as_str())
+        .collect();
+    let Some(last) = user_msgs.last() else {
+        println!("{}", json!({"type": "reply", "body": "How can I help?"}));
+        return Ok(());
+    };
+    let lower = last.to_lowercase();
+    // Recurring schedules in natural language.
+    if (lower.contains("scheduled tasks") || lower.contains("recurring tasks"))
+        && (lower.contains("list") || lower.contains("show"))
+    {
+        let schedules = doc["schedules"].as_array().cloned().unwrap_or_default();
+        let body = if schedules.is_empty() {
+            "There are no scheduled tasks.".to_string()
+        } else {
+            let lines: Vec<String> = schedules
+                .iter()
+                .map(|sc| {
+                    let when = if sc["kind"] == "daily" {
+                        format!("daily at {}", sc["daily_hhmm"].as_str().unwrap_or(""))
+                    } else {
+                        format!(
+                            "every {} seconds",
+                            sc["interval_secs"].as_i64().unwrap_or(0)
+                        )
+                    };
+                    format!(
+                        "- [{}] {} {}",
+                        if sc["enabled"] == true { "on" } else { "off" },
+                        when,
+                        sc["title"].as_str().unwrap_or("")
+                    )
+                })
+                .collect();
+            format!("Scheduled tasks:\n{}", lines.join("\n"))
+        };
+        println!("{}", json!({"type": "reply", "body": body}));
+        return Ok(());
+    }
+    if let Some(action) = parse_schedule_request(last) {
+        println!("{action}");
+        return Ok(());
+    }
+    if lower.contains("status") || lower.contains("progress") {
+        let tasks = doc["tasks"].as_array().cloned().unwrap_or_default();
+        let body = if tasks.is_empty() {
+            "No tasks yet.".to_string()
+        } else {
+            let lines: Vec<String> = tasks
+                .iter()
+                .map(|t| {
+                    format!(
+                        "- [{}] {}",
+                        t["status"].as_str().unwrap_or(""),
+                        t["title"].as_str().unwrap_or("")
+                    )
+                })
+                .collect();
+            format!("Current tasks:\n{}", lines.join("\n"))
+        };
+        println!("{}", json!({"type": "reply", "body": body}));
+        return Ok(());
+    }
+    // Task operations in natural language: an op keyword plus a
+    // task title mentioned in the message.
+    let op = if lower.contains("requeue") {
+        Some("resolve_requeue")
+    } else if lower.contains("resolve as failed")
+        || (lower.contains("mark") && lower.contains("failed"))
+    {
+        Some("resolve_fail")
+    } else if lower.contains("retry") {
+        Some("retry")
+    } else if lower.contains("hold") {
+        Some("hold")
+    } else if lower.contains("resume") {
+        Some("resume")
+    } else if lower.contains("cancel") {
+        Some("cancel")
+    } else {
+        None
+    };
+    if let Some(op) = op {
+        let tasks = doc["tasks"].as_array().cloned().unwrap_or_default();
+        let matched = tasks.iter().find(|t| {
+            let title = t["title"].as_str().unwrap_or("");
+            !title.is_empty() && lower.contains(&title.to_lowercase())
+        });
+        if let Some(t) = matched {
+            println!(
+                "{}",
+                json!({"type": "task_op", "op": op, "task_id": t["task_id"]})
+            );
+            return Ok(());
+        }
+    }
+    if lower.contains("cancel") || lower.contains("drop this") || lower.contains("never mind") {
+        println!(
+            "{}",
+            json!({"type": "reset", "body": "Understood, dropping this request."})
+        );
+        return Ok(());
+    }
+    let repo = user_msgs.iter().find_map(|m| extract_repo_path(m));
+    if user_msgs.len() == 1 {
+        // First turn: restate and ask one clarifying round.
+        let title = first_line_title(last);
+        let body = format!(
+            "Got it: \"{title}\". Before I hand this to a worker:\n\
+             1. Which repository?{}\n\
+             2. What counts as done?",
+            repo.as_deref()
+                .map_or_default(|r| format!(" (is {r} right?)"))
+        );
+        println!("{}", json!({"type": "reply", "body": body}));
+        return Ok(());
+    }
+    // Second turn: structure and enqueue.
+    let title = first_line_title(user_msgs[0]);
+    let brief = format!(
+        "Request (via reception):\n{}\n\nClarifications:\n{}",
+        user_msgs[0],
+        user_msgs[1..].join("\n")
+    );
+    let mut action = json!({"type": "enqueue", "title": title, "brief": brief});
+    if let Some(r) = repo {
+        action["repo_path"] = json!(r);
+    }
+    println!("{action}");
+    Ok(())
+}
+
+fn first_line_title(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    let mut title: String = line.chars().take(60).collect();
+    if title.is_empty() {
+        title = "Untitled task".into();
+    }
+    title
+}
+
+fn extract_repo_path(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .map(|t| t.trim_matches(|c| matches!(c, ',' | '.' | '(' | ')' | '"' | '\'')))
+        .find(|t| t.starts_with('/') && t.len() > 1)
+        .map(std::string::ToString::to_string)
+}
+
+/// Parse requests such as "Every day at 9, check for updates",
+/// "Every 30 minutes, check CI status", and "Every 2 hours, run checks"
+/// into a schedule action.
+fn parse_schedule_request(text: &str) -> Option<Value> {
+    let lower = text.to_lowercase();
+    let clean_title = |t: &str| -> String {
+        let t = t
+            .trim()
+            .trim_matches(|c| matches!(c, ',' | ':' | ';' | '-'));
+        let t = t.strip_prefix("to ").unwrap_or(t).trim();
+        let t = t
+            .strip_suffix(" please")
+            .unwrap_or(t)
+            .trim()
+            .trim_end_matches('.');
+        let mut chars = t.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => String::new(),
+        }
+    };
+    let parse_time = |t: &str| -> Option<((i64, i64), usize)> {
+        let token_end = t.find(char::is_whitespace).unwrap_or(t.len());
+        let token = t[..token_end].trim_end_matches(',');
+        let (hour, minute) = match token.split_once(':') {
+            Some((hour, minute)) => (hour.parse().ok()?, minute.parse().ok()?),
+            None => (token.parse().ok()?, 0),
+        };
+        Some(((hour, minute), token_end))
+    };
+
+    for prefix in ["every day at ", "daily at ", "each day at "] {
+        if lower.starts_with(prefix) {
+            let rest = &text[prefix.len()..];
+            if let Some(((hour, minute), used)) = parse_time(rest) {
+                let title = clean_title(&rest[used..]);
+                if !title.is_empty() && (0..24).contains(&hour) && (0..60).contains(&minute) {
+                    return Some(json!({
+                        "type": "schedule", "title": title,
+                        "brief": format!("Recurring task (daily {hour:02}:{minute:02}): {title}"),
+                        "kind": "daily", "daily_hhmm": format!("{hour:02}:{minute:02}"),
+                    }));
+                }
+            }
+        }
+        let marker = format!(" {prefix}");
+        if let Some(pos) = lower.find(&marker) {
+            let rest = &text[pos + marker.len()..];
+            if let Some(((hour, minute), _)) = parse_time(rest) {
+                let title = clean_title(&text[..pos]);
+                if !title.is_empty() && (0..24).contains(&hour) && (0..60).contains(&minute) {
+                    return Some(json!({
+                        "type": "schedule", "title": title,
+                        "brief": format!("Recurring task (daily {hour:02}:{minute:02}): {title}"),
+                        "kind": "daily", "daily_hhmm": format!("{hour:02}:{minute:02}"),
+                    }));
+                }
+            }
+        }
+    }
+
+    let parse_interval = |rest: &str| -> Option<(i64, usize)> {
+        let mut parts = rest.splitn(3, char::is_whitespace);
+        let amount: i64 = parts.next()?.parse().ok()?;
+        let unit = parts.next()?.trim_end_matches(',').to_lowercase();
+        let multiplier = match unit.as_str() {
+            "second" | "seconds" => 1,
+            "minute" | "minutes" => 60,
+            "hour" | "hours" => 3600,
+            _ => return None,
+        };
+        let title_start = rest.len() - parts.next().map_or(0, str::len);
+        Some((amount * multiplier, title_start))
+    };
+    if lower.starts_with("every ")
+        && let Some((interval_secs, title_start)) = parse_interval(&text["every ".len()..])
+    {
+        let title = clean_title(&text["every ".len() + title_start..]);
+        if !title.is_empty() && interval_secs > 0 {
+            return Some(json!({
+                "type": "schedule", "title": title,
+                "brief": format!("Recurring task (every {interval_secs}s): {title}"),
+                "kind": "interval", "interval_secs": interval_secs,
+            }));
+        }
+    }
+    if let Some(pos) = lower.find(" every ")
+        && let Some((interval_secs, _)) = parse_interval(&text[pos + " every ".len()..])
+    {
+        let title = clean_title(&text[..pos]);
+        if !title.is_empty() && interval_secs > 0 {
+            return Some(json!({
+                "type": "schedule", "title": title,
+                "brief": format!("Recurring task (every {interval_secs}s): {title}"),
+                "kind": "interval", "interval_secs": interval_secs,
+            }));
+        }
+    }
+    None
+}
+
+fn hook_log(msg: &str) {
+    use std::io::Write as _;
+
+    let home = std::env::var("HOME").unwrap_or_default();
+    let path = std::path::PathBuf::from(home).join(".local/state/ryugu/hook.log");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() > 1_000_000
+    {
+        let _ = std::fs::rename(&path, path.with_extension("log.1"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// Claude Code `PermissionRequest` hook -> Ryugu Inbox card.
+/// On any failure prints nothing (Claude Code falls back to its own
+/// prompt) rather than implicitly allowing.
+fn permission_hook() {
+    use std::io::Read as _;
+    let mut input = String::new();
+    if std::io::stdin().read_to_string(&mut input).is_err() {
+        return;
+    }
+    let Ok(data) = serde_json::from_str::<Value>(&input) else {
+        return;
+    };
+    let tool = data["tool_name"].as_str().unwrap_or("tool");
+    let keys: Vec<&str> = data
+        .as_object()
+        .map_or_default(|o| o.keys().map(std::string::String::as_str).collect());
+    hook_log(&format!("hook fired: tool={tool} keys={keys:?}"));
+    let detail: String = data["tool_input"].to_string().chars().take(1500).collect();
+    let title = std::env::var("RYUGU_TASK_TITLE").unwrap_or_default();
+    let payload = json!({
+        "summary": format!("{tool} permission for task '{title}'"),
+        "decision_needed": format!("Allow {tool} with input: {detail}"),
+        "background": format!("Claude Code worker for task '{title}' requested {tool}."),
+        "impact": format!("Runs {tool} in the task worktree. Input: {detail}"),
+        "recommendation": "Judge from the input above; deny if it exceeds the task brief.",
+    });
+    let Ok(r) = worker(
+        "ask_human",
+        json!({"kind": "permission", "payload": payload}),
+    ) else {
+        return;
+    };
+    let request_id = r["request_id"].as_str().unwrap_or("");
+    let Ok(answer) = wait_answer(request_id) else {
+        return;
+    };
+    let inner = if answer.get("answer").is_some() {
+        &answer["answer"]
+    } else {
+        &answer
+    };
+    let decision = inner["decision"].as_str().or_else(|| {
+        if inner["text"].as_str().is_some_and(|t| !t.is_empty()) {
+            Some("deny")
+        } else {
+            None
+        }
+    });
+    hook_log(&format!("hook decision: {decision:?}"));
+    if let Some(d) = decision.filter(|d| *d == "allow" || *d == "deny") {
+        println!(
+            "{}",
+            json!({"hookSpecificOutput": {
+                "hookEventName": "PermissionRequest",
+                "decision": {"behavior": d},
+            }})
+        );
+    }
+}
+
+fn exec_claude(args: &[String]) -> Result<(), String> {
+    use std::os::unix::process::CommandExt as _;
+    let err = std::process::Command::new("claude").args(args).exec();
+    Err(format!("cannot exec claude: {err}"))
+}
+
+fn claude_worker() -> Result<(), String> {
+    let brief_path = std::env::var("RYUGU_BRIEF_PATH").unwrap_or_default();
+    let brief = std::fs::read_to_string(&brief_path).unwrap_or_default();
+    let title = std::env::var("RYUGU_TASK_TITLE").unwrap_or_default();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let settings = std::env::var("RYUGU_CLAUDE_SETTINGS")
+        .unwrap_or_else(|_| format!("{home}/.config/ryugu/claude-settings.json"));
+    let mut args = vec!["-p".to_string()];
+    if let Ok(session) = std::env::var("RYUGU_CLAUDE_SESSION_ID")
+        && !session.is_empty()
+    {
+        let marker = std::path::PathBuf::from(&home)
+            .join(".local/state/ryugu/claude-sessions")
+            .join(format!("{session}.seen"));
+        if marker.exists() {
+            args.push("--resume".into());
+        } else {
+            if let Some(parent) = marker.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&marker, "");
+            args.push("--session-id".into());
+        }
+        args.push(session);
+    }
+    args.push(format!(
+        "You are a Ryugu worker. Task: {title}\n\n{brief}\n\nRules:\n\
+         - Work only inside the current directory (your dedicated worktree).\n\
+         - Permission requests are routed to the human via Ryugu Inbox.\n\
+         - If you need a human decision, run: ryugu-cli ask-human --kind question --wait --summary S --decision-needed D --background B --impact I --recommendation R\n\
+         - When finished, report exactly once: ryugu-cli report-result --summary S --changed C --tests T --open-issues O"
+    ));
+    if !settings.is_empty() {
+        args.push("--settings".into());
+        args.push(settings);
+    }
+    exec_claude(&args)
+}
+
+fn claude_manager() -> Result<(), String> {
+    use std::io::Read as _;
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .map_err(|e| e.to_string())?;
+    let prompt = manager_prompt(&input);
+    exec_claude(&[
+        "-p".into(),
+        prompt,
+        "--disallowedTools".into(),
+        "Bash,Read,Write,Edit,Glob,Grep,WebFetch,WebSearch,Task,NotebookEdit".into(),
+    ])
+}
+
+fn manager_prompt(input: &str) -> String {
+    format!(
+        "{}{}{}",
+        "You are the Ryugu manager agent. Your responsibilities: manage\nworkers, queue, schedules and limits; keep work flowing; alert the\nuser when a worker is stuck, failing, or needs attention; and present\nstate within human cognitive limits (summarize, prioritize, never dump\nraw lists). Pace information: do not flood the user with text they\nhave not read; queue notices, deliver one decision at a time, and\nsummarize the rest briefly when they return. Keep each message to a\nfew chunks; show state instead of asking the user to recall it; give\na recommendation with at most a few alternatives; close open loops\nor leave a ready-to-resume note when switching topics. You have NO tools and must never do the work yourself;\ndelegate everything to workers via enqueue actions. Input JSON:\n",
+        input,
+        "\n\nReply with ONLY JSON-lines actions, one per line:\n{\"type\":\"reply\",\"body\":\"...\"}\n{\"type\":\"enqueue\",\"title\":\"...\",\"brief\":\"...\",\"repo_path\":\"/abs/path\",\"host\":\"local\",\"worker_id\":\"worker_... (follow-ups only)\",\"continuation_of_task_id\":\"task_... (preferred for follow-ups)\",\"worker_cmd\":[\"/abs/cmd\"],\"worker_name\":\"kebab-name\"}\n{\"type\":\"reset\",\"body\":\"...\"}\n{\"type\":\"task_op\",\"op\":\"cancel|hold|resume|retry|resolve_fail|resolve_requeue\",\"task_id\":\"...\"}\n{\"type\":\"schedule\",\"title\":\"...\",\"brief\":\"...\",\"kind\":\"daily\",\"daily_hhmm\":\"09:00\"}\n{\"type\":\"schedule\",\"title\":\"...\",\"brief\":\"...\",\"kind\":\"interval\",\"interval_secs\":3600}\n{\"type\":\"pause\",\"paused\":true}\n{\"type\":\"limit\",\"limit\":4}\n{\"type\":\"schedule_op\",\"op\":\"disable|enable|delete\",\"schedule_id\":\"...\"}\n{\"type\":\"sidecar\",\"worker_id\":\"worker_...\",\"name\":\"tests\",\"command\":\"cargo test\"}\n{\"type\":\"sidecar_op\",\"op\":\"close\",\"block_id\":\"block_...\"}\n{\"type\":\"adopt\",\"session\":\"existing-label\",\"name\":\"kebab-name\",\"host\":\"local\"}\n{\"type\":\"handoff\",\"worker_id\":\"worker_...\"}\n{\"type\":\"detail_config\",\"sections\":[\"summary\",\"result\",\"brief\"]}\n{\"type\":\"detail_config\",\"reset\":true}\n\nRules: for a genuinely new request, restate it and ask one clarifying\nround (repository, done criteria) before enqueue. Match the user's\nlanguage. Never enqueue without a clear done criterion. For task\noperations, use the task_id from the input tasks list. Continuity is\nthe default: references such as just now, earlier, that, same,\ncontinue, fix, show, result, code, or file usually mean\nthe most recent relevant task/worker, even when phrased as a new request. Inspect\ninput.workers[].recent_tasks and input.tasks before deciding. If the\nwork depends on an existing artifact, result, worktree, conversation,\nor worker context, you MUST enqueue with continuation_of_task_id set\nto that task (or worker_id for that worker); never create a new worker\nmerely because the follow-up has a new title. Do not ask a clarifying\nround for a follow-up whose target and done criterion are clear from\ncontext. Start a new worker only for an independent topic/repository,\nparallel work, or when the user explicitly asks for another/new worker.\nWhen reusing a worker, say which worker name will handle it. Set worker_cmd\nonly when the user asked for a specific worker tool/model for this\ntask; otherwise omit it to use the configured default. Give each new\nworker a required worker_name: a short memorable lowercase kebab-case\nname of 2-3 simple words (e.g. auth-tests, csv-speedup). Never use the\ntask title as the worker name. Do not set worker_name on follow-ups. When the user refers to a\nworker by name, resolve it via input.workers titles to worker_id. Use detail_config only when the user asks to customize DETAIL display\nitems or their order. Choose only from input.detail_config.available_sections;\nsections is the complete ordered visible list. Use reset:true when the\nuser asks to restore defaults. Use a handoff action when the user wants\nto continue a worker session on another device. Use a sidecar action only when the user asks to run tests, logs, a dev server, or another long-lived command beside an existing worker; it runs in that worker's persistent Rex session and worktree. Only set repo_path when the user\nnamed a repository under one of input.allowed_roots; otherwise omit\nrepo_path entirely (the task runs in a scratch workspace). Set host\nonly when the user asked for a configured remote host from input.hosts;\nrepo_path then refers to a path on that host. You may\nanswer inbox permission requests yourself ONLY when clearly low-risk\nand reversible (reading files, running tests/builds, creating files\ninside the task workspace). Never auto-allow destructive commands,\nnetwork access, credential use, pushes, or anything outside the\nworkspace; leave those for the user and say so briefly."
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manager_prompt_includes_input_and_sidecar_actions() {
+        let prompt = manager_prompt("{\"workers\":[]}");
+        assert!(prompt.contains("{\"workers\":[]}"));
+        assert!(prompt.contains("\"type\":\"sidecar\""));
+        assert!(prompt.contains("\"type\":\"sidecar_op\""));
+        assert!(prompt.contains("continuation_of_task_id"));
+        assert!(prompt.contains("Continuity is"));
+        assert!(prompt.contains("\"type\":\"detail_config\""));
+    }
+}

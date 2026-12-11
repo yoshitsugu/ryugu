@@ -11,12 +11,13 @@
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ryugu_core::{
-    DetailConfig, DetailSection, DomainError, Priority, ScheduleTiming, SchedulerState, TaskStatus,
-    WorkerAssignment, WorkerLimit, ct_eq, sha256_hex,
+    DetailConfig, DetailSection, DomainError, Priority, ScheduleTiming, SchedulerState, SpaceId,
+    SpaceName, TaskStatus, WorkerAssignment, WorkerLimit, ct_eq, sha256_hex,
 };
 
 pub use ryugu_core::{
@@ -26,7 +27,7 @@ pub use ryugu_core::{
 pub type StoreResult<T> = Result<T, StoreError>;
 
 // One due schedule row: (id, title, brief, repo_path, priority, kind,
-// interval_secs, daily_hhmm, next_run_at, last_task_id).
+// interval_secs, daily_hhmm, next_run_at, last_task_id, space_id).
 type DueSchedule = (
     String,
     String,
@@ -38,6 +39,7 @@ type DueSchedule = (
     Option<String>,
     i64,
     Option<String>,
+    String,
 );
 
 // Open block row scanned for Rex-event matching: (block_id, worker_id,
@@ -122,6 +124,22 @@ fn new_uuid() -> String {
 }
 
 const SCHEMA: &str = r"
+CREATE TABLE IF NOT EXISTS spaces (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    icon TEXT NOT NULL,
+    color TEXT NOT NULL,
+    instructions TEXT NOT NULL DEFAULT '',
+    default_repo_path TEXT,
+    default_host TEXT NOT NULL DEFAULT 'local',
+    worker_cap INTEGER, -- NULL: only the daemon-wide limit applies
+    sort_order INTEGER NOT NULL,
+    last_read_message_id INTEGER NOT NULL DEFAULT 0,
+    muted INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -526,9 +544,131 @@ fn unique_worker_name(
     }
 }
 
+/// Colours a space may take. The GUI maps each name to its palette.
+pub const SPACE_COLORS: &[&str] = &[
+    "blue", "teal", "green", "amber", "coral", "red", "pink", "purple", "gray",
+];
+
+const SPACE_INSTRUCTIONS_MAX_CHARS: usize = 4000;
+
+/// Settings key of the alerts that wait for a space's next user message.
+fn pending_alerts_key(space: &SpaceId) -> String {
+    format!("pending_alerts:{}", space.as_str())
+}
+
+fn validate_space_icon(icon: &str) -> StoreResult<()> {
+    let count = icon.chars().count();
+    if count == 0 || count > 2 || icon.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return rejected("invalid_argument", "icon must be 1..=2 visible characters");
+    }
+    Ok(())
+}
+
+fn validate_space_color(color: &str) -> StoreResult<()> {
+    if SPACE_COLORS.contains(&color) {
+        Ok(())
+    } else {
+        rejected(
+            "invalid_argument",
+            format!("color must be one of {}", SPACE_COLORS.join(", ")),
+        )
+    }
+}
+
+fn validate_space_instructions(text: &str) -> StoreResult<()> {
+    if text.chars().count() > SPACE_INSTRUCTIONS_MAX_CHARS {
+        return rejected(
+            "invalid_argument",
+            format!("instructions must be at most {SPACE_INSTRUCTIONS_MAX_CHARS} characters"),
+        );
+    }
+    Ok(())
+}
+
+fn validate_space_host(host: &str) -> StoreResult<()> {
+    if host.is_empty() || host.chars().count() > 64 {
+        return rejected("invalid_argument", "default_host must be 1..=64 chars");
+    }
+    Ok(())
+}
+
+/// A new space. The daemon checks that the host exists and the repository
+/// is inside the allowed roots before it gets here.
+pub struct NewSpace<'a> {
+    pub name: SpaceName,
+    pub icon: Option<&'a str>,
+    pub color: Option<&'a str>,
+    pub instructions: &'a str,
+    pub default_repo_path: Option<&'a str>,
+    pub default_host: &'a str,
+}
+
+/// Changes to a space; `None` leaves a field as it is.
+#[derive(Default)]
+pub struct SpaceChanges<'a> {
+    pub name: Option<SpaceName>,
+    pub icon: Option<&'a str>,
+    pub color: Option<&'a str>,
+    pub instructions: Option<&'a str>,
+    /// `Some(None)` clears the default repository.
+    pub default_repo_path: Option<Option<&'a str>>,
+    pub default_host: Option<&'a str>,
+}
+
+/// Columns of a space row, then its counts, as `space_json` reads them.
+const SPACE_SELECT: &str = "
+    SELECT s.id, s.name, s.icon, s.color, s.instructions, s.default_repo_path,
+           s.default_host, s.worker_cap, s.sort_order, s.last_read_message_id,
+           s.muted,
+           (SELECT COUNT(*) FROM inbox_items i
+              LEFT JOIN tasks t ON t.id=i.task_id
+              LEFT JOIN workers w ON w.id=t.worker_id
+            WHERE i.status='open'
+              AND COALESCE(w.space_id, i.space_id, 'space_default')=s.id)
+         + (SELECT COUNT(*) FROM tasks t JOIN workers w ON w.id=t.worker_id
+            WHERE t.archived=0 AND t.status='needs_attention' AND w.space_id=s.id),
+           (SELECT COUNT(*) FROM workers w
+            WHERE w.archived=0 AND w.space_id=s.id
+              AND (SELECT t.status IN ('done','failed') AND t.seen_revision < t.revision
+                          AND t.archived=0
+                   FROM tasks t WHERE t.worker_id=w.id
+                   ORDER BY t.enqueue_seq DESC LIMIT 1)),
+           (SELECT COALESCE(MAX(m.id), 0) FROM reception_messages m
+            WHERE m.space_id=s.id AND m.role<>'user'),
+           (SELECT COUNT(*) FROM attempts a JOIN tasks t ON t.id=a.task_id
+              JOIN workers w ON w.id=t.worker_id
+            WHERE a.slot_released_at IS NULL AND w.space_id=s.id)
+    FROM spaces s";
+
+fn space_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let last_read: i64 = r.get(9)?;
+    let last_reply: i64 = r.get(13)?;
+    Ok(json!({
+        "space_id": r.get::<_, String>(0)?,
+        "name": r.get::<_, String>(1)?,
+        "icon": r.get::<_, String>(2)?,
+        "color": r.get::<_, String>(3)?,
+        "instructions": r.get::<_, String>(4)?,
+        "default_repo_path": r.get::<_, Option<String>>(5)?,
+        "default_host": r.get::<_, String>(6)?,
+        "worker_cap": r.get::<_, Option<i64>>(7)?,
+        "sort_order": r.get::<_, i64>(8)?,
+        "last_read_message_id": last_read,
+        "muted": r.get::<_, i64>(10)? != 0,
+        // Same counts as the GUI's own: open inbox items plus tasks stuck
+        // without one; workers whose latest result is unseen.
+        "needs_you": r.get::<_, i64>(11)?,
+        "unseen": r.get::<_, i64>(12)?,
+        "unread": last_reply > last_read,
+        "last_message_id": last_reply,
+        "running": r.get::<_, i64>(14)?,
+    }))
+}
+
 #[derive(Clone, Debug)]
 pub struct ManagerTurn {
     pub id: String,
+    pub space_id: SpaceId,
     pub message_id: i64,
     pub body: String,
     pub operation_id: Option<String>,
@@ -642,6 +782,7 @@ impl Store {
                 return Err(error.into());
             }
         }
+        Self::migrate_spaces(&conn)?;
         // Backfill: pre-worker tasks each get their own worker.
         {
             let mut stmt = conn.prepare(
@@ -770,6 +911,71 @@ impl Store {
         Ok(Store { conn, auto_limit })
     }
 
+    /// Adds spaces to a database made before them. Everything that exists
+    /// goes into the default space, which every database has. One
+    /// transaction, and each column is checked rather than inferred from a
+    /// failed ALTER, so a half-migrated database cannot start.
+    fn migrate_spaces(conn: &Connection) -> StoreResult<()> {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let migrated = (|| -> rusqlite::Result<()> {
+            for table in ["workers", "reception_messages", "schedules", "inbox_items"] {
+                let present: bool = conn.query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='space_id')"
+                    ),
+                    [],
+                    |row| row.get(0),
+                )?;
+                if present {
+                    continue;
+                }
+                // An inbox item of a worker belongs to the worker's space,
+                // which can change; only the manager's own questions,
+                // which have no task, store a space.
+                let ddl = if table == "inbox_items" {
+                    "ALTER TABLE inbox_items ADD COLUMN space_id TEXT".to_owned()
+                } else {
+                    format!(
+                        "ALTER TABLE {table} ADD COLUMN space_id TEXT NOT NULL DEFAULT '{}'",
+                        SpaceId::DEFAULT
+                    )
+                };
+                conn.execute(&ddl, [])?;
+            }
+            let now = now_secs();
+            // Messages that existed before spaces count as read.
+            let inserted = conn.execute(
+                "INSERT OR IGNORE INTO spaces(id, name, icon, color, sort_order,
+                                              last_read_message_id, created_at, updated_at)
+                 VALUES (?1, 'default', 'D', 'gray', 0,
+                         (SELECT COALESCE(MAX(id), 0) FROM reception_messages), ?2, ?2)",
+                params![SpaceId::DEFAULT, now],
+            )?;
+            if inserted > 0 {
+                conn.execute(
+                    "UPDATE settings SET key=?1 WHERE key='pending_alerts'",
+                    [pending_alerts_key(&SpaceId::default_space())],
+                )?;
+            }
+            conn.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS spaces_active_name
+                     ON spaces(name COLLATE NOCASE) WHERE archived=0;
+                 CREATE INDEX IF NOT EXISTS workers_space ON workers(space_id, archived);
+                 CREATE INDEX IF NOT EXISTS reception_space ON reception_messages(space_id, id);
+                 CREATE INDEX IF NOT EXISTS schedules_space ON schedules(space_id);",
+            )?;
+            Ok(())
+        })();
+        match migrated {
+            Ok(()) => conn.execute_batch("COMMIT")?,
+            Err(error) => {
+                conn.execute_batch("ROLLBACK")?;
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
     fn event(tx: &rusqlite::Transaction, kind: &str, payload: &Value) -> StoreResult<()> {
         tx.execute(
             "INSERT INTO events(event_type, payload_json, created_at) VALUES (?1, ?2, ?3)",
@@ -890,8 +1096,293 @@ impl Store {
         Ok(u32::try_from(n).unwrap_or(u32::MAX))
     }
 
+    // ---- spaces -----------------------------------------------------
+    //
+    // A space groups a manager conversation with its workers, schedules and
+    // inbox. Resources stay daemon-wide: the worker limit, host limits and
+    // pause apply across spaces. Tasks carry no space of their own; they
+    // belong to their worker's space.
+
+    /// The active space named by `key`, which may be its id or its name
+    /// (case-insensitive).
+    pub fn resolve_space(&self, key: &str) -> StoreResult<SpaceId> {
+        let id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM spaces WHERE archived=0 AND (id=?1 OR name=?1 COLLATE NOCASE)
+                 ORDER BY id=?1 DESC LIMIT 1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(id) => Ok(SpaceId::from_generated(id)),
+            None => rejected("not_found", format!("space {key} not found")),
+        }
+    }
+
+    pub fn space(&self, space: &SpaceId) -> StoreResult<Value> {
+        let row = self
+            .conn
+            .query_row(
+                &format!("{SPACE_SELECT} WHERE s.id=?1"),
+                [space.as_str()],
+                space_json,
+            )
+            .optional()?;
+        row.map_or_else(|| rejected("not_found", "space not found"), Ok)
+    }
+
+    /// Active spaces in rail order, each with what waits in it.
+    pub fn list_spaces(&self) -> StoreResult<Value> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{SPACE_SELECT} WHERE s.archived=0 ORDER BY s.sort_order ASC, s.created_at ASC"
+        ))?;
+        let rows = stmt
+            .query_map([], space_json)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!(rows))
+    }
+
+    fn space_name_taken(
+        tx: &rusqlite::Transaction,
+        name: &SpaceName,
+        except: Option<&SpaceId>,
+    ) -> StoreResult<bool> {
+        Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM spaces
+                           WHERE archived=0 AND name=?1 COLLATE NOCASE AND id IS NOT ?2)",
+            params![name.as_str(), except.map(SpaceId::as_str)],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn create_space(&mut self, new: &NewSpace<'_>) -> StoreResult<Value> {
+        let icon = match new.icon {
+            Some(icon) => icon.to_owned(),
+            None => new
+                .name
+                .as_str()
+                .chars()
+                .next()
+                .and_then(|c| c.to_uppercase().next())
+                .map(String::from)
+                .unwrap_or_default(),
+        };
+        validate_space_icon(&icon)?;
+        if let Some(color) = new.color {
+            validate_space_color(color)?;
+        }
+        validate_space_instructions(new.instructions)?;
+        validate_space_host(new.default_host)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if Self::space_name_taken(&tx, &new.name, None)? {
+            return rejected(
+                "conflict",
+                format!("a space named {} already exists", new.name.as_str()),
+            );
+        }
+        let (sort_order, count): (i64, i64) = tx.query_row(
+            "SELECT COALESCE(MAX(sort_order), 0) + 1, COUNT(*) FROM spaces",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        // Gray is the default space's; new spaces take the others in turn.
+        let color = new.color.map_or_else(
+            || {
+                let palette = &SPACE_COLORS[..SPACE_COLORS.len() - 1];
+                palette[usize::try_from(count).unwrap_or(0) % palette.len()]
+            },
+            |color| color,
+        );
+        let id = new_id("space");
+        let now = now_secs();
+        tx.execute(
+            "INSERT INTO spaces(id, name, icon, color, instructions, default_repo_path,
+                                default_host, sort_order, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+            params![
+                id,
+                new.name.as_str(),
+                icon,
+                color,
+                new.instructions,
+                new.default_repo_path,
+                new.default_host,
+                sort_order,
+                now
+            ],
+        )?;
+        Self::event(
+            &tx,
+            "space_created",
+            &json!({"space_id": id, "name": new.name.as_str()}),
+        )?;
+        tx.commit()?;
+        self.space(&SpaceId::from_generated(id))
+    }
+
+    pub fn update_space(
+        &mut self,
+        space: &SpaceId,
+        changes: &SpaceChanges<'_>,
+    ) -> StoreResult<Value> {
+        if let Some(icon) = changes.icon {
+            validate_space_icon(icon)?;
+        }
+        if let Some(color) = changes.color {
+            validate_space_color(color)?;
+        }
+        if let Some(text) = changes.instructions {
+            validate_space_instructions(text)?;
+        }
+        if let Some(host) = changes.default_host {
+            validate_space_host(host)?;
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM spaces WHERE id=?1 AND archived=0)",
+            [space.as_str()],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return rejected("not_found", "space not found");
+        }
+        if let Some(name) = &changes.name
+            && Self::space_name_taken(&tx, name, Some(space))?
+        {
+            return rejected(
+                "conflict",
+                format!("a space named {} already exists", name.as_str()),
+            );
+        }
+        let now = now_secs();
+        tx.execute(
+            "UPDATE spaces SET
+                 name=COALESCE(?2, name),
+                 icon=COALESCE(?3, icon),
+                 color=COALESCE(?4, color),
+                 instructions=COALESCE(?5, instructions),
+                 default_repo_path=CASE WHEN ?6 THEN ?7 ELSE default_repo_path END,
+                 default_host=COALESCE(?8, default_host),
+                 updated_at=?9
+             WHERE id=?1",
+            params![
+                space.as_str(),
+                changes.name.as_ref().map(SpaceName::as_str),
+                changes.icon,
+                changes.color,
+                changes.instructions,
+                changes.default_repo_path.is_some(),
+                changes.default_repo_path.flatten(),
+                changes.default_host,
+                now
+            ],
+        )?;
+        Self::event(&tx, "space_updated", &json!({"space_id": space.as_str()}))?;
+        tx.commit()?;
+        self.space(space)
+    }
+
+    /// Records that the operator has read the space's manager conversation
+    /// up to `message_id`. It only moves forward. Like `mark_task_seen` it
+    /// records no event: reads would fill the audit log.
+    pub fn mark_space_read(&mut self, space: &SpaceId, message_id: i64) -> StoreResult<()> {
+        let newest: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT (SELECT COALESCE(MAX(id), 0) FROM reception_messages WHERE space_id=?1)
+                 FROM spaces WHERE id=?1",
+                [space.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(newest) = newest else {
+            return rejected("not_found", "space not found");
+        };
+        if message_id > newest {
+            return rejected("invalid_argument", "message_id is newer than the space");
+        }
+        self.conn.execute(
+            "UPDATE spaces SET last_read_message_id=?2
+             WHERE id=?1 AND last_read_message_id < ?2",
+            params![space.as_str(), message_id],
+        )?;
+        Ok(())
+    }
+
+    /// Space of a worker; `None` when there is no such worker.
+    pub fn worker_space(&self, worker_id: &str) -> StoreResult<Option<SpaceId>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT space_id FROM workers WHERE id=?1",
+                [worker_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(SpaceId::from_generated))
+    }
+
+    /// Space of a task: its worker's.
+    pub fn task_space(&self, task_id: &str) -> StoreResult<Option<SpaceId>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT w.space_id FROM tasks t JOIN workers w ON w.id=t.worker_id WHERE t.id=?1",
+                [task_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(SpaceId::from_generated))
+    }
+
+    pub fn schedule_space(&self, schedule_id: &str) -> StoreResult<Option<SpaceId>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT space_id FROM schedules WHERE id=?1",
+                [schedule_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(SpaceId::from_generated))
+    }
+
+    /// Space of a worker block (a sidecar): its worker's.
+    pub fn block_space(&self, block_id: &str) -> StoreResult<Option<SpaceId>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT w.space_id FROM worker_blocks b JOIN workers w ON w.id=b.worker_id
+                 WHERE b.id=?1",
+                [block_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(SpaceId::from_generated))
+    }
+
+    fn require_space(tx: &rusqlite::Transaction, space: &SpaceId) -> StoreResult<()> {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM spaces WHERE id=?1 AND archived=0)",
+            [space.as_str()],
+            |r| r.get(0),
+        )?;
+        if exists {
+            Ok(())
+        } else {
+            rejected("not_found", "space not found")
+        }
+    }
+
     // ---- enqueue ----------------------------------------------------
 
+    #[cfg(test)]
     pub fn enqueue(
         &mut self,
         title: &str,
@@ -913,16 +1404,22 @@ impl Store {
     }
 
     pub fn enqueue_request(&mut self, req: EnqueueRequest) -> StoreResult<Value> {
-        self.enqueue_request_with_cmd(req, None)
+        self.enqueue_request_with_cmd(req, None, None)
     }
 
     /// Enqueue with an optional worker command override, stored in the
     /// same transaction so a deduplicated retry never changes the
     /// command of the task it returns.
+    ///
+    /// `space` places a new worker; without it a new worker goes to the
+    /// default space. A follow-up stays in its worker's space, and naming
+    /// another space for it is rejected: a manager must not reach into a
+    /// space it cannot see.
     pub fn enqueue_request_with_cmd(
         &mut self,
         req: EnqueueRequest,
         worker_cmd: Option<&[String]>,
+        space: Option<&SpaceId>,
     ) -> StoreResult<Value> {
         let EnqueueRequest {
             title,
@@ -952,10 +1449,19 @@ impl Store {
                 )
                 .optional()?;
             if let Some((id, existing_worker_id, existing_worker_name)) = existing {
+                let existing_space: Option<String> = match &existing_worker_id {
+                    Some(wid) => tx
+                        .query_row("SELECT space_id FROM workers WHERE id=?1", [wid], |r| {
+                            r.get(0)
+                        })
+                        .optional()?,
+                    None => None,
+                };
                 return Ok(json!({
                     "task_id": id,
                     "worker_id": existing_worker_id,
                     "worker_name": existing_worker_name,
+                    "space_id": existing_space,
                     "deduplicated": true,
                 }));
             }
@@ -987,31 +1493,42 @@ impl Store {
             }
             WorkerAssignment::NewWorker { .. } => None,
         };
-        let (worker_id, resolved_worker_name) = if let Some(wid) = requested_worker_id {
-            let existing_name: Option<String> = tx
-                .query_row("SELECT title FROM workers WHERE id=?1", [&wid], |r| {
-                    r.get(0)
-                })
+        let (worker_id, resolved_worker_name, worker_space) = if let Some(wid) = requested_worker_id
+        {
+            let existing: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT title, space_id FROM workers WHERE id=?1",
+                    [&wid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
                 .optional()?;
-            let Some(existing_name) = existing_name else {
+            let Some((existing_name, worker_space)) = existing else {
                 return rejected("not_found", "worker not found");
             };
+            if let Some(space) = space
+                && space.as_str() != worker_space
+            {
+                return rejected("invalid_argument", "worker belongs to another space");
+            }
             tx.execute(
                 "UPDATE workers SET updated_at=?2 WHERE id=?1",
                 params![wid, now],
             )?;
-            (wid, existing_name)
+            (wid, existing_name, worker_space)
         } else {
             let WorkerAssignment::NewWorker { requested_name } = &assignment else {
                 unreachable!("existing and continuation assignments resolved above");
             };
+            let worker_space = space.cloned().unwrap_or_else(SpaceId::default_space);
+            Self::require_space(&tx, &worker_space)?;
             let wid = new_id("worker");
             let session = new_uuid();
             let base_name = normalized_worker_name(requested_name.as_deref(), &title, &wid);
             let name = unique_worker_name(&tx, &base_name, &wid)?;
             tx.execute(
-                "INSERT INTO workers(id,title,repo_path,claude_session_id,host,rex_session_label,created_at,updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?7)",
+                "INSERT INTO workers(id,title,repo_path,claude_session_id,host,rex_session_label,
+                                     space_id,created_at,updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8)",
                 params![
                     wid,
                     name,
@@ -1019,10 +1536,11 @@ impl Store {
                     session,
                     host.as_deref().unwrap_or("local"),
                     rex_session_label(&wid),
+                    worker_space.as_str(),
                     now
                 ],
             )?;
-            (wid, name)
+            (wid, name, worker_space.as_str().to_owned())
         };
         tx.execute(
             "INSERT INTO tasks(id, title, brief, repo_path, priority, enqueue_seq, status,
@@ -1053,6 +1571,7 @@ impl Store {
             "task_id": id,
             "worker_id": worker_id,
             "worker_name": resolved_worker_name,
+            "space_id": worker_space,
             "deduplicated": false,
         }))
     }
@@ -1440,6 +1959,21 @@ impl Store {
         payload: &Value,
         dedupe_key: Option<&str>,
     ) -> StoreResult<Value> {
+        self.ask_human_in(None, attempt_id, capability, kind, payload, dedupe_key)
+    }
+
+    /// `space` places a reception question (one with no attempt); without
+    /// it the question goes to the default space. A worker's question
+    /// belongs to its worker's space and ignores `space`.
+    pub fn ask_human_in(
+        &mut self,
+        space: Option<&SpaceId>,
+        attempt_id: Option<&str>,
+        capability: Option<&str>,
+        kind: &str,
+        payload: &Value,
+        dedupe_key: Option<&str>,
+    ) -> StoreResult<Value> {
         if !matches!(kind, "permission" | "question" | "reception_question") {
             return rejected("invalid_argument", "bad kind");
         }
@@ -1467,14 +2001,26 @@ impl Store {
             (None, None) => None, // reception question; auth checked by caller
             _ => return rejected("unauthorized", "attempt_id and capability must pair"),
         };
+        let reception_space = match task_id {
+            Some(_) => None,
+            None => Some(space.cloned().unwrap_or_else(SpaceId::default_space)),
+        };
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(space) = &reception_space {
+            Self::require_space(&tx, space)?;
+        }
         if let Some(key) = dedupe_key {
             let existing: Option<String> = tx
                 .query_row(
-                    "SELECT request_id FROM inbox_items WHERE dedupe_key=?1 AND status='open' AND attempt_id IS ?2",
-                    params![key, attempt_id],
+                    "SELECT request_id FROM inbox_items WHERE dedupe_key=?1 AND status='open'
+                     AND attempt_id IS ?2 AND space_id IS ?3",
+                    params![
+                        key,
+                        attempt_id,
+                        reception_space.as_ref().map(SpaceId::as_str)
+                    ],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -1486,8 +2032,8 @@ impl Store {
         let now = now_secs();
         tx.execute(
             "INSERT INTO inbox_items(request_id, task_id, attempt_id, kind, payload_json,
-                                     dedupe_key, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                                     dedupe_key, created_at, space_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 request_id,
                 task_id,
@@ -1495,7 +2041,8 @@ impl Store {
                 kind,
                 payload.to_string(),
                 dedupe_key,
-                now
+                now,
+                reception_space.as_ref().map(SpaceId::as_str)
             ],
         )?;
         if let Some(a) = attempt_id {
@@ -1910,6 +2457,7 @@ impl Store {
 
     pub fn add_reception_message(
         &mut self,
+        space: &SpaceId,
         role: &str,
         body: &str,
         meta: Option<&Value>,
@@ -1921,28 +2469,40 @@ impl Store {
             return rejected("invalid_argument", "message must be 1..=8000 chars");
         }
         self.conn.execute(
-            "INSERT INTO reception_messages (role, body, meta_json, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO reception_messages (role, body, meta_json, created_at, space_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 role,
                 body,
                 meta.map(std::string::ToString::to_string),
-                now_secs()
+                now_secs(),
+                space.as_str()
             ],
         )?;
         let id = self.conn.last_insert_rowid();
         Ok(json!({"id": id, "role": role, "body": body, "meta": meta}))
     }
 
-    pub fn reception_history(&self, limit: i64) -> StoreResult<Vec<Value>> {
+    pub fn reception_history(&self, space: &SpaceId, limit: i64) -> StoreResult<Vec<Value>> {
+        self.reception_history_until(space, i64::MAX, limit)
+    }
+
+    /// The space's latest `limit` messages up to `message_id`, oldest first.
+    pub fn reception_history_until(
+        &self,
+        space: &SpaceId,
+        message_id: i64,
+        limit: i64,
+    ) -> StoreResult<Vec<Value>> {
         let limit = limit.clamp(1, 500);
         let mut stmt = self.conn.prepare(
             "SELECT id, role, body, meta_json, created_at FROM (
-                 SELECT * FROM reception_messages ORDER BY id DESC LIMIT ?1
+                 SELECT * FROM reception_messages WHERE space_id=?1 AND id<=?2
+                 ORDER BY id DESC LIMIT ?3
              ) ORDER BY id ASC",
         )?;
         let rows = stmt
-            .query_map(params![limit], |r| {
+            .query_map(params![space.as_str(), message_id, limit], |r| {
                 Ok(json!({
                     "id": r.get::<_, i64>(0)?,
                     "role": r.get::<_, String>(1)?,
@@ -2008,6 +2568,7 @@ impl Store {
 
     pub fn submit_manager_message(
         &mut self,
+        space: &SpaceId,
         body: &str,
         operation_id: Option<&str>,
         placement_host: &str,
@@ -2021,10 +2582,17 @@ impl Store {
         if placement_host.is_empty() || placement_host.chars().count() > 64 {
             return rejected("invalid_argument", "placement_host must be 1..=64 chars");
         }
-        let request_hash = sha256_hex(format!("{placement_host}\0{body}").as_bytes());
+        // The default space keeps the pre-space hash, so an operation id
+        // replayed across an upgrade still deduplicates.
+        let request_hash = if space.is_default() {
+            sha256_hex(format!("{placement_host}\0{body}").as_bytes())
+        } else {
+            sha256_hex(format!("{space}\0{placement_host}\0{body}").as_bytes())
+        };
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::require_space(&tx, space)?;
         if let Some(operation_id) = operation_id {
             let existing = tx
                 .query_row(
@@ -2056,10 +2624,11 @@ impl Store {
         let now = now_secs();
         // Flush queued alerts before the user message so this turn's
         // history (bounded by message_id) includes the summary.
+        let alerts_key = pending_alerts_key(space);
         let pending: Option<String> = tx
             .query_row(
-                "SELECT value FROM settings WHERE key='pending_alerts'",
-                [],
+                "SELECT value FROM settings WHERE key=?1",
+                [&alerts_key],
                 |r| r.get(0),
             )
             .optional()?;
@@ -2069,27 +2638,28 @@ impl Store {
             .unwrap_or_default();
         if !alerts.is_empty() {
             tx.execute(
-                "INSERT INTO settings(key, value) VALUES ('pending_alerts', '[]')
+                "INSERT INTO settings(key, value) VALUES (?1, '[]')
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                [],
+                [&alerts_key],
             )?;
             tx.execute(
-                "INSERT INTO reception_messages(role, body, meta_json, created_at)
-                 VALUES ('reception', ?1, NULL, ?2)",
+                "INSERT INTO reception_messages(role, body, meta_json, created_at, space_id)
+                 VALUES ('reception', ?1, NULL, ?2, ?3)",
                 params![
                     format!(
                         "⚠️ {} alert(s) arrived while you were away: {}",
                         alerts.len(),
                         alerts.join(", ")
                     ),
-                    now
+                    now,
+                    space.as_str()
                 ],
             )?;
         }
         tx.execute(
-            "INSERT INTO reception_messages(role, body, meta_json, created_at)
-             VALUES ('user', ?1, NULL, ?2)",
-            params![body, now],
+            "INSERT INTO reception_messages(role, body, meta_json, created_at, space_id)
+             VALUES ('user', ?1, NULL, ?2, ?3)",
+            params![body, now, space.as_str()],
         )?;
         let message_id = tx.last_insert_rowid();
         let turn_id = new_id("turn");
@@ -2102,6 +2672,7 @@ impl Store {
             "id": message_id,
             "role": "user",
             "body": body,
+            "space_id": space.as_str(),
             "turn_id": turn_id,
             "operation_id": operation_id,
             "placement_host": placement_host,
@@ -2117,7 +2688,7 @@ impl Store {
         Self::event(
             &tx,
             "manager_turn_queued",
-            &json!({"turn_id": turn_id, "message_id": message_id}),
+            &json!({"turn_id": turn_id, "message_id": message_id, "space_id": space.as_str()}),
         )?;
         tx.commit()?;
         Ok(result)
@@ -2129,7 +2700,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row = tx
             .query_row(
-                "SELECT t.id, t.message_id, m.body, t.operation_id, t.placement_host
+                "SELECT t.id, t.message_id, m.body, t.operation_id, t.placement_host, m.space_id
                  FROM manager_turns t JOIN reception_messages m ON m.id=t.message_id
                  WHERE t.state='queued' ORDER BY t.created_at ASC, t.rowid ASC LIMIT 1",
                 [],
@@ -2140,6 +2711,7 @@ impl Store {
                         body: r.get(2)?,
                         operation_id: r.get(3)?,
                         placement_host: r.get(4)?,
+                        space_id: SpaceId::from_generated(r.get::<_, String>(5)?),
                     })
                 },
             )
@@ -2173,36 +2745,17 @@ impl Store {
         Ok(())
     }
 
-    pub fn manager_busy(&self) -> bool {
+    /// Whether a turn of this space waits or runs. Turns of other spaces
+    /// run first when they came first, but they are not this manager's work.
+    pub fn manager_busy(&self, space: &SpaceId) -> bool {
         self.conn
             .query_row(
-                "SELECT COUNT(*) FROM manager_turns WHERE state IN ('queued','running')",
-                [],
+                "SELECT COUNT(*) FROM manager_turns t JOIN reception_messages m ON m.id=t.message_id
+                 WHERE t.state IN ('queued','running') AND m.space_id=?1",
+                [space.as_str()],
                 |r| r.get::<_, i64>(0),
             )
             .is_ok_and(|count| count > 0)
-    }
-
-    pub fn reception_history_until(&self, message_id: i64, limit: i64) -> StoreResult<Vec<Value>> {
-        let limit = limit.clamp(1, 500);
-        let mut stmt = self.conn.prepare(
-            "SELECT id, role, body, meta_json, created_at FROM (
-                 SELECT * FROM reception_messages WHERE id<=?1 ORDER BY id DESC LIMIT ?2
-             ) ORDER BY id ASC",
-        )?;
-        let rows = stmt
-            .query_map(params![message_id, limit], |r| {
-                Ok(json!({
-                    "id": r.get::<_, i64>(0)?,
-                    "role": r.get::<_, String>(1)?,
-                    "body": r.get::<_, String>(2)?,
-                    "meta": r.get::<_, Option<String>>(3)?
-                        .and_then(|s| serde_json::from_str::<Value>(&s).ok()),
-                    "created_at": r.get::<_, i64>(4)?,
-                }))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
     }
 
     pub fn record_client_operation(
@@ -2257,7 +2810,7 @@ impl Store {
     // to a one-off request. Missed slots are not caught up in a burst,
     // and a slot is skipped while the previous run is still pending.
 
-    pub fn create_schedule(&mut self, spec: &ScheduleSpec) -> StoreResult<Value> {
+    pub fn create_schedule(&mut self, space: &SpaceId, spec: &ScheduleSpec) -> StoreResult<Value> {
         if let Some(key) = &spec.idempotency_key {
             let existing = self
                 .conn
@@ -2275,6 +2828,14 @@ impl Store {
                 }));
             }
         }
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM spaces WHERE id=?1 AND archived=0)",
+            [space.as_str()],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return rejected("not_found", "space not found");
+        }
         let now = now_secs();
         let next = match spec.timing {
             ScheduleTiming::Interval(interval) => now + interval.get(),
@@ -2286,8 +2847,8 @@ impl Store {
         self.conn.execute(
             "INSERT INTO schedules(
                  id,title,brief,repo_path,priority,kind,interval_secs,daily_hhmm,
-                 next_run_at,enabled,created_at,idempotency_key)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,1,?10,?11)",
+                 next_run_at,enabled,created_at,idempotency_key,space_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,1,?10,?11,?12)",
             params![
                 id,
                 spec.title.as_str(),
@@ -2299,7 +2860,8 @@ impl Store {
                 spec.timing.daily_hhmm(),
                 next,
                 now,
-                spec.idempotency_key
+                spec.idempotency_key,
+                space.as_str()
             ],
         )?;
         self.log_event(
@@ -2309,13 +2871,13 @@ impl Store {
         Ok(json!({"schedule_id": id, "next_run_at": next, "deduplicated": false}))
     }
 
-    pub fn list_schedules(&self) -> StoreResult<Value> {
+    pub fn list_schedules(&self, space: &SpaceId) -> StoreResult<Value> {
         let mut stmt = self.conn.prepare(
             "SELECT id,title,brief,repo_path,priority,kind,interval_secs,daily_hhmm,next_run_at,enabled,last_task_id,last_fired_at
-             FROM schedules ORDER BY created_at ASC",
+             FROM schedules WHERE space_id=?1 ORDER BY created_at ASC",
         )?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map([space.as_str()], |r| {
                 Ok(json!({
                     "schedule_id": r.get::<_, String>(0)?,
                     "title": r.get::<_, String>(1)?,
@@ -2360,7 +2922,8 @@ impl Store {
     pub fn fire_due_schedules(&mut self, now: i64) -> StoreResult<Vec<String>> {
         let due: Vec<DueSchedule> = {
             let mut stmt = self.conn.prepare(
-                "SELECT id,title,brief,repo_path,priority,kind,interval_secs,daily_hhmm,next_run_at,last_task_id
+                "SELECT id,title,brief,repo_path,priority,kind,interval_secs,daily_hhmm,next_run_at,
+                        last_task_id,space_id
                  FROM schedules WHERE enabled=1 AND next_run_at<=?1",
             )?;
             let rows = stmt.query_map(params![now], |r| {
@@ -2375,12 +2938,13 @@ impl Store {
                     r.get::<_, Option<String>>(7)?,
                     r.get::<_, i64>(8)?,
                     r.get::<_, Option<String>>(9)?,
+                    r.get::<_, String>(10)?,
                 ))
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
         let mut fired = Vec::new();
-        for (id, title, brief, repo, priority, kind, iv, hhmm, slot, last_task) in due {
+        for (id, title, brief, repo, priority, kind, iv, hhmm, slot, last_task, space) in due {
             // Advance first so a failure cannot refire in a tight loop.
             let next = match kind.as_str() {
                 "interval" => {
@@ -2420,7 +2984,19 @@ impl Store {
                 continue;
             }
             let key = format!("schedule:{id}:{slot}");
-            let v = self.enqueue(&title, &brief, repo.as_deref(), priority, Some(&key), None)?;
+            let req = EnqueueRequest::parse(UnvalidatedEnqueueRequest {
+                title: &title,
+                brief: &brief,
+                repo_path: repo.as_deref(),
+                priority,
+                idempotency_key: Some(&key),
+                ..UnvalidatedEnqueueRequest::default()
+            })?;
+            let v = self.enqueue_request_with_cmd(
+                req,
+                None,
+                Some(&SpaceId::from_generated(space)),
+            )?;
             let task_id = v["task_id"].as_str().unwrap_or("").to_string();
             self.conn.execute(
                 "UPDATE schedules SET last_task_id=?2, last_fired_at=?3 WHERE id=?1",
@@ -2451,13 +3027,15 @@ impl Store {
         Ok(json!({"ok": true, "archived": n}))
     }
 
-    pub fn archived_tasks(&self) -> StoreResult<Value> {
+    pub fn archived_tasks(&self, space: &SpaceId) -> StoreResult<Value> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, status, updated_at, worker_id FROM tasks
-             WHERE archived=1 ORDER BY updated_at DESC LIMIT 100",
+            "SELECT t.id, t.title, t.status, t.updated_at, t.worker_id FROM tasks t
+             LEFT JOIN workers w ON w.id=t.worker_id
+             WHERE t.archived=1 AND COALESCE(w.space_id, 'space_default')=?1
+             ORDER BY t.updated_at DESC LIMIT 100",
         )?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map([space.as_str()], |r| {
                 Ok(json!({
                     "task_id": r.get::<_, String>(0)?,
                     "title": r.get::<_, String>(1)?,
@@ -2796,7 +3374,7 @@ impl Store {
         Ok(rows.into_iter().skip(keep).collect())
     }
 
-    pub fn list_workers(&self) -> StoreResult<Value> {
+    pub fn list_workers(&self, space: &SpaceId) -> StoreResult<Value> {
         let mut stmt = self.conn.prepare(
             "SELECT w.id, w.title, w.repo_path, w.updated_at, w.host, w.rex_session_label,
                     w.rex_session_id, w.rex_state, w.adopted, w.client_count, w.last_seen_at, w.restored_at,
@@ -2811,10 +3389,10 @@ impl Store {
                      WHERE t.worker_id=w.id ORDER BY t.enqueue_seq DESC, a.attempt_no DESC LIMIT 1),
                     (SELECT t.seen_revision >= t.revision OR t.archived FROM tasks t
                      WHERE t.worker_id=w.id ORDER BY t.enqueue_seq DESC LIMIT 1)
-             FROM workers w WHERE w.archived=0 ORDER BY w.updated_at DESC",
+             FROM workers w WHERE w.archived=0 AND w.space_id=?1 ORDER BY w.updated_at DESC",
         )?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map([space.as_str()], |r| {
                 Ok(json!({
                     "worker_id": r.get::<_, String>(0)?,
                     "title": r.get::<_, String>(1)?,
@@ -2957,12 +3535,12 @@ impl Store {
         state: &str,
         session_id: Option<&str>,
     ) -> StoreResult<()> {
-        let previous: Option<(String, String)> = self
+        let previous: Option<(String, String, String)> = self
             .conn
             .query_row(
-                "SELECT rex_state, title FROM workers WHERE id=?1",
+                "SELECT rex_state, title, space_id FROM workers WHERE id=?1",
                 [worker_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
         let now = now_secs();
@@ -2974,11 +3552,12 @@ impl Store {
              WHERE id=?1",
             params![worker_id, state, session_id, now],
         )?;
-        if let Some((previous, title)) = previous
+        if let Some((previous, title, space)) = previous
             && previous == "missing"
             && state == "online"
         {
             self.add_reception_message(
+                &SpaceId::from_generated(space),
                 "reception",
                 &format!("The Rex session for \"{title}\" was restored."),
                 None,
@@ -3151,10 +3730,10 @@ impl Store {
             )?;
         }
         if state == "blocked" && previous.as_deref() != Some("blocked") {
-            let worker_title: String = self.conn.query_row(
-                "SELECT title FROM workers WHERE id=?1",
+            let (worker_title, worker_space): (String, String) = self.conn.query_row(
+                "SELECT title, space_id FROM workers WHERE id=?1",
                 [&worker_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let detail = text("msg").unwrap_or_else(|| "waiting for input".into());
             let alert_key = format!("blocked:{block_id}:{now}");
@@ -3165,6 +3744,7 @@ impl Store {
             )?;
             if inserted > 0 {
                 self.add_reception_message(
+                    &SpaceId::from_generated(worker_space),
                     "reception",
                     &format!("⚠️ \"{worker_title}\" is waiting for input: {detail}"),
                     None,
@@ -3258,55 +3838,64 @@ impl Store {
     }
 
     /// Manager attention alerts: one chat message per task that
-    /// enters failed / `needs_attention`.
+    /// enters failed / `needs_attention`, in the space of its worker.
     pub fn manager_alerts(&mut self) -> StoreResult<()> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, status FROM tasks
-             WHERE status IN ('failed','needs_attention')
-               AND id NOT IN (SELECT task_id FROM manager_alerts)",
+            "SELECT t.id, t.title, t.status, COALESCE(w.space_id, 'space_default') FROM tasks t
+             LEFT JOIN workers w ON w.id=t.worker_id
+             WHERE t.status IN ('failed','needs_attention')
+               AND t.id NOT IN (SELECT task_id FROM manager_alerts)",
         )?;
-        let rows: Vec<(String, String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        let rows: Vec<(String, String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<Result<_, _>>()?;
         drop(stmt);
-        // Pacing: if an alert is already unread (no user message
-        // since), queue further alerts instead of flooding the chat.
-        let last_user: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(id),0) FROM reception_messages WHERE role='user'",
-            [],
-            |r| r.get(0),
-        )?;
-        let last_alert: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(id),0) FROM reception_messages
-             WHERE role='reception' AND body LIKE '⚠️%'",
-            [],
-            |r| r.get(0),
-        )?;
-        let mut unread = last_alert > last_user;
-        for (id, title, status) in rows {
+        // Pacing, per space: if an alert is already unread (no user
+        // message since), queue further alerts instead of flooding the chat.
+        let mut unread: HashMap<String, bool> = HashMap::new();
+        for (id, title, status, space) in rows {
             self.conn.execute(
                 "INSERT OR IGNORE INTO manager_alerts(task_id, created_at) VALUES (?1, ?2)",
                 params![id, now_secs()],
             )?;
-            if unread {
-                let pending = self.setting("pending_alerts")?.unwrap_or_default();
+            let space = SpaceId::from_generated(space);
+            let space_unread = match unread.get(space.as_str()) {
+                Some(value) => *value,
+                None => {
+                    let (last_user, last_alert): (i64, i64) = self.conn.query_row(
+                        "SELECT
+                           (SELECT COALESCE(MAX(id),0) FROM reception_messages
+                            WHERE role='user' AND space_id=?1),
+                           (SELECT COALESCE(MAX(id),0) FROM reception_messages
+                            WHERE role='reception' AND body LIKE '⚠️%' AND space_id=?1)",
+                        [space.as_str()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    last_alert > last_user
+                }
+            };
+            if space_unread {
+                let key = pending_alerts_key(&space);
+                let pending = self.setting(&key)?.unwrap_or_default();
                 let mut list: Vec<String> = serde_json::from_str(&pending).unwrap_or_default();
                 list.push(format!("\"{title}\" {status}"));
-                self.set_setting("pending_alerts", &serde_json::to_string(&list).unwrap())?;
+                self.set_setting(&key, &serde_json::to_string(&list).unwrap())?;
             } else {
                 self.add_reception_message(
+                    &space,
                     "reception",
                     &format!("⚠️ \"{title}\" is now {status}. Check DETAIL."),
                     None,
                 )?;
-                unread = true;
             }
+            unread.insert(space.as_str().to_owned(), true);
         }
         Ok(())
     }
 
     pub fn adopt_worker(
         &mut self,
+        space: &SpaceId,
         name: &str,
         session_label: &str,
         session_id: Option<&str>,
@@ -3314,24 +3903,39 @@ impl Store {
         repo_path: Option<&str>,
         blocks: &[Value],
     ) -> StoreResult<Value> {
-        if let Some(existing) = self
+        if let Some((existing, existing_space)) = self
             .conn
             .query_row(
-                "SELECT id FROM workers WHERE host=?1 AND rex_session_label=?2 AND archived=0",
+                "SELECT id, space_id FROM workers
+                 WHERE host=?1 AND rex_session_label=?2 AND archived=0",
                 params![host, session_label],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?
         {
+            if existing_space != space.as_str() {
+                return rejected(
+                    "conflict",
+                    "that session is already a worker in another space",
+                );
+            }
             return Ok(json!({"worker_id": existing, "adopted": true, "existing": true}));
+        }
+        let space_exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM spaces WHERE id=?1 AND archived=0)",
+            [space.as_str()],
+            |r| r.get(0),
+        )?;
+        if !space_exists {
+            return rejected("not_found", "space not found");
         }
         let worker_id = new_id("worker");
         let now = now_secs();
         self.conn.execute(
             "INSERT INTO workers
              (id,title,repo_path,claude_session_id,host,rex_session_label,rex_session_id,
-              rex_state,adopted,last_seen_at,created_at,updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,'online',1,?8,?8,?8)",
+              rex_state,adopted,last_seen_at,created_at,updated_at,space_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,'online',1,?8,?8,?8,?9)",
             params![
                 worker_id,
                 name,
@@ -3340,7 +3944,8 @@ impl Store {
                 host,
                 session_label,
                 session_id,
-                now
+                now,
+                space.as_str()
             ],
         )?;
         for block in blocks {
@@ -3438,7 +4043,11 @@ impl Store {
         Ok(host)
     }
 
-    pub fn snapshot(&self) -> StoreResult<Value> {
+    /// What one space shows: its tasks, inbox, conversation, schedules and
+    /// workers. The worker limit, pause and slot counts are daemon-wide, and
+    /// `spaces` lists every space with what waits in it.
+    pub fn snapshot(&self, space: &SpaceId) -> StoreResult<Value> {
+        let current = self.space(space)?;
         let mut stmt = self.conn.prepare(
             "SELECT t.id, t.title, t.brief, t.repo_path, t.priority, t.enqueue_seq,
                     t.status, t.revision, t.result_json, t.created_at, t.updated_at,
@@ -3448,11 +4057,12 @@ impl Store {
              FROM tasks t
              LEFT JOIN attempts a ON a.task_id = t.id
                   AND a.attempt_no = (SELECT MAX(attempt_no) FROM attempts WHERE task_id = t.id)
-             WHERE t.archived = 0
+             LEFT JOIN workers w ON w.id = t.worker_id
+             WHERE t.archived = 0 AND COALESCE(w.space_id, 'space_default') = ?1
              ORDER BY t.enqueue_seq ASC",
         )?;
         let tasks = stmt
-            .query_map([], |r| {
+            .query_map([space.as_str()], |r| {
                 Ok(json!({
                     "task_id": r.get::<_, String>(0)?,
                     "title": r.get::<_, String>(1)?,
@@ -3488,11 +4098,17 @@ impl Store {
         drop(stmt);
 
         let mut stmt = self.conn.prepare(
-            "SELECT request_id, task_id, attempt_id, kind, payload_json, revision, created_at
-             FROM inbox_items WHERE status='open' ORDER BY created_at ASC",
+            "SELECT i.request_id, i.task_id, i.attempt_id, i.kind, i.payload_json, i.revision,
+                    i.created_at
+             FROM inbox_items i
+             LEFT JOIN tasks t ON t.id = i.task_id
+             LEFT JOIN workers w ON w.id = t.worker_id
+             WHERE i.status='open'
+               AND COALESCE(w.space_id, i.space_id, 'space_default') = ?1
+             ORDER BY i.created_at ASC",
         )?;
         let inbox = stmt
-            .query_map([], |r| {
+            .query_map([space.as_str()], |r| {
                 Ok(json!({
                     "request_id": r.get::<_, String>(0)?,
                     "task_id": r.get::<_, Option<String>>(1)?,
@@ -3511,6 +4127,8 @@ impl Store {
             self.conn
                 .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
         Ok(json!({
+            "space": current,
+            "spaces": self.list_spaces()?,
             "tasks": tasks,
             "inbox": inbox,
             "worker_limit": self.worker_limit().get(),
@@ -3523,10 +4141,10 @@ impl Store {
             "paused": self.paused(),
             "reserved_slots": self.reserved_slots()?,
             "unknown_attempts": self.unknown_attempts()?,
-            "reception_messages": self.reception_history(100)?,
-            "schedules": self.list_schedules()?,
-            "archived_tasks": self.archived_tasks()?,
-            "workers": self.list_workers()?,
+            "reception_messages": self.reception_history(space, 100)?,
+            "schedules": self.list_schedules(space)?,
+            "archived_tasks": self.archived_tasks(space)?,
+            "workers": self.list_workers(space)?,
             "detail_config": self.detail_config(),
             "last_seq": last_seq,
         }))
@@ -3557,6 +4175,10 @@ impl Store {
 mod tests {
     use super::*;
 
+    fn d() -> SpaceId {
+        SpaceId::default_space()
+    }
+
     fn enqueue(s: &mut Store, title: &str) -> String {
         s.enqueue(title, "brief", None, 0, None, None).unwrap()["task_id"]
             .as_str()
@@ -3569,6 +4191,7 @@ mod tests {
         let mut s = Store::open_in_memory().unwrap();
         let v = s
             .create_schedule(
+                &d(),
                 &ScheduleSpec::parse(UnvalidatedScheduleSpec {
                     title: "daily report",
                     brief: "brief",
@@ -3601,7 +4224,7 @@ mod tests {
             .unwrap();
         let fired = s.fire_due_schedules(now).unwrap();
         assert_eq!(fired, [] as [std::string::String; 0]);
-        let snap = s.snapshot().unwrap();
+        let snap = s.snapshot(&d()).unwrap();
         assert_eq!(snap["schedules"].as_array().unwrap().len(), 1);
         assert_eq!(snap["tasks"].as_array().unwrap().len(), 1);
     }
@@ -3609,18 +4232,19 @@ mod tests {
     #[test]
     fn reception_messages_roundtrip() {
         let mut s = Store::open_in_memory().unwrap();
-        s.add_reception_message("user", "hello", None).unwrap();
+        s.add_reception_message(&d(), "user", "hello", None).unwrap();
         s.add_reception_message(
+            &d(),
             "reception",
             "Enqueued: hello",
             Some(&json!({"task_id": "task_x"})),
         )
         .unwrap();
-        let hist = s.reception_history(10).unwrap();
+        let hist = s.reception_history(&d(), 10).unwrap();
         assert_eq!(hist.len(), 2);
         assert_eq!(hist[0]["body"], "hello");
         assert_eq!(hist[1]["meta"]["task_id"], "task_x");
-        assert!(s.add_reception_message("bogus", "x", None).is_err());
+        assert!(s.add_reception_message(&d(), "bogus", "x", None).is_err());
     }
 
     #[test]
@@ -3741,7 +4365,7 @@ mod tests {
             .unwrap();
         s.worker_exited(&claim.attempt_id, 1).unwrap();
         assert_eq!(s.reserved_slots().unwrap(), 0);
-        let snap = s.snapshot().unwrap();
+        let snap = s.snapshot(&d()).unwrap();
         assert_eq!(snap["tasks"][0]["task_id"], t);
         assert_eq!(snap["tasks"][0]["status"], "failed");
         // Retry is possible and creates a new attempt number.
@@ -3762,7 +4386,7 @@ mod tests {
         )
         .unwrap();
         s.worker_exited(&claim.attempt_id, 0).unwrap();
-        let snap = s.snapshot().unwrap();
+        let snap = s.snapshot(&d()).unwrap();
         assert_eq!(snap["tasks"][0]["status"], "done");
         assert_eq!(snap["reserved_slots"], 0);
     }
@@ -3775,7 +4399,7 @@ mod tests {
         s.confirm_spawn(&claim.operation_id, &claim.attempt_id, "123", None, None)
             .unwrap();
         s.worker_exited(&claim.attempt_id, 1).unwrap();
-        let snap = s.snapshot().unwrap();
+        let snap = s.snapshot(&d()).unwrap();
         assert_eq!(snap["tasks"][0]["status"], "failed");
         assert_eq!(snap["tasks"][0]["seen"], false);
         assert_eq!(snap["workers"][0]["latest_task_seen"], false);
@@ -3783,17 +4407,17 @@ mod tests {
         let revision = snap["tasks"][0]["revision"].as_i64().unwrap();
         assert!(s.mark_task_seen(&t, revision + 1).is_err());
         s.mark_task_seen(&t, revision).unwrap();
-        let snap = s.snapshot().unwrap();
+        let snap = s.snapshot(&d()).unwrap();
         assert_eq!(snap["tasks"][0]["seen"], true);
         assert_eq!(snap["tasks"][0]["revision"], revision);
         assert_eq!(snap["workers"][0]["latest_task_seen"], true);
 
         s.retry_task(&t).unwrap();
-        let snap = s.snapshot().unwrap();
+        let snap = s.snapshot(&d()).unwrap();
         assert_eq!(snap["tasks"][0]["seen"], false);
         // An older revision never moves the mark backwards.
         s.mark_task_seen(&t, revision).unwrap();
-        assert_eq!(s.snapshot().unwrap()["tasks"][0]["seen"], false);
+        assert_eq!(s.snapshot(&d()).unwrap()["tasks"][0]["seen"], false);
         assert!(s.mark_task_seen("task_missing", 1).is_err());
     }
 
@@ -3806,12 +4430,12 @@ mod tests {
             .unwrap();
         s.worker_exited(&claim.attempt_id, 1).unwrap();
         assert_eq!(
-            s.snapshot().unwrap()["workers"][0]["latest_task_seen"],
+            s.snapshot(&d()).unwrap()["workers"][0]["latest_task_seen"],
             false
         );
         s.archive_finished(0).unwrap();
         assert_eq!(
-            s.snapshot().unwrap()["workers"][0]["latest_task_seen"],
+            s.snapshot(&d()).unwrap()["workers"][0]["latest_task_seen"],
             true
         );
     }
@@ -3834,7 +4458,7 @@ mod tests {
         // The backfill runs once, when the column is added; reopening must
         // not mark the result as seen.
         let s = Store::open(&path, TEST_AUTO_LIMIT).unwrap();
-        assert_eq!(s.snapshot().unwrap()["tasks"][0]["seen"], false);
+        assert_eq!(s.snapshot(&d()).unwrap()["tasks"][0]["seen"], false);
         drop(s);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
@@ -3854,7 +4478,7 @@ mod tests {
             .unwrap();
         }
         let s = Store::initialize(conn, TEST_AUTO_LIMIT).unwrap();
-        let snap = s.snapshot().unwrap();
+        let snap = s.snapshot(&d()).unwrap();
         let seen = |id: &str| {
             snap["tasks"]
                 .as_array()
@@ -3905,7 +4529,7 @@ mod tests {
         s.cancel_task(&t).unwrap();
         s.fail_spawn(&claim.operation_id, &claim.attempt_id, "spawn failed")
             .unwrap();
-        let snap = s.snapshot().unwrap();
+        let snap = s.snapshot(&d()).unwrap();
         assert_eq!(snap["tasks"][0]["status"], "cancelled");
         assert_eq!(snap["reserved_slots"], 0);
     }
@@ -3955,7 +4579,7 @@ mod tests {
         let claim = s.claim_next().unwrap().unwrap();
         s.fail_spawn(&claim.operation_id, &claim.attempt_id, "spawn failed")
             .unwrap();
-        assert_eq!(s.snapshot().unwrap()["tasks"][0]["status"], "failed");
+        assert_eq!(s.snapshot(&d()).unwrap()["tasks"][0]["status"], "failed");
     }
 
     #[test]
@@ -4015,7 +4639,7 @@ mod tests {
         let unknown = s.reconcile_on_startup().unwrap();
         assert_eq!(unknown, 1);
         assert!(s.claim_next().unwrap().is_none(), "dispatch must wait");
-        let snap = s.snapshot().unwrap();
+        let snap = s.snapshot(&d()).unwrap();
         assert_eq!(snap["tasks"][0]["status"], "needs_attention");
         s.resolve_unknown(&claim.attempt_id, "requeue").unwrap();
         assert!(s.claim_next().unwrap().is_some());
@@ -4032,7 +4656,7 @@ mod tests {
             .unwrap();
         assert_eq!(s.cancel_task(&t2).unwrap().as_deref(), Some("42"));
         s.worker_exited(&claim.attempt_id, -1).unwrap();
-        let snap = s.snapshot().unwrap();
+        let snap = s.snapshot(&d()).unwrap();
         let statuses: Vec<&str> = snap["tasks"]
             .as_array()
             .unwrap()
@@ -4087,10 +4711,10 @@ mod tests {
         };
         let first_cmd = vec!["first".to_string()];
         let second_cmd = vec!["second".to_string()];
-        s.enqueue_request_with_cmd(request(), Some(&first_cmd))
+        s.enqueue_request_with_cmd(request(), Some(&first_cmd), None)
             .unwrap();
         let again = s
-            .enqueue_request_with_cmd(request(), Some(&second_cmd))
+            .enqueue_request_with_cmd(request(), Some(&second_cmd), None)
             .unwrap();
         assert_eq!(again["deduplicated"], true);
         let claim = s.claim_next().unwrap().unwrap();
@@ -4124,7 +4748,7 @@ mod tests {
             .unwrap();
         assert_eq!(follow_up["worker_id"], first["worker_id"]);
         assert_eq!(follow_up["worker_name"], "haskell-fibonacci");
-        let snap = s.snapshot().unwrap();
+        let snap = s.snapshot(&d()).unwrap();
         assert_eq!(snap["workers"].as_array().unwrap().len(), 1);
         assert_eq!(snap["tasks"].as_array().unwrap().len(), 2);
 
@@ -4212,7 +4836,7 @@ mod tests {
                 rex_block_id: Some("block:sidecar"),
             })
             .unwrap();
-        let snap = s.snapshot().unwrap();
+        let snap = s.snapshot(&d()).unwrap();
         assert_eq!(snap["tasks"][0]["worker_id"], claim.worker_id);
         let worker = &snap["workers"][0];
         assert_eq!(worker["rex_session_label"], claim.rex_session_label);
@@ -4250,31 +4874,31 @@ mod tests {
     #[test]
     fn manager_submission_is_idempotent_and_turns_are_fifo() {
         let mut s = Store::open_in_memory().unwrap();
-        s.set_setting("pending_alerts", r#"["task failed"]"#)
+        s.set_setting(&pending_alerts_key(&d()), r#"["task failed"]"#)
             .unwrap();
         let first = s
-            .submit_manager_message("first", Some("op_first_123"), "build")
+            .submit_manager_message(&d(), "first", Some("op_first_123"), "build")
             .unwrap();
         let duplicate = s
-            .submit_manager_message("first", Some("op_first_123"), "build")
+            .submit_manager_message(&d(), "first", Some("op_first_123"), "build")
             .unwrap();
         assert_eq!(first["turn_id"], duplicate["turn_id"]);
         assert_eq!(duplicate["deduplicated"], true);
         assert_eq!(first["placement_host"], "build");
         assert!(
-            s.submit_manager_message("first", Some("op_first_123"), "local")
+            s.submit_manager_message(&d(), "first", Some("op_first_123"), "local")
                 .is_err()
         );
         assert!(
-            s.submit_manager_message("different", Some("op_first_123"), "build")
+            s.submit_manager_message(&d(), "different", Some("op_first_123"), "build")
                 .is_err()
         );
         let second = s
-            .submit_manager_message("second", Some("op_second_123"), "local")
+            .submit_manager_message(&d(), "second", Some("op_second_123"), "local")
             .unwrap();
 
         let history = s
-            .reception_history_until(first["id"].as_i64().unwrap(), 50)
+            .reception_history_until(&d(), first["id"].as_i64().unwrap(), 50)
             .unwrap();
         assert_eq!(history.len(), 2);
         assert!(history[0]["body"].as_str().unwrap().contains("task failed"));
@@ -4283,7 +4907,7 @@ mod tests {
         let turn = s.claim_next_manager_turn().unwrap().unwrap();
         assert_eq!(turn.body, "first");
         assert_eq!(turn.placement_host, "build");
-        assert!(s.manager_busy());
+        assert!(s.manager_busy(&d()));
         s.finish_manager_turn(&turn.id, None).unwrap();
         let status = s.operation_status("op_first_123").unwrap();
         assert_eq!(status["found"], true);
@@ -4301,9 +4925,9 @@ mod tests {
         ));
         {
             let mut s = Store::open(&path, TEST_AUTO_LIMIT).unwrap();
-            s.submit_manager_message("running", Some("op_running_123"), "local")
+            s.submit_manager_message(&d(), "running", Some("op_running_123"), "local")
                 .unwrap();
-            s.submit_manager_message("queued", Some("op_queued_123"), "build")
+            s.submit_manager_message(&d(), "queued", Some("op_queued_123"), "build")
                 .unwrap();
             assert_eq!(
                 s.claim_next_manager_turn().unwrap().unwrap().body,
@@ -4348,8 +4972,8 @@ mod tests {
             idempotency_key: Some("manager:turn:0"),
         })
         .unwrap();
-        let first = s.create_schedule(&spec).unwrap();
-        let duplicate = s.create_schedule(&spec).unwrap();
+        let first = s.create_schedule(&d(), &spec).unwrap();
+        let duplicate = s.create_schedule(&d(), &spec).unwrap();
         assert_eq!(first["schedule_id"], duplicate["schedule_id"]);
         assert_eq!(duplicate["deduplicated"], true);
     }
@@ -4404,7 +5028,7 @@ mod tests {
             cpus: 12,
         })
         .unwrap();
-        let snap = s.snapshot().unwrap();
+        let snap = s.snapshot(&d()).unwrap();
         assert_eq!(snap["worker_limit"], 4);
         assert_eq!(snap["worker_limit_is_auto"], true);
         assert_eq!(

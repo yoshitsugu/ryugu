@@ -13,6 +13,36 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+// Scripts check output with `ryugu-cli status | grep -q ...`. grep closes the
+// pipe at the first match, and std's print macros panic on the broken pipe,
+// which fails the pipeline under `set -o pipefail`. These shadow std's macros
+// in this file and exit quietly instead, as `grep -q` already has its answer.
+macro_rules! print {
+    ($($arg:tt)*) => {
+        write_stdout(format_args!($($arg)*))
+    };
+}
+
+macro_rules! println {
+    () => {
+        print!("\n")
+    };
+    ($($arg:tt)*) => {
+        print!("{}\n", format_args!($($arg)*))
+    };
+}
+
+fn write_stdout(args: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = out.write_fmt(args).and_then(|()| out.flush()) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        panic!("failed printing to stdout: {e}");
+    }
+}
+
 static PROFILE_NAME: OnceLock<String> = OnceLock::new();
 static CONNECTION: OnceLock<Mutex<Option<Connection>>> = OnceLock::new();
 
@@ -1162,22 +1192,32 @@ fn permission_hook() {
     } else {
         &answer
     };
-    let decision = inner["decision"].as_str().or_else(|| {
-        if inner["text"].as_str().is_some_and(|t| !t.is_empty()) {
-            Some("deny")
-        } else {
-            None
-        }
-    });
+    let decision = hook_decision(inner);
     hook_log(&format!("hook decision: {decision:?}"));
-    if let Some(d) = decision.filter(|d| *d == "allow" || *d == "deny") {
+    if let Some(decision) = decision {
         println!(
             "{}",
             json!({"hookSpecificOutput": {
                 "hookEventName": "PermissionRequest",
-                "decision": {"behavior": d},
+                "decision": decision,
             }})
         );
+    }
+}
+
+/// `PermissionRequest` decision for an Inbox answer; None leaves the
+/// decision to Claude Code. A text-only answer is a deny.
+fn hook_decision(answer: &Value) -> Option<Value> {
+    let text = answer["text"].as_str().filter(|t| !t.is_empty());
+    match answer["decision"].as_str().or(text.map(|_| "deny"))? {
+        "allow" => Some(json!({"behavior": "allow"})),
+        // A comment (for example, conditions for going ahead) reaches Claude
+        // only as the deny message; without it Claude sees a bare denial.
+        "deny" => Some(match text {
+            Some(text) => json!({"behavior": "deny", "message": text}),
+            None => json!({"behavior": "deny"}),
+        }),
+        _ => None,
     }
 }
 
@@ -1253,6 +1293,23 @@ fn manager_prompt(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hook_decision_passes_a_comment_as_the_deny_message() {
+        assert_eq!(
+            hook_decision(&json!({"text": "only run unit tests"})),
+            Some(json!({"behavior": "deny", "message": "only run unit tests"}))
+        );
+        assert_eq!(
+            hook_decision(&json!({"decision": "allow"})),
+            Some(json!({"behavior": "allow"}))
+        );
+        assert_eq!(
+            hook_decision(&json!({"decision": "deny"})),
+            Some(json!({"behavior": "deny"}))
+        );
+        assert_eq!(hook_decision(&json!({"text": ""})), None);
+    }
 
     #[test]
     fn card_excerpt_keeps_both_ends_of_long_input() {

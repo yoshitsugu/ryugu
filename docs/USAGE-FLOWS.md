@@ -50,6 +50,8 @@ larger work into multiple tasks during the conversation with reception.
    rationale.
 3. Choose ✓ Allow if it looks right, or ✕ Deny if it does not. To proceed
    with conditions, write them in the comment field and choose ➤ Send.
+   This answers the request as a denial. A Claude Code worker receives the
+   comment as the reason and can retry in a way that meets the conditions.
 4. Answering resumes the worker. Old cards expire, so the same request
    cannot be answered twice.
 

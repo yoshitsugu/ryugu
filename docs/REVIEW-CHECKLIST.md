@@ -27,7 +27,7 @@ knowledge this is based on:
 ### Crash windows and recovery
 - [ ] Intent is persisted to operations before an external operation
 - [ ] Unknown results are not resent automatically and wait for
-      reconciliation
+      reconciliation (`mark_task_seen` is the documented exception)
 - [ ] On daemon restart, unreleased attempts are detected and new dispatch
       stops
 - [ ] A DB write failure is not treated as success

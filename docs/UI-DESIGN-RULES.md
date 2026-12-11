@@ -61,6 +61,10 @@ Derived sizes:
 - Primary emphasis is reserved for the main send action and focus/selection.
   Allow and Deny use semantic colors at secondary emphasis.
 - Ghost/inline actions have no border or fill until hover.
+- Attention cues use two colors outside the violet accent: amber
+  (`#f0a35e`) for what waits on the operator (a 2px left bar on the row and
+  the waiting time) and blue (`#5aa8ff`) for an unseen result. Selection
+  wins over the amber bar. A seen result is dimmed, except while selected.
 
 ## Clipping
 

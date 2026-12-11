@@ -233,8 +233,9 @@ CREATE TABLE IF NOT EXISTS inbox_items (
     created_at INTEGER NOT NULL,
     answered_at INTEGER
 );
-CREATE UNIQUE INDEX IF NOT EXISTS inbox_open_dedupe
-    ON inbox_items(dedupe_key) WHERE dedupe_key IS NOT NULL AND status = 'open';
+CREATE UNIQUE INDEX IF NOT EXISTS inbox_open_dedupe_per_attempt
+    ON inbox_items(dedupe_key, IFNULL(attempt_id, ''))
+    WHERE dedupe_key IS NOT NULL AND status = 'open';
 CREATE TABLE IF NOT EXISTS decisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     request_id TEXT NOT NULL REFERENCES inbox_items(request_id),
@@ -313,7 +314,12 @@ pub fn next_daily(now: i64, hhmm: &str) -> Option<i64> {
         tm.tm_isdst = -1;
         let mut cand = libc::mktime(&raw mut tm) as i64;
         if cand <= now {
+            // mktime normalized tm in place; on a day when HH:MM was skipped
+            // by a DST change it now holds the shifted time, so set HH:MM again.
             tm.tm_mday += 1;
+            tm.tm_hour = h;
+            tm.tm_min = m;
+            tm.tm_sec = 0;
             tm.tm_isdst = -1;
             cand = libc::mktime(&raw mut tm) as i64;
         }
@@ -481,6 +487,9 @@ impl Store {
 
     fn initialize(conn: Connection) -> StoreResult<Self> {
         conn.execute_batch(SCHEMA)?;
+        // Replaced by inbox_open_dedupe_per_attempt: a dedupe key is scoped to
+        // one attempt, so two workers may use the same key at once.
+        conn.execute_batch("DROP INDEX IF EXISTS inbox_open_dedupe;")?;
         for migration in [
             "ALTER TABLE tasks ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE tasks ADD COLUMN worker_id TEXT",
@@ -956,8 +965,9 @@ impl Store {
                      WHERE a.slot_released_at IS NULL AND aw.host=w.host)
              FROM tasks t LEFT JOIN workers w ON w.id = t.worker_id
              WHERE t.status='queued'
-               AND NOT EXISTS (SELECT 1 FROM tasks t2
-                               WHERE t2.worker_id = t.worker_id AND t2.status='active')
+               AND NOT EXISTS (SELECT 1 FROM attempts a2 JOIN tasks t2 ON t2.id = a2.task_id
+                               WHERE t2.worker_id = t.worker_id
+                                 AND a2.slot_released_at IS NULL)
              ORDER BY t.priority DESC, t.enqueue_seq ASC",
         )?;
         let candidates = stmt
@@ -1152,7 +1162,8 @@ impl Store {
             params![attempt_id, now, reason],
         )?;
         tx.execute(
-            "UPDATE tasks SET status='failed', revision=revision+1, updated_at=?2
+            "UPDATE tasks SET status=CASE status WHEN 'cancelling' THEN 'cancelled' ELSE 'failed' END,
+                    revision=revision+1, updated_at=?2
              WHERE id=(SELECT task_id FROM attempts WHERE id=?1) AND status IN ('active','cancelling')",
             params![attempt_id, now],
         )?;
@@ -3557,6 +3568,128 @@ mod tests {
         let snap = s.snapshot().unwrap();
         assert_eq!(snap["tasks"][0]["status"], "done");
         assert_eq!(snap["reserved_slots"], 0);
+    }
+
+    #[test]
+    fn follow_up_waits_until_previous_attempt_releases_its_slot() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.set_worker_limit(WorkerLimit::new(4).unwrap()).unwrap();
+        let first = enqueue(&mut s, "first");
+        let claim = s.claim_next().unwrap().unwrap();
+        s.report_result(
+            &claim.attempt_id,
+            &claim.capability,
+            &json!({"summary": "done"}),
+        )
+        .unwrap();
+        s.enqueue_request(
+            EnqueueRequest::parse(UnvalidatedEnqueueRequest {
+                title: "follow-up",
+                brief: "b",
+                continuation_of_task_id: Some(&first),
+                ..UnvalidatedEnqueueRequest::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        // The first task is done, but its process still holds the slot.
+        assert!(s.claim_next().unwrap().is_none());
+        s.worker_exited(&claim.attempt_id, 0).unwrap();
+        assert_eq!(s.claim_next().unwrap().unwrap().title, "follow-up");
+    }
+
+    #[test]
+    fn cancel_during_spawn_ends_cancelled() {
+        let mut s = Store::open_in_memory().unwrap();
+        let t = enqueue(&mut s, "t");
+        let claim = s.claim_next().unwrap().unwrap();
+        s.cancel_task(&t).unwrap();
+        s.fail_spawn(&claim.operation_id, &claim.attempt_id, "spawn failed")
+            .unwrap();
+        let snap = s.snapshot().unwrap();
+        assert_eq!(snap["tasks"][0]["status"], "cancelled");
+        assert_eq!(snap["reserved_slots"], 0);
+    }
+
+    #[test]
+    fn dedupe_key_is_scoped_to_the_attempt() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.set_worker_limit(WorkerLimit::new(2).unwrap()).unwrap();
+        enqueue(&mut s, "a");
+        enqueue(&mut s, "b");
+        let first = s.claim_next().unwrap().unwrap();
+        let second = s.claim_next().unwrap().unwrap();
+        let payload = json!({
+            "summary": "s", "decision_needed": "d", "background": "b",
+            "impact": "i", "recommendation": "r"
+        });
+        let ask = |s: &mut Store, c: &Claim| {
+            s.ask_human(
+                Some(&c.attempt_id),
+                Some(&c.capability),
+                "permission",
+                &payload,
+                Some("Bash:npm test"),
+            )
+            .unwrap()
+        };
+        let a1 = ask(&mut s, &first);
+        let a2 = ask(&mut s, &first);
+        assert_eq!(a1["request_id"], a2["request_id"]);
+        let b1 = ask(&mut s, &second);
+        assert_ne!(a1["request_id"], b1["request_id"]);
+    }
+
+    #[test]
+    fn spawn_failure_without_cancel_ends_failed() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "t");
+        let claim = s.claim_next().unwrap().unwrap();
+        s.fail_spawn(&claim.operation_id, &claim.attempt_id, "spawn failed")
+            .unwrap();
+        assert_eq!(s.snapshot().unwrap()["tasks"][0]["status"], "failed");
+    }
+
+    #[test]
+    fn old_global_dedupe_index_is_dropped_on_open() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX inbox_open_dedupe ON inbox_items(dedupe_key)
+             WHERE dedupe_key IS NOT NULL AND status = 'open';",
+        )
+        .unwrap();
+        let s = Store::initialize(conn).unwrap();
+        let left: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='inbox_open_dedupe'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn next_daily_keeps_hhmm_after_a_dst_gap() {
+        // TZ is process-wide, so the check runs in a child test process.
+        if std::env::var_os("RYUGU_TEST_TZ_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "store::tests::next_daily_keeps_hhmm_after_a_dst_gap",
+                ])
+                .env("TZ", "America/New_York")
+                .env("RYUGU_TEST_TZ_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        // 2026-03-08 12:00 EDT; 02:30 did not exist that day.
+        let now = 1_772_985_600;
+        assert_eq!(next_daily(now, "02:30"), Some(now + 14 * 3600 + 30 * 60));
     }
 
     #[test]

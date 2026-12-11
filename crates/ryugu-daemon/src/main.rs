@@ -2449,23 +2449,27 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
             Some("schedule") => {
                 let title = action["title"].as_str().unwrap_or("Scheduled task");
                 let brief = action["brief"].as_str().unwrap_or("");
-                let repo = match action["repo_path"].as_str() {
-                    Some(p) => validate_repo_path(daemon, p).ok(),
-                    None => None,
-                };
+                let repo = action["repo_path"]
+                    .as_str()
+                    .map(|p| validate_repo_path(daemon, p))
+                    .transpose()
+                    .map_err(|(code, e)| StoreError::Rejected(code, e));
                 let mut store = daemon.lock_store();
-                let body = match ScheduleSpec::parse(UnvalidatedScheduleSpec {
-                    title,
-                    brief,
-                    repo_path: repo.as_deref(),
-                    priority: 0,
-                    kind: action["kind"].as_str().unwrap_or("interval"),
-                    interval_secs: action["interval_secs"].as_i64(),
-                    daily_hhmm: action["daily_hhmm"].as_str(),
-                    idempotency_key: Some(&action_key),
-                })
-                .map_err(StoreError::from)
-                .and_then(|spec| store.create_schedule(&spec))
+                let body = match repo
+                    .and_then(|repo| {
+                        ScheduleSpec::parse(UnvalidatedScheduleSpec {
+                            title,
+                            brief,
+                            repo_path: repo.as_deref(),
+                            priority: 0,
+                            kind: action["kind"].as_str().unwrap_or("interval"),
+                            interval_secs: action["interval_secs"].as_i64(),
+                            daily_hhmm: action["daily_hhmm"].as_str(),
+                            idempotency_key: Some(&action_key),
+                        })
+                        .map_err(StoreError::from)
+                    })
+                    .and_then(|spec| store.create_schedule(&spec))
                 {
                     Ok(v) => format!(
                         "Scheduled: {title} ({})",

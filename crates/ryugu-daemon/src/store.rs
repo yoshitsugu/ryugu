@@ -344,9 +344,8 @@ impl AutoLimitBasis {
     /// Reads `MemTotal` from `/proc/meminfo`. Under WSL2 this is the memory
     /// given to the WSL VM, which is what workers can actually use. A
     /// container or systemd memory limit is not seen here, while the CPU
-    /// count does follow a cgroup quota. If the
-    /// CPU count cannot be read it is taken as 1, which leaves the limit to
-    /// memory and the lower bound of 2.
+    /// count does follow a cgroup quota. If the CPU count cannot be read it
+    /// is taken as 1, so the limit is the lower bound of 2.
     pub fn detect() -> Self {
         let memory_gib = std::fs::read_to_string("/proc/meminfo")
             .ok()
@@ -702,7 +701,9 @@ impl Store {
         )?;
         // One-time move to the automatic limit. Databases created before it
         // existed hold '2', the old fixed default. Keep '2' only when the
-        // event log shows someone set the limit by hand.
+        // event log shows someone set the limit by hand. The UPDATE and the
+        // marker need no transaction: after a crash between them, the rerun
+        // finds 'auto', changes nothing and writes the marker.
         let auto_migrated: Option<String> = conn
             .query_row(
                 "SELECT value FROM settings WHERE key='worker_limit_auto_v1'",
@@ -715,8 +716,8 @@ impl Store {
                 "UPDATE settings SET value='auto'
                  WHERE key='worker_limit' AND value='2' AND NOT EXISTS (
                    SELECT 1 FROM events WHERE event_type='setting_changed'
-                     AND json_valid(payload_json)
-                     AND json_extract(payload_json, '$.key')='worker_limit'
+                     AND CASE WHEN json_valid(payload_json)
+                           THEN json_extract(payload_json, '$.key') END = 'worker_limit'
                  )",
                 [],
             )?;
@@ -3823,7 +3824,7 @@ mod tests {
             random_hex(4)
         ));
         {
-            let mut s = Store::open(&path).unwrap();
+            let mut s = Store::open(&path, TEST_AUTO_LIMIT).unwrap();
             enqueue(&mut s, "t");
             let claim = s.claim_next().unwrap().unwrap();
             s.confirm_spawn(&claim.operation_id, &claim.attempt_id, "123", None, None)
@@ -3832,7 +3833,7 @@ mod tests {
         }
         // The backfill runs once, when the column is added; reopening must
         // not mark the result as seen.
-        let s = Store::open(&path).unwrap();
+        let s = Store::open(&path, TEST_AUTO_LIMIT).unwrap();
         assert_eq!(s.snapshot().unwrap()["tasks"][0]["seen"], false);
         drop(s);
         for suffix in ["", "-wal", "-shm"] {
@@ -3852,7 +3853,7 @@ mod tests {
             )
             .unwrap();
         }
-        let s = Store::initialize(conn).unwrap();
+        let s = Store::initialize(conn, TEST_AUTO_LIMIT).unwrap();
         let snap = s.snapshot().unwrap();
         let seen = |id: &str| {
             snap["tasks"]

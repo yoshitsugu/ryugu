@@ -15,6 +15,9 @@ The GUI placement selector beside the manager input sends
 forces it for new workers and ignores it for follow-ups. Enqueue is also
 available via CLI `--host` or the IPC `host`
 field. Host worker limits apply in addition to the global limit.
+The automatic global limit is chosen from the daemon machine's memory, not
+the remote host's, so set `worker_limit` on every Rex host; a host without
+one is bounded only by the global limit (up to 8).
 
 The daemon uses SSH (BatchMode) to prepare the remote worktree/workspace
 and to place the brief plus a 0600 env file under the remote state dir.

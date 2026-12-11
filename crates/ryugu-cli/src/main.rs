@@ -84,7 +84,7 @@ fn usage() {
          \x20         answer --request ID --revision N (--decision allow|deny | --text TEXT)\n\
          \x20         cancel|hold|resume|retry --task ID\n\
          \x20         priority --task ID --priority N\n\
-         \x20         limit --n N|auto | pause | resume-scheduler\n\
+         \x20         limit --n (N|auto) | pause | resume-scheduler\n\
          \x20         resolve-unknown --attempt ID --action fail|requeue\n\
          \x20         schedule --title T --brief B (--every-secs N | --daily HH:MM) [--repo PATH]\n\
          \x20         sidecar --worker ID --name NAME --command CMD\n\

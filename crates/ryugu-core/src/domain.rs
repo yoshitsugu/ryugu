@@ -548,6 +548,11 @@ mod tests {
         assert_eq!(auto(16, 16), 4);
         assert_eq!(auto(24, 16), 6);
         assert_eq!(auto(32, 16), 8);
+        // 4 GiB kept back, then 3 GiB a worker: the steps fall on 13 and 28.
+        assert_eq!(auto(12, 16), 2);
+        assert_eq!(auto(13, 16), 3);
+        assert_eq!(auto(27, 16), 7);
+        assert_eq!(auto(28, 16), 8);
         assert_eq!(auto(32, 4), 4, "not above the CPU count");
         assert_eq!(auto(32, 1), 2, "never below the old default");
         assert_eq!(auto(2, 16), 2);

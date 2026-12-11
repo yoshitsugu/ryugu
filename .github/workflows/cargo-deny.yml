@@ -2,8 +2,10 @@ name: cargo-deny
 
 on:
   schedule:
-    # 12:00 Asia/Tokyo.
-    - cron: "0 3 * * *"
+    # 11:47 Asia/Tokyo. Avoid the top of the hour, when GitHub
+    # documents scheduled runs are most likely to be delayed or dropped.
+    # The 12:30 JST result check then has ~43 minutes of grace.
+    - cron: "47 2 * * *"
   workflow_dispatch:
 
 permissions:
@@ -23,7 +25,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Check out repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Install Rust toolchain
         run: rustup toolchain install

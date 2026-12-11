@@ -90,6 +90,10 @@ hardware verification.
   reprocessing the same request.
 - When a write response is lost, display unknown and resolve it by querying
   the result. Prohibit automatic resending of mutating RPCs.
+  The one exception is `mark_task_seen`: it only raises a task's seen
+  revision, so the GUI sends it again after a lost response, once a fresh
+  snapshot still shows the result unseen. Seen state lives in the daemon,
+  so a result viewed on the laptop is also seen on the desktop.
 - Preserve the existing Inbox revision check and allow answer results to be
   retrieved again.
 - When providing terminal input and diff comments, verify the target

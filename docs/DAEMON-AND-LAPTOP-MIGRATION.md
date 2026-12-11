@@ -377,6 +377,7 @@ Distinguish the communication request ID (unique for each RPC) from the logical 
 | reception_send / comment_worker | Attach a client-generated operation ID, and handle message/task creation and deduplication in the same transaction in the DB |
 | State settings such as rename | Adopt target revision or conditional update where possible |
 | Sidecar start/stop, adopt, terminal input | If the result is unknown, do not resend automatically. Resolve by reconciliation or human confirmation |
+| mark_task_seen | Only raises the task's seen revision, so the GUI resends it once a fresh snapshot still shows the result unseen. The one exception to the rule below |
 
 In the minimal Phase 1 configuration, at least prohibit automatic resending of all mutating RPCs, and prioritize deduplication for manager sends and comments. For unsupported operations, establish a confirmation procedure or exclude them from the supported scope.
 
@@ -583,7 +584,8 @@ The following have been adopted as policy.
 - Expose the daemon directly over TCP
 - Hold the source of truth for the manager conversation in multiple places: the GUI, Rex terminal, and daemon
 - Confirm permission answers or task completion solely from Rex program status
-- Automatically resend mutating RPCs when a response is lost
+- Automatically resend mutating RPCs when a response is lost (except
+  `mark_task_seen`, see the table above)
 - Judge Connected solely because the SSH process is alive
 
 ## Appendix A. Disposition of design review items

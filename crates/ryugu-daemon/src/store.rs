@@ -329,20 +329,22 @@ pub fn next_daily(now: i64, hhmm: &str) -> Option<i64> {
 
 pub struct Store {
     conn: Connection,
-    auto_limit: AutoWorkerLimit,
+    auto_limit: AutoLimitBasis,
 }
 
 /// This machine's resources, from which the automatic worker limit is
 /// derived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AutoWorkerLimit {
+pub struct AutoLimitBasis {
     pub memory_gib: Option<u64>,
     pub cpus: u32,
 }
 
-impl AutoWorkerLimit {
+impl AutoLimitBasis {
     /// Reads `MemTotal` from `/proc/meminfo`. Under WSL2 this is the memory
-    /// given to the WSL VM, which is what workers can actually use. If the
+    /// given to the WSL VM, which is what workers can actually use. A
+    /// container or systemd memory limit is not seen here, while the CPU
+    /// count does follow a cgroup quota. If the
     /// CPU count cannot be read it is taken as 1, which leaves the limit to
     /// memory and the lower bound of 2.
     pub fn detect() -> Self {
@@ -377,7 +379,7 @@ fn mem_total_gib(meminfo: &str) -> Option<u64> {
 
 /// Fixed machine for tests: the automatic limit is 2, the old default.
 #[cfg(test)]
-pub const TEST_AUTO_LIMIT: AutoWorkerLimit = AutoWorkerLimit {
+pub const TEST_AUTO_LIMIT: AutoLimitBasis = AutoLimitBasis {
     memory_gib: Some(8),
     cpus: 4,
 };
@@ -397,7 +399,7 @@ impl WorkerLimitSetting {
             .map_or(Self::Auto, Self::Manual)
     }
 
-    fn effective(self, auto: AutoWorkerLimit) -> WorkerLimit {
+    fn effective(self, auto: AutoLimitBasis) -> WorkerLimit {
         match self {
             Self::Auto => auto.limit(),
             Self::Manual(limit) => limit,
@@ -548,7 +550,7 @@ pub struct SidecarRecord<'a> {
 }
 
 impl Store {
-    pub fn open(path: &Path, auto_limit: AutoWorkerLimit) -> StoreResult<Self> {
+    pub fn open(path: &Path, auto_limit: AutoLimitBasis) -> StoreResult<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -567,13 +569,13 @@ impl Store {
     }
 
     #[cfg(test)]
-    pub fn open_in_memory_with(auto_limit: AutoWorkerLimit) -> StoreResult<Self> {
+    pub fn open_in_memory_with(auto_limit: AutoLimitBasis) -> StoreResult<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         Self::initialize(conn, auto_limit)
     }
 
-    fn initialize(conn: Connection, auto_limit: AutoWorkerLimit) -> StoreResult<Self> {
+    fn initialize(conn: Connection, auto_limit: AutoLimitBasis) -> StoreResult<Self> {
         conn.execute_batch(SCHEMA)?;
         // Replaced by inbox_open_dedupe_per_attempt: a dedupe key is scoped to
         // one attempt, so two workers may use the same key at once.
@@ -679,6 +681,7 @@ impl Store {
                 "UPDATE settings SET value='auto'
                  WHERE key='worker_limit' AND value='2' AND NOT EXISTS (
                    SELECT 1 FROM events WHERE event_type='setting_changed'
+                     AND json_valid(payload_json)
                      AND json_extract(payload_json, '$.key')='worker_limit'
                  )",
                 [],
@@ -4201,7 +4204,7 @@ mod tests {
         assert!(s.attempt_context("attempt_missing").is_err());
     }
 
-    fn reopen(s: Store, auto_limit: AutoWorkerLimit) -> Store {
+    fn reopen(s: Store, auto_limit: AutoLimitBasis) -> Store {
         let Store { conn, .. } = s;
         Store::initialize(conn, auto_limit).unwrap()
     }
@@ -4223,7 +4226,7 @@ mod tests {
 
     #[test]
     fn new_store_uses_automatic_worker_limit() {
-        let mut s = Store::open_in_memory_with(AutoWorkerLimit {
+        let mut s = Store::open_in_memory_with(AutoLimitBasis {
             memory_gib: Some(16),
             cpus: 12,
         })
@@ -4246,7 +4249,7 @@ mod tests {
 
     #[test]
     fn manual_worker_limit_wins_until_set_back_to_auto() {
-        let mut s = Store::open_in_memory_with(AutoWorkerLimit {
+        let mut s = Store::open_in_memory_with(AutoLimitBasis {
             memory_gib: Some(16),
             cpus: 16,
         })
@@ -4256,13 +4259,13 @@ mod tests {
         assert_ne!(s.worker_limit_setting(), WorkerLimitSetting::Auto);
         assert_eq!(s.worker_limit().get(), 3);
         s.set_worker_limit(WorkerLimitSetting::Auto).unwrap();
-        assert_eq!(s.worker_limit_setting(), WorkerLimitSetting::Auto);
+        assert_eq!(s.setting("worker_limit").unwrap().as_deref(), Some("auto"));
         assert_eq!(s.worker_limit().get(), 4);
     }
 
     #[test]
     fn old_default_moves_to_auto_once() {
-        let auto = AutoWorkerLimit {
+        let auto = AutoLimitBasis {
             memory_gib: Some(32),
             cpus: 16,
         };
@@ -4283,7 +4286,7 @@ mod tests {
 
     #[test]
     fn hand_set_two_is_not_migrated() {
-        let auto = AutoWorkerLimit {
+        let auto = AutoLimitBasis {
             memory_gib: Some(32),
             cpus: 16,
         };
@@ -4298,7 +4301,7 @@ mod tests {
 
     #[test]
     fn hand_set_value_other_than_two_is_kept() {
-        let auto = AutoWorkerLimit {
+        let auto = AutoLimitBasis {
             memory_gib: Some(32),
             cpus: 16,
         };

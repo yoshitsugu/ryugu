@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use ryugu_core::{DetailConfig, Priority, WorkerLimit, ct_eq, sha256_hex};
 use store::{
-    AutoWorkerLimit, Claim, EnqueueRequest, ManagerTurn, ScheduleSpec, SidecarRecord, Store,
+    AutoLimitBasis, Claim, EnqueueRequest, ManagerTurn, ScheduleSpec, SidecarRecord, Store,
     StoreError, UnvalidatedEnqueueRequest, UnvalidatedScheduleSpec, WorkerLimitSetting, random_hex,
 };
 
@@ -1120,7 +1120,7 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         ensure_private_dir(parent)?;
     }
     let db_path = cfg.state_dir.join("ryugu.db");
-    let auto_limit = AutoWorkerLimit::detect();
+    let auto_limit = AutoLimitBasis::detect();
     let mut store = Store::open(&db_path, auto_limit)?;
     if db_path.exists() {
         let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
@@ -3273,6 +3273,21 @@ fn prepare_remote_and_spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_limit_request_is_a_number_in_range_or_auto() {
+        assert_eq!(
+            parse_worker_limit(&json!("auto")),
+            Some(WorkerLimitSetting::Auto)
+        );
+        assert_eq!(
+            parse_worker_limit(&json!(3)),
+            Some(WorkerLimitSetting::Manual(WorkerLimit::new(3).unwrap()))
+        );
+        for bad in [json!(0), json!(65), json!("3"), json!(3.5), json!(null)] {
+            assert_eq!(parse_worker_limit(&bad), None, "{bad}");
+        }
+    }
 
     fn commands() -> BTreeMap<String, Vec<String>> {
         BTreeMap::from([("tests".to_string(), vec!["cargo".into(), "test".into()])])

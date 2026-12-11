@@ -525,22 +525,28 @@ impl Store {
         // old result as new. One transaction, so a crash in between cannot
         // leave the column without its backfill.
         conn.execute_batch("BEGIN IMMEDIATE")?;
-        let added = conn
-            .execute(
-                "ALTER TABLE tasks ADD COLUMN seen_revision INTEGER NOT NULL DEFAULT 0",
+        let migrated = (|| -> rusqlite::Result<()> {
+            // Checked rather than inferred from a failed ALTER, so any
+            // other failure stops the start-up instead of leaving the
+            // column out.
+            let present: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='seen_revision')",
                 [],
-            )
-            .is_ok();
-        let backfill = if added {
-            conn.execute(
-                "UPDATE tasks SET seen_revision=revision WHERE status IN ('done','failed')",
-                [],
-            )
-            .map(drop)
-        } else {
+                |row| row.get(0),
+            )?;
+            if !present {
+                conn.execute(
+                    "ALTER TABLE tasks ADD COLUMN seen_revision INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+                conn.execute(
+                    "UPDATE tasks SET seen_revision=revision WHERE status IN ('done','failed')",
+                    [],
+                )?;
+            }
             Ok(())
-        };
-        match backfill {
+        })();
+        match migrated {
             Ok(()) => conn.execute_batch("COMMIT")?,
             Err(error) => {
                 conn.execute_batch("ROLLBACK")?;

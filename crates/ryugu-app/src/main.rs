@@ -1035,6 +1035,7 @@ fn build_ui(app: &adw::Application) {
                 // A selected inbox item would keep the detail pane, so the
                 // clicked worker would neither show nor become seen.
                 ui2.inbox_list.unselect_all();
+                ui2.state.borrow_mut().selected_request = None;
             }
             let latest = id.as_ref().and_then(|wid| {
                 ui2.state.borrow().snapshot["workers"]
@@ -1068,6 +1069,7 @@ fn build_ui(app: &adw::Application) {
             let task_id = row.map(|r| r.widget_name().to_string());
             if task_id.is_some() {
                 ui2.inbox_list.unselect_all();
+                ui2.state.borrow_mut().selected_request = None;
             }
             let worker_id = task_id.as_ref().and_then(|tid| {
                 let st = ui2.state.borrow();
@@ -1585,6 +1587,18 @@ fn clipped_lines(markup: &str, max_lines: i32) -> gtk4::Box {
     lines
 }
 
+/// Selects a clicked row. GTK emits row-selected only when the selection
+/// changes, so a click on the row that is already selected emits it here:
+/// the row must still show, for example after an inbox item took the
+/// detail pane, or after a newer task finished on the selected worker.
+fn press_row(list: &gtk4::ListBox, row: &gtk4::ListBoxRow) {
+    if row.is_selected() {
+        list.emit_by_name::<()>("row-selected", &[&Some(row.clone())]);
+    } else {
+        list.select_row(Some(row));
+    }
+}
+
 fn add_row(list: &gtk4::ListBox, id: &str, markup: &str, max_lines: i32) -> gtk4::ListBoxRow {
     let row = gtk4::ListBoxRow::new();
     row.set_widget_name(id);
@@ -1610,7 +1624,7 @@ fn add_row(list: &gtk4::ListBox, id: &str, markup: &str, max_lines: i32) -> gtk4
         let list = list.clone();
         let row2 = row.clone();
         gesture.connect_pressed(move |_, _, _, _| {
-            list.select_row(Some(&row2));
+            press_row(&list, &row2);
         });
     }
     row.add_controller(gesture);
@@ -1800,7 +1814,7 @@ fn add_worker_row(ui: &Rc<Ui>, worker: &Value, markup: &str) -> gtk4::ListBoxRow
         let row2 = row.clone();
         let start_rename = Rc::clone(&start_rename);
         gesture.connect_pressed(move |_, n_press, x, _| {
-            list.select_row(Some(&row2));
+            press_row(&list, &row2);
             // The ⋮ button occupies the right edge; double-clicking
             // it should open the menu, not rename.
             if n_press == 2 && x < f64::from(row2.width() - 36) {
@@ -2060,7 +2074,12 @@ fn fill_inbox(ui: &Rc<Ui>, snap: &Value) {
             item["request_id"].as_str().unwrap_or(""),
             &format!(
                 "{dot} {}\n<span foreground=\"#7f8694\" size=\"small\"><span foreground=\"#c6cbd4\">{}</span>{waited} · {kind}</span>",
-                esc(item["payload"]["summary"].as_str().unwrap_or("")),
+                // First line only: the row shows two lines, and the
+                // second one carries the owner and the waiting time.
+                esc(item["payload"]["summary"]
+                    .as_str()
+                    .and_then(|s| s.lines().next())
+                    .unwrap_or("")),
                 esc(&attention::inbox_owner(snap, item)),
             ),
             2,

@@ -1327,7 +1327,7 @@ fn update_placement_selector(ui: &Rc<Ui>, snap: &Value) {
         if !hosts.iter().any(|h| h == &state.placement_host) {
             state.placement_host = "local".into();
         }
-        state.placement_hosts = hosts.clone();
+        state.placement_hosts.clone_from(&hosts);
         state.placement_host.clone()
     };
     let labels: Vec<String> = hosts.iter().map(|h| placement_label(h)).collect();
@@ -1335,7 +1335,8 @@ fn update_placement_selector(ui: &Rc<Ui>, snap: &Value) {
     ui.placement_dropdown
         .set_model(Some(&gtk4::StringList::new(&label_refs)));
     let index = hosts.iter().position(|h| h == &selected).unwrap_or(0);
-    ui.placement_dropdown.set_selected(index as u32);
+    ui.placement_dropdown
+        .set_selected(u32::try_from(index).unwrap_or(0));
 }
 
 fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {

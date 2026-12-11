@@ -44,7 +44,11 @@ larger work into multiple tasks during the conversation with reception.
 ## Flow 3: Handle permission requests (the daily core)
 
 1. When a worker waits for permission, it changes from ⚙️ to 🔐 and a card
-   appears in INBOX.
+   appears in INBOX with the worker's name and how long it has waited. The
+   window title shows how many items need you. While the window is not
+   focused, each new request also sends a desktop notification; clicking it
+   opens the card, and you answer in the window. Finished tasks share one
+   notification.
 2. Selecting the card shows a structured view in DETAIL on the right:
    the decision needed, background, impact, and recommendation with its
    rationale.
@@ -83,8 +87,10 @@ recommendation and impact.
 
 ## Flow 6: Review and integrate completed work
 
-1. Select a ✅ task to see its result summary and the tail of the worker log
-   in DETAIL.
+1. A ✅ or ❌ worker you have not looked at shows **● unseen** and counts
+   in the WORKERS tab. Select it to see its result summary and the tail of
+   the worker log in DETAIL; that clears the mark on every GUI connected to
+   the daemon.
 2. Artifacts remain in the worktree. Review the diff and commit or merge it
    yourself if it is acceptable; Ryugu does not merge automatically.
 3. For a ❌ task, inspect the cause at the end of the log, ask reception to

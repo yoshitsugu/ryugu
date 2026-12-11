@@ -17,6 +17,8 @@ questions in one inbox.
 - Queues requests and limits how many workers run at once
 - Keeps follow-up requests with the same worker, session, and worktree
 - Shows permission requests and questions as structured inbox cards
+- Marks results you have not looked at, and sends desktop notifications for
+  what needs you while the window is in the background
 - Displays worker diffs and sends line-level review comments back to the
   worker
 - Supports schedules, sidecar terminals, session adoption, and handoff

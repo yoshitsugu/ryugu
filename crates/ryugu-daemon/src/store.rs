@@ -519,17 +519,33 @@ impl Store {
         ] {
             let _ = conn.execute(migration, []);
         }
-        // seen_revision is the task revision the operator last looked at.
-        // Results that existed before this column count as seen, so an
-        // upgrade does not mark every old result as new.
-        if conn
-            .execute("ALTER TABLE tasks ADD COLUMN seen_revision INTEGER", [])
-            .is_ok()
-        {
+        // seen_revision is the task revision the operator last looked at;
+        // revisions start at 1, so 0 means never. Results that existed
+        // before this column count as seen, so an upgrade does not mark every
+        // old result as new. One transaction, so a crash in between cannot
+        // leave the column without its backfill.
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let added = conn
+            .execute(
+                "ALTER TABLE tasks ADD COLUMN seen_revision INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .is_ok();
+        let backfill = if added {
             conn.execute(
                 "UPDATE tasks SET seen_revision=revision WHERE status IN ('done','failed')",
                 [],
-            )?;
+            )
+            .map(drop)
+        } else {
+            Ok(())
+        };
+        match backfill {
+            Ok(()) => conn.execute_batch("COMMIT")?,
+            Err(error) => {
+                conn.execute_batch("ROLLBACK")?;
+                return Err(error.into());
+            }
         }
         // Backfill: pre-worker tasks each get their own worker.
         {
@@ -2670,9 +2686,7 @@ impl Store {
                     (SELECT COUNT(*) FROM tasks t WHERE t.worker_id=w.id AND t.status='queued'),
                     (SELECT a.agent_state FROM attempts a JOIN tasks t ON t.id=a.task_id
                      WHERE t.worker_id=w.id ORDER BY t.enqueue_seq DESC, a.attempt_no DESC LIMIT 1),
-                    (SELECT t.revision FROM tasks t WHERE t.worker_id=w.id
-                     ORDER BY t.enqueue_seq DESC LIMIT 1),
-                    (SELECT COALESCE(t.seen_revision >= t.revision, 0) FROM tasks t
+                    (SELECT t.seen_revision >= t.revision OR t.archived FROM tasks t
                      WHERE t.worker_id=w.id ORDER BY t.enqueue_seq DESC LIMIT 1)
              FROM workers w WHERE w.archived=0 ORDER BY w.updated_at DESC",
         )?;
@@ -2696,8 +2710,9 @@ impl Store {
                     "latest_task_status": r.get::<_, Option<String>>(14)?,
                     "queued": r.get::<_, i64>(15)?,
                     "agent_state": r.get::<_, Option<String>>(16)?,
-                    "latest_task_revision": r.get::<_, Option<i64>>(17)?,
-                    "latest_task_seen": r.get::<_, Option<i64>>(18)?.is_some_and(|v| v != 0),
+                    // An archived result can no longer be opened, so it
+                    // cannot stay unseen either.
+                    "latest_task_seen": r.get::<_, Option<i64>>(17)?.is_some_and(|v| v != 0),
                 }))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -3261,7 +3276,7 @@ impl Store {
         }
         self.conn.execute(
             "UPDATE tasks SET seen_revision=?2
-             WHERE id=?1 AND (seen_revision IS NULL OR seen_revision < ?2)",
+             WHERE id=?1 AND seen_revision < ?2",
             params![task_id, revision],
         )?;
         Ok(())
@@ -3303,7 +3318,7 @@ impl Store {
                     t.status, t.revision, t.result_json, t.created_at, t.updated_at,
                     a.id, a.attempt_no, a.state, a.agent_state, a.worktree_path,
                     a.branch, a.base_commit, t.worker_id,
-                    COALESCE(t.seen_revision >= t.revision, 0)
+                    t.seen_revision >= t.revision
              FROM tasks t
              LEFT JOIN attempts a ON a.task_id = t.id
                   AND a.attempt_no = (SELECT MAX(attempt_no) FROM attempts WHERE task_id = t.id)
@@ -3643,6 +3658,50 @@ mod tests {
         s.mark_task_seen(&t, revision).unwrap();
         assert_eq!(s.snapshot().unwrap()["tasks"][0]["seen"], false);
         assert!(s.mark_task_seen("task_missing", 1).is_err());
+    }
+
+    #[test]
+    fn archived_latest_result_does_not_stay_unseen() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "t");
+        let claim = s.claim_next().unwrap().unwrap();
+        s.confirm_spawn(&claim.operation_id, &claim.attempt_id, "123", None, None)
+            .unwrap();
+        s.worker_exited(&claim.attempt_id, 1).unwrap();
+        assert_eq!(
+            s.snapshot().unwrap()["workers"][0]["latest_task_seen"],
+            false
+        );
+        s.archive_finished(0).unwrap();
+        assert_eq!(
+            s.snapshot().unwrap()["workers"][0]["latest_task_seen"],
+            true
+        );
+    }
+
+    #[test]
+    fn restart_keeps_unseen_results_unseen() {
+        let path = std::env::temp_dir().join(format!(
+            "ryugu-seen-test-{}-{}.db",
+            std::process::id(),
+            random_hex(4)
+        ));
+        {
+            let mut s = Store::open(&path).unwrap();
+            enqueue(&mut s, "t");
+            let claim = s.claim_next().unwrap().unwrap();
+            s.confirm_spawn(&claim.operation_id, &claim.attempt_id, "123", None, None)
+                .unwrap();
+            s.worker_exited(&claim.attempt_id, 1).unwrap();
+        }
+        // The backfill runs once, when the column is added; reopening must
+        // not mark the result as seen.
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.snapshot().unwrap()["tasks"][0]["seen"], false);
+        drop(s);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     #[test]

@@ -72,7 +72,7 @@ struct State {
     detail_log_text: Option<String>,
     detail_log_loading: bool,
     /// Tasks with a `mark_task_seen` call in flight.
-    seen_inflight: HashSet<String>,
+    seen_inflight: HashSet<(String, i64)>,
     watch: attention::Watch,
     /// Workers that finished while the window was in the background; they
     /// share one notification until the window is focused again.
@@ -165,7 +165,7 @@ row {
 }
 row:hover { background-color: #1a1d24; }
 row.needs-you { border-left: 2px solid #f0a35e; }
-row.seen-finished { opacity: 0.62; }
+row.seen-finished:not(:selected) { opacity: 0.62; }
 row:selected {
     background-color: rgba(139, 124, 246, 0.14);
     border-left: 2px solid #8b7cf6;
@@ -596,6 +596,8 @@ fn start_connection(ui: &Rc<Ui>) {
     *ui.generation.borrow_mut() += 1;
     ui.callbacks.borrow_mut().clear();
     *ui.snapshot_inflight.borrow_mut() = false;
+    // The cleared callbacks would have released these.
+    ui.state.borrow_mut().seen_inflight.clear();
     *ui.connection.borrow_mut() = None;
     set_connection_state(ui, ConnectionState::Connecting, None);
     let profile = ui.profile.borrow().clone();
@@ -635,6 +637,8 @@ fn clear_connection_view(ui: &Rc<Ui>) {
     *ui.state.borrow_mut() = State::default();
     update_attention_titles(ui, 0);
     ui.inbox_title.set_text("INBOX");
+    ui.wq_notebook
+        .set_tab_label_text(&ui.workers_page, "WORKERS");
     ui.follow_chat.replace(false);
     clear_list(&ui.chat_list);
     clear_list(&ui.inbox_list);
@@ -1084,12 +1088,24 @@ fn build_ui(app: &adw::Application) {
                 mark_selected_seen(&ui2);
             }
         });
+        // Coming back from a terminal or diff tab shows the detail again.
+        let ui2 = Rc::clone(&ui);
+        ui.notebook
+            .connect_page_notify(move |_| mark_selected_seen(&ui2));
+        // GNotification can outlive the app; a notification left behind
+        // could not open its item, so close them with the window.
+        let ui2 = Rc::clone(&ui);
+        window.connect_close_request(move |_| {
+            withdraw_all_notices(&ui2);
+            glib::Propagation::Proceed
+        });
     }
     {
         let open_request = gio::SimpleAction::new("open-request", Some(glib::VariantTy::STRING));
         let ui2 = Rc::clone(&ui);
         open_request.connect_activate(move |_, target| {
             ui2.window.present();
+            ui2.notebook.set_current_page(Some(0));
             if let Some(request_id) = target.and_then(glib::Variant::str) {
                 ui2.state.borrow_mut().selected_request = Some(request_id.to_owned());
                 select_row(&ui2.inbox_list, Some(&request_id.to_owned()));
@@ -1101,6 +1117,7 @@ fn build_ui(app: &adw::Application) {
         let ui2 = Rc::clone(&ui);
         open_task.connect_activate(move |_, target| {
             ui2.window.present();
+            ui2.notebook.set_current_page(Some(0));
             if let Some(task_id) = target.and_then(glib::Variant::str) {
                 select_task(&ui2, task_id);
             }
@@ -1953,10 +1970,9 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
             if blocked_n > 0 {
                 let _ = write!(badges, " · 🔐{blocked_n}");
             }
+            // The mark sits on the first line, which a long task title on
+            // the second line cannot push out of view.
             let unseen = attention::worker_unseen(&w);
-            if unseen {
-                badges.push_str(" · <span foreground=\"#5aa8ff\">● unseen</span>");
-            }
             let title = esc(w["title"].as_str().unwrap_or(""));
             let row = add_worker_row(
                 ui,
@@ -1966,7 +1982,7 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
 <span foreground=\"#7f8694\" size=\"small\">{}{badges}</span>",
                     status_emoji(status, w["agent_state"].as_str().unwrap_or("")),
                     if unseen {
-                        format!("<b>{title}</b>")
+                        format!("<b>{title}</b> <span foreground=\"#5aa8ff\">● unseen</span>")
                     } else {
                         title
                     },
@@ -1975,7 +1991,7 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
             );
             if attention::worker_needs_you(&w) {
                 row.add_css_class("needs-you");
-            } else if attention::is_finished(status) && !unseen {
+            } else if attention::worker_seen(&w) {
                 row.add_css_class("seen-finished");
             }
         }
@@ -1994,10 +2010,10 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
     ui.state.borrow_mut().rebuilding = false;
 }
 
+/// The GUI's clock. Waiting times compare it with the daemon's clock, so a
+/// remote host with a skewed clock shifts them; minutes hide small skews.
 fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    glib::real_time() / 1_000_000
 }
 
 /// Fills the inbox rows. Every inbox item waits on the operator, so each
@@ -2095,7 +2111,7 @@ fn notify_changes(ui: &Rc<Ui>, snap: &Value) {
                 );
                 app.send_notification(Some(&format!("request-{request_id}")), &notification);
             }
-            Notice::Failed {
+            Notice::Attention {
                 task_id,
                 title,
                 body,
@@ -2111,8 +2127,11 @@ fn notify_changes(ui: &Rc<Ui>, snap: &Value) {
                 app.send_notification(Some(&id), &notification);
                 ui.state.borrow_mut().failure_notices.insert(id);
             }
-            Notice::Finished { label } => {
-                ui.state.borrow_mut().pending_finished.push(label);
+            Notice::Done { label } => {
+                let mut st = ui.state.borrow_mut();
+                if !st.pending_finished.contains(&label) {
+                    st.pending_finished.push(label);
+                }
                 finished = true;
             }
         }
@@ -2166,35 +2185,26 @@ fn withdraw_all_notices(ui: &Ui) {
 /// Records that the operator has seen the selected task's result: the
 /// window is focused and the detail pane shows that task.
 fn mark_selected_seen(ui: &Rc<Ui>) {
-    if !ui.window.is_active() || !can_mutate(ui) {
+    // The detail pane is page 0; a terminal or diff tab hides it.
+    if !ui.window.is_active() || ui.notebook.current_page() != Some(0) || !can_mutate(ui) {
         return;
     }
-    let (task_id, revision) = {
+    let key = {
         let st = ui.state.borrow();
-        // An inbox selection takes the detail pane while its item is open.
-        let inbox_shown = st.selected_request.as_ref().is_some_and(|req| {
-            st.snapshot["inbox"]
-                .as_array()
-                .is_some_and(|items| items.iter().any(|i| i["request_id"] == req.as_str()))
-        });
-        if inbox_shown {
-            return;
-        }
-        let Some(task_id) = st.selected_task.clone() else {
+        let Some(key) = attention::unseen_shown_task(
+            &st.snapshot,
+            st.selected_request.as_deref(),
+            st.selected_task.as_deref(),
+        ) else {
             return;
         };
-        let Some(task) = st.snapshot["tasks"]
-            .as_array()
-            .and_then(|tasks| tasks.iter().find(|t| t["task_id"] == task_id.as_str()))
-        else {
-            return;
-        };
-        if !attention::task_unseen(task) || st.seen_inflight.contains(&task_id) {
+        if st.seen_inflight.contains(&key) {
             return;
         }
-        (task_id, task["revision"].as_i64().unwrap_or(0))
+        key
     };
-    ui.state.borrow_mut().seen_inflight.insert(task_id.clone());
+    ui.state.borrow_mut().seen_inflight.insert(key.clone());
+    let (task_id, revision) = key.clone();
     let ui2 = Rc::clone(ui);
     call_async(
         ui,
@@ -2203,15 +2213,18 @@ fn mark_selected_seen(ui: &Rc<Ui>) {
         MUTATION_TIMEOUT,
         move |result| match result {
             Ok(_) => {
-                ui2.state.borrow_mut().seen_inflight.remove(&task_id);
+                ui2.state.borrow_mut().seen_inflight.remove(&key);
                 force_refresh(&ui2);
             }
             Err(error) => {
                 mark_request_error(&ui2, &error);
                 // A rejected call stays in flight so the next poll does not
-                // repeat it; a lost one is retried.
+                // repeat it. A lost one is sent again once a fresh snapshot
+                // still shows the result unseen: unlike other mutations,
+                // marking is idempotent (it never lowers seen_revision), so
+                // resending it cannot do anything twice.
                 if error.is_transport() {
-                    ui2.state.borrow_mut().seen_inflight.remove(&task_id);
+                    ui2.state.borrow_mut().seen_inflight.remove(&key);
                 }
             }
         },
@@ -3577,11 +3590,7 @@ fn update_detail(ui: &Rc<Ui>) {
     let st = ui.state.borrow();
     let snap = &st.snapshot;
     // Inbox selection takes precedence in the detail pane.
-    if let Some(req) = &st.selected_request
-        && let Some(item) = snap["inbox"]
-            .as_array()
-            .and_then(|items| items.iter().find(|i| i["request_id"] == req.as_str()))
-    {
+    if let Some(item) = attention::shown_request(snap, st.selected_request.as_deref()) {
         let p = &item["payload"];
         let sec = |label: &str, body: &str| {
             format!(

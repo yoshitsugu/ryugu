@@ -20,7 +20,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use ryugu_core::{DetailConfig, Priority, WorkerLimit, ct_eq, sha256_hex};
@@ -71,6 +71,43 @@ struct Daemon {
     reception_token_hash: String,
     sidecar_lock: Mutex<()>,
     active_connections: std::sync::atomic::AtomicUsize,
+}
+
+/// Lock `mutex`, recovering from poisoning instead of panicking.
+///
+/// Neither daemon lock guards in-memory invariants that a panic could
+/// leave half-updated: `sidecar_lock` guards `()`, and `Store` is only
+/// a SQLite connection whose mutations run in `BEGIN IMMEDIATE`
+/// transactions (rolled back when a panicking thread unwinds) or as
+/// single atomic statements. Recorded operations keep their persisted
+/// state, so recovery never resends an unknown outcome. Without this,
+/// one panic while holding the store lock would poison it and every
+/// later scheduler, monitor, manager, and connection thread would
+/// panic on `lock().unwrap()`, leaving a listening but dead daemon
+/// that no supervisor would restart.
+fn lock_unpoisoned<'a, T>(mutex: &'a Mutex<T>, what: &str) -> MutexGuard<'a, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            eprintln!(
+                "ryugu-daemon: {what} lock was poisoned by a panicked thread; \
+                 recovering (no in-memory state is guarded)"
+            );
+            let guard = poisoned.into_inner();
+            mutex.clear_poison();
+            guard
+        }
+    }
+}
+
+impl Daemon {
+    fn lock_store(&self) -> MutexGuard<'_, Store> {
+        lock_unpoisoned(&self.store, "store")
+    }
+
+    fn lock_sidecar(&self) -> MutexGuard<'_, ()> {
+        lock_unpoisoned(&self.sidecar_lock, "sidecar")
+    }
 }
 
 fn main() {
@@ -230,10 +267,10 @@ fn start_sidecar(
     }
     // Serialize check-then-spawn so the same sidecar name cannot race
     // into two Rex blocks with one database record.
-    let _guard = daemon.sidecar_lock.lock().unwrap();
+    let _guard = daemon.lock_sidecar();
     let name = sidecar_name(name);
     let ctx = {
-        let store = daemon.store.lock().unwrap();
+        let store = daemon.lock_store();
         if let Some(existing) = store.open_sidecar(worker_id, &name).map_err(store_err)? {
             return Ok(existing);
         }
@@ -299,7 +336,7 @@ fn start_sidecar(
         .map_err(|e| ("internal", e))?;
     let command = json!(argv);
     let recorded = {
-        let mut store = daemon.store.lock().unwrap();
+        let mut store = daemon.lock_store();
         store.record_sidecar(SidecarRecord {
             worker_id,
             name: &name,
@@ -323,13 +360,8 @@ fn start_sidecar(
 }
 
 fn close_sidecar(daemon: &Daemon, block_id: &str) -> Result<(), (&'static str, String)> {
-    let _guard = daemon.sidecar_lock.lock().unwrap();
-    let block = daemon
-        .store
-        .lock()
-        .unwrap()
-        .get_block(block_id)
-        .map_err(store_err)?;
+    let _guard = daemon.lock_sidecar();
+    let block = daemon.lock_store().get_block(block_id).map_err(store_err)?;
     if block["kind"] != "sidecar" {
         return Err((
             "invalid_argument",
@@ -342,9 +374,7 @@ fn close_sidecar(daemon: &Daemon, block_id: &str) -> Result<(), (&'static str, S
             .close_block(block["handle"].as_str().unwrap_or(""))
             .map_err(|e| ("internal", e))?;
         daemon
-            .store
-            .lock()
-            .unwrap()
+            .lock_store()
             .mark_block_closed(block_id)
             .map_err(store_err)?;
     }
@@ -489,9 +519,7 @@ fn run_ssh(host: &RexHost, script: &str, stdin: Option<&str>) -> Result<String, 
 fn worker_diff_value(daemon: &Daemon, worker_id: &str) -> Result<Value, (&'static str, String)> {
     const MAX_DIFF: usize = 4 * 1024 * 1024;
     let context = daemon
-        .store
-        .lock()
-        .unwrap()
+        .lock_store()
         .worker_diff_context(worker_id)
         .map_err(store_err)?;
     let host_name = context["host"].as_str().unwrap_or("local");
@@ -574,9 +602,7 @@ fn attempt_log_tail(
     max_bytes: usize,
 ) -> Result<Value, (&'static str, String)> {
     let context = daemon
-        .store
-        .lock()
-        .unwrap()
+        .lock_store()
         .attempt_context(attempt_id)
         .map_err(store_err)?;
     let host_name = context["host"].as_str().unwrap_or("local");
@@ -647,7 +673,7 @@ fn attempt_log_tail(
 }
 
 fn handoff_info(daemon: &Daemon, worker_id: &str) -> Result<Value, (&'static str, String)> {
-    let snap = daemon.store.lock().unwrap().snapshot().map_err(store_err)?;
+    let snap = daemon.lock_store().snapshot().map_err(store_err)?;
     let worker = snap["workers"]
         .as_array()
         .and_then(|workers| workers.iter().find(|w| w["worker_id"] == worker_id))
@@ -664,7 +690,7 @@ fn handoff_info(daemon: &Daemon, worker_id: &str) -> Result<Value, (&'static str
     Ok(json!({
         "worker_id": worker_id,
         "title": worker["title"],
-        "daemon_id": daemon.store.lock().unwrap().daemon_id().unwrap_or_default(),
+        "daemon_id": daemon.lock_store().daemon_id().unwrap_or_default(),
         "host": host,
         "server": server,
         "session_label": label,
@@ -757,7 +783,7 @@ fn adopt_rex_session(
     } else {
         worker_name
     };
-    let mut store = daemon.store.lock().unwrap();
+    let mut store = daemon.lock_store();
     store
         .adopt_worker(
             &worker_name,
@@ -1385,7 +1411,7 @@ fn handle_method(
         "hello" => {
             require(role, &[Role::Operator])?;
             Ok(json!({
-                "daemon_id": daemon.store.lock().unwrap().daemon_id().map_err(store_err)?,
+                "daemon_id": daemon.lock_store().daemon_id().map_err(store_err)?,
                 "protocol_version": PROTOCOL_VERSION,
                 "version": env!("CARGO_PKG_VERSION"),
                 "backend": daemon.cfg.backend_kind,
@@ -1420,16 +1446,14 @@ fn handle_method(
             let worker_id = param_str(params, "worker_id")?;
             let name = param_str(params, "name")?;
             daemon
-                .store
-                .lock()
-                .unwrap()
+                .lock_store()
                 .rename_worker(worker_id, name)
                 .map_err(store_err)?;
             Ok(json!({"ok": true}))
         }
         "detail_config" => {
             require(role, &[Role::Operator])?;
-            let mut store = daemon.store.lock().unwrap();
+            let mut store = daemon.lock_store();
             if params.get("reset").and_then(Value::as_bool) == Some(true) {
                 store.reset_detail_config().map_err(store_err)
             } else if let Some(items) = params.get("sections").and_then(Value::as_array) {
@@ -1450,7 +1474,7 @@ fn handle_method(
         }
         "snapshot" => {
             require(role, &[Role::Operator])?;
-            let store = daemon.store.lock().unwrap();
+            let store = daemon.lock_store();
             let mut snap = store.snapshot().map_err(store_err)?;
             snap["reception_label"] = json!(daemon.cfg.reception_label);
             snap["diagnostics"] = json!({
@@ -1470,7 +1494,7 @@ fn handle_method(
             require(role, &[Role::Operator])?;
             let body = param_str(params, "body")?;
             let operation_id = params.get("operation_id").and_then(|v| v.as_str());
-            let mut store = daemon.store.lock().unwrap();
+            let mut store = daemon.lock_store();
             store
                 .submit_manager_message(body, operation_id)
                 .map_err(store_err)
@@ -1478,18 +1502,14 @@ fn handle_method(
         "operation_status" => {
             require(role, &[Role::Operator])?;
             daemon
-                .store
-                .lock()
-                .unwrap()
+                .lock_store()
                 .operation_status(param_str(params, "operation_id")?)
                 .map_err(store_err)
         }
         "inbox_answer_status" => {
             require(role, &[Role::Operator])?;
             daemon
-                .store
-                .lock()
-                .unwrap()
+                .lock_store()
                 .inbox_answer(param_str(params, "request_id")?)
                 .map_err(store_err)
         }
@@ -1511,9 +1531,7 @@ fn handle_method(
                 None => None,
             };
             daemon
-                .store
-                .lock()
-                .unwrap()
+                .lock_store()
                 .create_schedule(
                     &ScheduleSpec::parse(UnvalidatedScheduleSpec {
                         title,
@@ -1539,12 +1557,7 @@ fn handle_method(
         }
         "list_schedules" => {
             require(role, &[Role::Operator, Role::Reception])?;
-            daemon
-                .store
-                .lock()
-                .unwrap()
-                .list_schedules()
-                .map_err(store_err)
+            daemon.lock_store().list_schedules().map_err(store_err)
         }
         "set_schedule_enabled" => {
             require(role, &[Role::Operator, Role::Reception])?;
@@ -1554,21 +1567,14 @@ fn handle_method(
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(true);
             daemon
-                .store
-                .lock()
-                .unwrap()
+                .lock_store()
                 .set_schedule_enabled(id, enabled)
                 .map_err(store_err)
         }
         "delete_schedule" => {
             require(role, &[Role::Operator, Role::Reception])?;
             let id = param_str(params, "schedule_id")?;
-            daemon
-                .store
-                .lock()
-                .unwrap()
-                .delete_schedule(id)
-                .map_err(store_err)
+            daemon.lock_store().delete_schedule(id).map_err(store_err)
         }
         "archive_finished" => {
             require(role, &[Role::Operator, Role::Reception])?;
@@ -1577,9 +1583,7 @@ fn handle_method(
                 .and_then(serde_json::Value::as_i64)
                 .unwrap_or(0);
             daemon
-                .store
-                .lock()
-                .unwrap()
+                .lock_store()
                 .archive_finished(keep)
                 .map_err(store_err)
         }
@@ -1605,18 +1609,14 @@ fn handle_method(
             );
             if let Some(operation_id) = &operation_id {
                 let status = daemon
-                    .store
-                    .lock()
-                    .unwrap()
+                    .lock_store()
                     .operation_status(operation_id)
                     .map_err(store_err)?;
                 if status["found"] == true {
                     // record_client_operation validates kind/hash and returns
                     // the original result without enqueueing again.
                     return daemon
-                        .store
-                        .lock()
-                        .unwrap()
+                        .lock_store()
                         .record_client_operation(
                             operation_id,
                             "comment_worker",
@@ -1652,7 +1652,7 @@ fn handle_method(
             );
             let comment_key = operation_id.as_ref().map(|id| format!("comment:{id}"));
             let result = {
-                let mut store = daemon.store.lock().unwrap();
+                let mut store = daemon.lock_store();
                 store
                     .enqueue_request(
                         EnqueueRequest::parse(UnvalidatedEnqueueRequest {
@@ -1668,9 +1668,7 @@ fn handle_method(
             };
             if let Some(operation_id) = &operation_id {
                 daemon
-                    .store
-                    .lock()
-                    .unwrap()
+                    .lock_store()
                     .record_client_operation(operation_id, "comment_worker", &request_hash, &result)
                     .map_err(store_err)
             } else {
@@ -1727,12 +1725,7 @@ fn handle_method(
         "capture_block" => {
             require(role, &[Role::Operator])?;
             let block_id = param_str(params, "block_id")?;
-            let block = daemon
-                .store
-                .lock()
-                .unwrap()
-                .get_block(block_id)
-                .map_err(store_err)?;
+            let block = daemon.lock_store().get_block(block_id).map_err(store_err)?;
             if block["state"] != "open" {
                 return Ok(json!({
                     "block": block,
@@ -1751,12 +1744,7 @@ fn handle_method(
             require(role, &[Role::Operator])?;
             let block_id = param_str(params, "block_id")?;
             let text = param_str(params, "text")?;
-            let block = daemon
-                .store
-                .lock()
-                .unwrap()
-                .get_block(block_id)
-                .map_err(store_err)?;
+            let block = daemon.lock_store().get_block(block_id).map_err(store_err)?;
             if block["state"] != "open" {
                 return Err(("stale_target", "sidecar block is closed".into()));
             }
@@ -1775,9 +1763,7 @@ fn handle_method(
             require(role, &[Role::Operator])?;
             let task_id = param_str(params, "task_id")?;
             let target = daemon
-                .store
-                .lock()
-                .unwrap()
+                .lock_store()
                 .worker_handle_for_attempt(
                     task_id,
                     params.get("attempt_id").and_then(|v| v.as_str()),
@@ -1818,9 +1804,7 @@ fn handle_method(
             let task_id = param_str(params, "task_id")?;
             let text = param_str(params, "text")?;
             let target = daemon
-                .store
-                .lock()
-                .unwrap()
+                .lock_store()
                 .worker_handle_for_attempt(
                     task_id,
                     params.get("attempt_id").and_then(|v| v.as_str()),
@@ -1852,9 +1836,7 @@ fn handle_method(
                 .and_then(serde_json::Value::as_i64)
                 .unwrap_or(200);
             daemon
-                .store
-                .lock()
-                .unwrap()
+                .lock_store()
                 .events_since(seq, limit)
                 .map_err(store_err)
         }
@@ -1869,9 +1851,7 @@ fn handle_method(
                 .and_then(|n| WorkerLimit::new(n).ok())
                 .ok_or(("invalid_argument", "limit must be 1..=64".into()))?;
             daemon
-                .store
-                .lock()
-                .unwrap()
+                .lock_store()
                 .set_worker_limit(limit)
                 .map_err(store_err)?;
             Ok(json!({"ok": true, "worker_limit": n}))
@@ -1879,18 +1859,13 @@ fn handle_method(
         "pause_scheduler" | "resume_scheduler" => {
             require(role, &[Role::Operator])?;
             let paused = method == "pause_scheduler";
-            daemon
-                .store
-                .lock()
-                .unwrap()
-                .set_paused(paused)
-                .map_err(store_err)?;
+            daemon.lock_store().set_paused(paused).map_err(store_err)?;
             Ok(json!({"ok": true, "paused": paused}))
         }
         "hold_task" | "resume_task" | "retry_task" => {
             require(role, &[Role::Operator])?;
             let task_id = param_str(params, "task_id")?;
-            let mut store = daemon.store.lock().unwrap();
+            let mut store = daemon.lock_store();
             match method {
                 "hold_task" => store.hold_task(task_id),
                 "resume_task" => store.resume_task(task_id),
@@ -1902,7 +1877,7 @@ fn handle_method(
             require(role, &[Role::Operator])?;
             let task_id = param_str(params, "task_id")?.to_string();
             let handle = {
-                let mut store = daemon.store.lock().unwrap();
+                let mut store = daemon.lock_store();
                 store.cancel_task(&task_id).map_err(store_err)?
             };
             if let Some(handle) = handle
@@ -1920,9 +1895,7 @@ fn handle_method(
                 .and_then(serde_json::Value::as_i64)
                 .ok_or(("invalid_argument", "params.priority required".into()))?;
             daemon
-                .store
-                .lock()
-                .unwrap()
+                .lock_store()
                 .set_priority(
                     task_id,
                     Priority::new(priority).map_err(|e| ("invalid_argument", e.to_string()))?,
@@ -1944,9 +1917,7 @@ fn handle_method(
                 return Err(("invalid_argument", "params.answer required".into()));
             }
             daemon
-                .store
-                .lock()
-                .unwrap()
+                .lock_store()
                 .answer_inbox(request_id, revision, &answer, "operator")
                 .map_err(store_err)
         }
@@ -1955,9 +1926,7 @@ fn handle_method(
             let attempt_id = param_str(params, "attempt_id")?;
             let action = param_str(params, "action")?;
             daemon
-                .store
-                .lock()
-                .unwrap()
+                .lock_store()
                 .resolve_unknown(attempt_id, action)
                 .map_err(store_err)
         }
@@ -1966,7 +1935,7 @@ fn handle_method(
             let kind = param_str(params, "kind")?;
             let payload = params.get("payload").cloned().unwrap_or(Value::Null);
             let dedupe = params.get("dedupe_key").and_then(|v| v.as_str());
-            let mut store = daemon.store.lock().unwrap();
+            let mut store = daemon.lock_store();
             if *role == Role::Worker {
                 let attempt_id = param_str(params, "attempt_id")?;
                 store
@@ -1993,7 +1962,7 @@ fn handle_method(
             let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
             loop {
                 let ans = {
-                    let store = daemon.store.lock().unwrap();
+                    let store = daemon.lock_store();
                     if *role == Role::Worker {
                         store
                             .inbox_answer_authorized(
@@ -2019,9 +1988,7 @@ fn handle_method(
             let attempt_id = param_str(params, "attempt_id")?;
             let result = params.get("result").cloned().unwrap_or(Value::Null);
             daemon
-                .store
-                .lock()
-                .unwrap()
+                .lock_store()
                 .report_result(attempt_id, worker_token, &result)
                 .map_err(store_err)
         }
@@ -2030,9 +1997,7 @@ fn handle_method(
             let attempt_id = param_str(params, "attempt_id")?;
             let agent_state = param_str(params, "agent_state")?;
             daemon
-                .store
-                .lock()
-                .unwrap()
+                .lock_store()
                 .progress(attempt_id, worker_token, agent_state)
                 .map_err(store_err)
         }
@@ -2162,9 +2127,7 @@ struct EnqueueFields<'a> {
 fn enqueue_task(daemon: &Daemon, f: &EnqueueFields) -> MethodResult {
     let worker_cmd = resolve_worker_cmd(&daemon.cfg.worker_cmds, f.worker_cmd)?;
     let assigned = daemon
-        .store
-        .lock()
-        .unwrap()
+        .lock_store()
         .assignment_host(f.worker_id, f.continuation_of_task_id)
         .map_err(store_err)?;
     let host = match (assigned, f.host) {
@@ -2198,9 +2161,7 @@ fn enqueue_task(daemon: &Daemon, f: &EnqueueFields) -> MethodResult {
     })
     .map_err(|e| ("invalid_argument", e.to_string()))?;
     daemon
-        .store
-        .lock()
-        .unwrap()
+        .lock_store()
         .enqueue_request_with_cmd(request, worker_cmd.as_deref())
         .map_err(store_err)
 }
@@ -2223,13 +2184,13 @@ fn enqueue_task(daemon: &Daemon, f: &EnqueueFields) -> MethodResult {
 fn manager_loop(daemon: &Daemon) {
     loop {
         let turn = {
-            let mut store = daemon.store.lock().unwrap();
+            let mut store = daemon.lock_store();
             store.claim_next_manager_turn()
         };
         match turn {
             Ok(Some(turn)) => {
                 let result = run_reception_inner(daemon, &turn);
-                let mut store = daemon.store.lock().unwrap();
+                let mut store = daemon.lock_store();
                 if let Err(error) = &result {
                     let _ = store.add_reception_message(
                         "system",
@@ -2251,7 +2212,7 @@ fn manager_loop(daemon: &Daemon) {
 
 fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String> {
     let input = {
-        let store = daemon.store.lock().unwrap();
+        let store = daemon.lock_store();
         let snap = store.snapshot().map_err(|e| e.to_string())?;
         let tasks = snap["tasks"].as_array().cloned().unwrap_or_default();
         let mut workers = snap["workers"].as_array().cloned().unwrap_or_default();
@@ -2347,7 +2308,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
         match action["type"].as_str() {
             Some("reply") => {
                 if let Some(body) = action["body"].as_str() {
-                    let mut store = daemon.store.lock().unwrap();
+                    let mut store = daemon.lock_store();
                     let _ = store.add_reception_message(
                         "reception",
                         body,
@@ -2357,7 +2318,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
             }
             Some("reset") => {
                 let body = action["body"].as_str().unwrap_or("Closed.");
-                let mut store = daemon.store.lock().unwrap();
+                let mut store = daemon.lock_store();
                 let _ =
                     store.add_reception_message("reception", body, Some(&json!({"reset": true})));
             }
@@ -2379,7 +2340,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                         worker_cmd: action.get("worker_cmd"),
                     },
                 );
-                let mut store = daemon.store.lock().unwrap();
+                let mut store = daemon.lock_store();
                 let _ = match result {
                     Ok(v) => {
                         let worker_name = v["worker_name"].as_str().unwrap_or("worker");
@@ -2404,7 +2365,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                 let op = action["op"].as_str().unwrap_or("");
                 let task_id = action["task_id"].as_str().unwrap_or("");
                 let result: Result<String, String> = (|| {
-                    let mut store = daemon.store.lock().unwrap();
+                    let mut store = daemon.lock_store();
                     let inner: Result<String, String> = match op {
                         "hold" => store
                             .hold_task(task_id)
@@ -2448,7 +2409,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                     };
                     inner
                 })();
-                let mut store = daemon.store.lock().unwrap();
+                let mut store = daemon.lock_store();
                 let body = match result {
                     Ok(done) => format!("Task {done}: {task_id}"),
                     Err(e) => format!("Could not {op} task: {e}"),
@@ -2462,7 +2423,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                     Some(p) => validate_repo_path(daemon, p).ok(),
                     None => None,
                 };
-                let mut store = daemon.store.lock().unwrap();
+                let mut store = daemon.lock_store();
                 let body = match ScheduleSpec::parse(UnvalidatedScheduleSpec {
                     title,
                     brief,
@@ -2499,7 +2460,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                     ),
                     Err((_, e)) => format!("Could not adopt Rex session: {e}"),
                 };
-                let mut store = daemon.store.lock().unwrap();
+                let mut store = daemon.lock_store();
                 let _ = store.add_reception_message("reception", &body, None);
             }
             Some("handoff") => {
@@ -2513,7 +2474,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                     ),
                     Err((_, e)) => format!("Could not prepare handoff: {e}"),
                 };
-                let mut store = daemon.store.lock().unwrap();
+                let mut store = daemon.lock_store();
                 let _ = store.add_reception_message("reception", &body, None);
             }
             Some("sidecar") => {
@@ -2531,7 +2492,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                     ),
                     Err((_, e)) => format!("Could not start sidecar: {e}"),
                 };
-                let mut store = daemon.store.lock().unwrap();
+                let mut store = daemon.lock_store();
                 let _ = store.add_reception_message("reception", &body, None);
             }
             Some("sidecar_op") => {
@@ -2540,11 +2501,11 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                     Ok(()) => "Sidecar closed.".to_string(),
                     Err((_, e)) => format!("Could not close sidecar: {e}"),
                 };
-                let mut store = daemon.store.lock().unwrap();
+                let mut store = daemon.lock_store();
                 let _ = store.add_reception_message("reception", &body, None);
             }
             Some("detail_config") => {
-                let mut store = daemon.store.lock().unwrap();
+                let mut store = daemon.lock_store();
                 let result = if action["reset"].as_bool() == Some(true) {
                     store.reset_detail_config()
                 } else if let Some(items) = action["sections"].as_array() {
@@ -2587,7 +2548,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
             }
             Some("pause") => {
                 let paused = action["paused"].as_bool().unwrap_or(true);
-                let mut store = daemon.store.lock().unwrap();
+                let mut store = daemon.lock_store();
                 let body = match store.set_paused(paused) {
                     Ok(()) if paused => "Scheduler paused.".to_string(),
                     Ok(()) => "Scheduler resumed.".to_string(),
@@ -2597,7 +2558,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
             }
             Some("limit") => {
                 let limit = action["limit"].as_u64();
-                let mut store = daemon.store.lock().unwrap();
+                let mut store = daemon.lock_store();
                 let body = match limit {
                     Some(n) if (1..=64).contains(&n) => {
                         match store
@@ -2614,7 +2575,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
             Some("schedule_op") => {
                 let op = action["op"].as_str().unwrap_or("");
                 let id = action["schedule_id"].as_str().unwrap_or("");
-                let mut store = daemon.store.lock().unwrap();
+                let mut store = daemon.lock_store();
                 let body = match op {
                     "disable" => store
                         .set_schedule_enabled(id, false)
@@ -2634,7 +2595,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                 let _ = store.add_reception_message("reception", &body, None);
             }
             Some(other) => {
-                let mut store = daemon.store.lock().unwrap();
+                let mut store = daemon.lock_store();
                 let _ = store.add_reception_message(
                     "system",
                     &format!("manager produced unknown action type: {other}"),
@@ -2648,7 +2609,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
         // Surface the raw output so a misbehaving reception agent is
         // diagnosable from the chat instead of silently doing nothing.
         let preview: String = raw.chars().take(2000).collect();
-        let mut store = daemon.store.lock().unwrap();
+        let mut store = daemon.lock_store();
         let _ = store.add_reception_message(
             "system",
             &format!("reception produced no actions; raw output:\n{preview}"),
@@ -2664,7 +2625,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
 fn scheduler_loop(daemon: &Daemon) {
     loop {
         {
-            let mut store = daemon.store.lock().unwrap();
+            let mut store = daemon.lock_store();
             let keep = i64::from(store.worker_limit().get()) + 3;
             let _ = store.archive_finished(keep);
             let _ = store.manager_alerts();
@@ -2673,7 +2634,7 @@ fn scheduler_loop(daemon: &Daemon) {
             }
         }
         let claim = {
-            let mut store = daemon.store.lock().unwrap();
+            let mut store = daemon.lock_store();
             match store.claim_next() {
                 Ok(c) => c,
                 Err(e) => {
@@ -2694,7 +2655,7 @@ fn apply_rex_event(daemon: &Daemon, event: rex_events::RexEvent) {
         BlockClosed, BlockCreated, ChildExited, Metadata, ProgramStatus, ProgramStatusRemoved,
         SessionPresence,
     };
-    let mut store = daemon.store.lock().unwrap();
+    let mut store = daemon.lock_store();
     let result = match event {
         BlockCreated {
             session_id,
@@ -2769,7 +2730,7 @@ fn apply_rex_event(daemon: &Daemon, event: rex_events::RexEvent) {
 
 fn reconcile_program_status(daemon: &Daemon) {
     let handles = {
-        let store = daemon.store.lock().unwrap();
+        let store = daemon.lock_store();
         store.open_block_handles().unwrap_or_default()
     };
     for (_block_id, handle) in handles {
@@ -2783,7 +2744,7 @@ fn reconcile_program_status(daemon: &Daemon) {
                 // the block's stored rex id when available via event
                 // application by label encoded in the handle is not
                 // available here; store lookup by handle instead.
-                let mut store = daemon.store.lock().unwrap();
+                let mut store = daemon.lock_store();
                 let _ = store.rex_program_status_by_handle(&handle, &record);
             }
         }
@@ -2833,7 +2794,7 @@ fn reconcile_rex_sessions(daemon: &Daemon, server: Option<&str>) {
     };
     let sessions = parse_rex_items(&raw);
     let workers = {
-        let store = daemon.store.lock().unwrap();
+        let store = daemon.lock_store();
         store.workers_for_reconcile().unwrap_or_default()
     };
     for worker in workers {
@@ -2851,7 +2812,7 @@ fn reconcile_rex_sessions(daemon: &Daemon, server: Option<&str>) {
         });
         let worker_id = worker["worker_id"].as_str().unwrap_or("");
         {
-            let mut store = daemon.store.lock().unwrap();
+            let mut store = daemon.lock_store();
             let _ = store.mark_worker_rex_state(
                 worker_id,
                 if found.is_some() { "online" } else { "missing" },
@@ -2863,7 +2824,7 @@ fn reconcile_rex_sessions(daemon: &Daemon, server: Option<&str>) {
             && let Ok(raw_blocks) = daemon.backend.list_blocks(server, label)
         {
             let blocks = parse_rex_items(&raw_blocks);
-            let mut store = daemon.store.lock().unwrap();
+            let mut store = daemon.lock_store();
             let _ = store.reconcile_worker_blocks(worker_id, &blocks);
         }
     }
@@ -2878,7 +2839,7 @@ fn rex_event_loop(daemon: &Daemon, server: Option<&str>) {
                 reconcile_rex_sessions(daemon, server);
                 reconcile_program_status(daemon);
                 {
-                    let mut store = daemon.store.lock().unwrap();
+                    let mut store = daemon.lock_store();
                     let _ = store.auto_resolve_unknown_from_rex();
                 }
                 if let Some(stdout) = child.stdout.take() {
@@ -2908,12 +2869,12 @@ fn monitor_loop(daemon: &Daemon) {
     loop {
         std::thread::sleep(Duration::from_millis(200));
         let running = {
-            let store = daemon.store.lock().unwrap();
+            let store = daemon.lock_store();
             store.running_attempts().unwrap_or_default()
         };
         for (attempt_id, handle) in running {
             if let Some(Some(code)) = daemon.backend.try_wait(&handle) {
-                let mut store = daemon.store.lock().unwrap();
+                let mut store = daemon.lock_store();
                 if let Err(e) = store.worker_exited(&attempt_id, code) {
                     eprintln!("ryugu-daemon: worker_exited failed: {e}");
                 }
@@ -2927,7 +2888,7 @@ fn start_worker(daemon: &Daemon, claim: &Claim) {
         Ok(spawned) => {
             let handle = spawned.handle.clone();
             let status = {
-                let mut store = daemon.store.lock().unwrap();
+                let mut store = daemon.lock_store();
                 store.confirm_spawn(
                     &claim.operation_id,
                     &claim.attempt_id,
@@ -2947,7 +2908,7 @@ fn start_worker(daemon: &Daemon, claim: &Claim) {
                     // uncertain. Terminate to avoid an untracked worker.
                     eprintln!("ryugu-daemon: confirm_spawn failed ({e}); terminating {handle}");
                     {
-                        let mut store = daemon.store.lock().unwrap();
+                        let mut store = daemon.lock_store();
                         let _ = store.mark_operation_unknown(
                             &claim.operation_id,
                             "spawned but confirm failed; worker terminated",
@@ -2958,7 +2919,7 @@ fn start_worker(daemon: &Daemon, claim: &Claim) {
             }
         }
         Err(reason) => {
-            let mut store = daemon.store.lock().unwrap();
+            let mut store = daemon.lock_store();
             if let Err(e) = store.fail_spawn(&claim.operation_id, &claim.attempt_id, &reason) {
                 eprintln!("ryugu-daemon: fail_spawn failed: {e}");
             }
@@ -2972,7 +2933,7 @@ fn prepare_and_spawn(daemon: &Daemon, claim: &Claim) -> Result<rex_adapter::Spaw
     }
     let (cwd, branch, base_commit) = prepare_workspace(daemon, claim)?;
     {
-        let mut store = daemon.store.lock().unwrap();
+        let mut store = daemon.lock_store();
         let _ = store.set_attempt_workspace(
             &claim.attempt_id,
             &cwd.to_string_lossy(),
@@ -3021,14 +2982,14 @@ fn prepare_and_spawn(daemon: &Daemon, claim: &Claim) -> Result<rex_adapter::Spaw
         // Keep the newest two completed agent blocks for inspection;
         // sidecars in the persistent session are never pruned here.
         let stale = {
-            let store = daemon.store.lock().unwrap();
+            let store = daemon.lock_store();
             store
                 .stale_agent_blocks(&claim.worker_id, 2)
                 .unwrap_or_default()
         };
         for (block_id, handle) in stale {
             if daemon.backend.close_block(&handle).is_ok() {
-                let mut store = daemon.store.lock().unwrap();
+                let mut store = daemon.lock_store();
                 let _ = store.mark_block_closed(&block_id);
             }
         }
@@ -3169,7 +3130,7 @@ fn prepare_remote_and_spawn(
         (dir, None, None)
     };
     {
-        let mut store = daemon.store.lock().unwrap();
+        let mut store = daemon.lock_store();
         let _ = store.set_attempt_workspace(
             &claim.attempt_id,
             &cwd,
@@ -3251,6 +3212,25 @@ mod tests {
 
     fn commands() -> BTreeMap<String, Vec<String>> {
         BTreeMap::from([("tests".to_string(), vec!["cargo".into(), "test".into()])])
+    }
+
+    #[test]
+    fn poisoned_lock_is_recovered_once() {
+        let mutex = Arc::new(Mutex::new(41));
+        let holder = Arc::clone(&mutex);
+        let panicked = std::thread::spawn(move || {
+            let _guard = holder.lock().unwrap();
+            panic!("simulated panic while holding the lock");
+        });
+        assert!(panicked.join().is_err());
+        assert!(mutex.is_poisoned());
+
+        // Recovery returns the guarded value and clears the poison, so
+        // the next acquisition is an ordinary lock again.
+        assert_eq!(*lock_unpoisoned(&mutex, "test"), 41);
+        assert!(!mutex.is_poisoned());
+        *lock_unpoisoned(&mutex, "test") += 1;
+        assert_eq!(*mutex.lock().unwrap(), 42);
     }
 
     #[test]

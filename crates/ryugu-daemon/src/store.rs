@@ -275,6 +275,7 @@ CREATE TABLE IF NOT EXISTS manager_turns (
     id TEXT PRIMARY KEY,
     message_id INTEGER NOT NULL UNIQUE REFERENCES reception_messages(id),
     operation_id TEXT UNIQUE,
+    placement_host TEXT NOT NULL DEFAULT 'local',
     state TEXT NOT NULL, -- queued | running | completed | failed | unknown
     attempts INTEGER NOT NULL DEFAULT 0,
     error TEXT,
@@ -443,6 +444,7 @@ pub struct ManagerTurn {
     pub message_id: i64,
     pub body: String,
     pub operation_id: Option<String>,
+    pub placement_host: String,
 }
 
 #[derive(Clone, Copy)]
@@ -504,6 +506,7 @@ impl Store {
             "ALTER TABLE worker_blocks ADD COLUMN last_event_at INTEGER",
             "ALTER TABLE manager_alerts ADD COLUMN alert_key TEXT",
             "ALTER TABLE schedules ADD COLUMN idempotency_key TEXT",
+            "ALTER TABLE manager_turns ADD COLUMN placement_host TEXT NOT NULL DEFAULT 'local'",
         ] {
             let _ = conn.execute(migration, []);
         }
@@ -1845,6 +1848,7 @@ impl Store {
         &mut self,
         body: &str,
         operation_id: Option<&str>,
+        placement_host: &str,
     ) -> StoreResult<Value> {
         if body.trim().is_empty() || body.chars().count() > 8000 {
             return rejected("invalid_argument", "message must be 1..=8000 chars");
@@ -1852,7 +1856,10 @@ impl Store {
         if let Some(operation_id) = operation_id {
             Self::validate_operation_id(operation_id)?;
         }
-        let request_hash = sha256_hex(body.as_bytes());
+        if placement_host.is_empty() || placement_host.chars().count() > 64 {
+            return rejected("invalid_argument", "placement_host must be 1..=64 chars");
+        }
+        let request_hash = sha256_hex(format!("{placement_host}\0{body}").as_bytes());
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1925,9 +1932,9 @@ impl Store {
         let message_id = tx.last_insert_rowid();
         let turn_id = new_id("turn");
         tx.execute(
-            "INSERT INTO manager_turns(id, message_id, operation_id, state, created_at)
-             VALUES (?1, ?2, ?3, 'queued', ?4)",
-            params![turn_id, message_id, operation_id, now],
+            "INSERT INTO manager_turns(id, message_id, operation_id, placement_host, state, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'queued', ?5)",
+            params![turn_id, message_id, operation_id, placement_host, now],
         )?;
         let result = json!({
             "id": message_id,
@@ -1935,6 +1942,7 @@ impl Store {
             "body": body,
             "turn_id": turn_id,
             "operation_id": operation_id,
+            "placement_host": placement_host,
             "deduplicated": false,
         });
         if let Some(operation_id) = operation_id {
@@ -1959,7 +1967,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row = tx
             .query_row(
-                "SELECT t.id, t.message_id, m.body, t.operation_id
+                "SELECT t.id, t.message_id, m.body, t.operation_id, t.placement_host
                  FROM manager_turns t JOIN reception_messages m ON m.id=t.message_id
                  WHERE t.state='queued' ORDER BY t.created_at ASC, t.rowid ASC LIMIT 1",
                 [],
@@ -1969,6 +1977,7 @@ impl Store {
                         message_id: r.get(1)?,
                         body: r.get(2)?,
                         operation_id: r.get(3)?,
+                        placement_host: r.get(4)?,
                     })
                 },
             )
@@ -3798,19 +3807,24 @@ mod tests {
         s.set_setting("pending_alerts", r#"["task failed"]"#)
             .unwrap();
         let first = s
-            .submit_manager_message("first", Some("op_first_123"))
+            .submit_manager_message("first", Some("op_first_123"), "build")
             .unwrap();
         let duplicate = s
-            .submit_manager_message("first", Some("op_first_123"))
+            .submit_manager_message("first", Some("op_first_123"), "build")
             .unwrap();
         assert_eq!(first["turn_id"], duplicate["turn_id"]);
         assert_eq!(duplicate["deduplicated"], true);
+        assert_eq!(first["placement_host"], "build");
         assert!(
-            s.submit_manager_message("different", Some("op_first_123"))
+            s.submit_manager_message("first", Some("op_first_123"), "local")
+                .is_err()
+        );
+        assert!(
+            s.submit_manager_message("different", Some("op_first_123"), "build")
                 .is_err()
         );
         let second = s
-            .submit_manager_message("second", Some("op_second_123"))
+            .submit_manager_message("second", Some("op_second_123"), "local")
             .unwrap();
 
         let history = s
@@ -3822,6 +3836,7 @@ mod tests {
 
         let turn = s.claim_next_manager_turn().unwrap().unwrap();
         assert_eq!(turn.body, "first");
+        assert_eq!(turn.placement_host, "build");
         assert!(s.manager_busy());
         s.finish_manager_turn(&turn.id, None).unwrap();
         let status = s.operation_status("op_first_123").unwrap();
@@ -3840,9 +3855,9 @@ mod tests {
         ));
         {
             let mut s = Store::open(&path).unwrap();
-            s.submit_manager_message("running", Some("op_running_123"))
+            s.submit_manager_message("running", Some("op_running_123"), "local")
                 .unwrap();
-            s.submit_manager_message("queued", Some("op_queued_123"))
+            s.submit_manager_message("queued", Some("op_queued_123"), "build")
                 .unwrap();
             assert_eq!(
                 s.claim_next_manager_turn().unwrap().unwrap().body,

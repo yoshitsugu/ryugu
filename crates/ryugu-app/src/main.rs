@@ -61,6 +61,8 @@ struct State {
     editing_worker: Option<String>,
     open_worker_popovers: usize,
     manager_operation_id: Option<String>,
+    placement_hosts: Vec<String>,
+    placement_host: String,
     capture_inflight: HashSet<String>,
     detail_log_attempt: Option<String>,
     detail_log_text: Option<String>,
@@ -91,6 +93,7 @@ struct Ui {
     chat_list: gtk4::ListBox,
     chat_scroll: gtk4::ScrolledWindow,
     chat_entry: gtk4::Entry,
+    placement_dropdown: gtk4::DropDown,
     chat_send: gtk4::Button,
     inbox_list: gtk4::ListBox,
     schedules_list: gtk4::ListBox,
@@ -605,6 +608,10 @@ fn clear_connection_view(ui: &Rc<Ui>) {
     clear_list(&ui.queue_list);
     ui.detail.set_text("Select an item");
     ui.chat_entry.set_text("");
+    ui.chat_entry.set_placeholder_text(Some("Ask manager…"));
+    ui.placement_dropdown
+        .set_model(Some(&gtk4::StringList::new(&["⌂ local"])));
+    ui.placement_dropdown.set_selected(0);
     ui.answer_entry.set_text("");
     ui.terminal_tabs.borrow_mut().clear();
     while ui.notebook.n_pages() > 1 {
@@ -702,11 +709,16 @@ fn build_ui(app: &adw::Application) {
     chat_entry.set_placeholder_text(Some("Ask manager…"));
     chat_entry.set_hexpand(true);
     chat_entry.set_height_request(28);
+    let placement_dropdown = gtk4::DropDown::from_strings(&["⌂ local"]);
+    placement_dropdown.set_height_request(28);
+    placement_dropdown.set_width_request(128);
+    placement_dropdown.set_tooltip_text(Some("New worker placement"));
     let chat_send = gtk4::Button::with_label("➤");
     chat_send.add_css_class("suggested-action");
     chat_send.set_height_request(28);
     chat_send.set_width_request(28);
     let chat_input_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    chat_input_row.append(&placement_dropdown);
     chat_input_row.append(&chat_entry);
     chat_input_row.append(&chat_send);
     let chat_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -927,6 +939,7 @@ fn build_ui(app: &adw::Application) {
         chat_list,
         chat_scroll,
         chat_entry: chat_entry.clone(),
+        placement_dropdown: placement_dropdown.clone(),
         chat_send: chat_send.clone(),
         inbox_list,
         schedules_list,
@@ -1114,6 +1127,27 @@ fn build_ui(app: &adw::Application) {
     }
     {
         let ui2 = Rc::clone(&ui);
+        placement_dropdown.connect_selected_notify(move |dropdown| {
+            let host = {
+                let mut state = ui2.state.borrow_mut();
+                let host = state
+                    .placement_hosts
+                    .get(dropdown.selected() as usize)
+                    .cloned()
+                    .unwrap_or_else(|| "local".into());
+                state.placement_host.clone_from(&host);
+                host
+            };
+            if host == "local" {
+                ui2.chat_entry.set_placeholder_text(Some("Ask manager…"));
+            } else {
+                ui2.chat_entry
+                    .set_placeholder_text(Some(&format!("Ask manager (new workers on {host})…")));
+            }
+        });
+    }
+    {
+        let ui2 = Rc::clone(&ui);
         let entry = chat_entry.clone();
         let send = move || {
             let text = entry.text().to_string();
@@ -1132,7 +1166,11 @@ fn build_ui(app: &adw::Application) {
             call_async(
                 &ui2,
                 "reception_send",
-                json!({"body": text, "operation_id": operation_id}),
+                json!({
+                    "body": text,
+                    "operation_id": operation_id,
+                    "placement_host": selected_placement_host(&ui2),
+                }),
                 MUTATION_TIMEOUT,
                 move |result| match result {
                     Ok(_) => {
@@ -1252,6 +1290,54 @@ fn answer_selected(ui: &Rc<Ui>, answer: &Value) {
     );
 }
 
+fn placement_label(host: &str) -> String {
+    if host == "local" {
+        "⌂ local".into()
+    } else {
+        format!("🖥 {host}")
+    }
+}
+
+fn selected_placement_host(ui: &Ui) -> String {
+    let state = ui.state.borrow();
+    if state.placement_host.is_empty() {
+        "local".into()
+    } else {
+        state.placement_host.clone()
+    }
+}
+
+fn update_placement_selector(ui: &Rc<Ui>, snap: &Value) {
+    let mut hosts: Vec<String> = snap["diagnostics"]["hosts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|h| h.as_str().map(std::string::ToString::to_string))
+        .collect();
+    if !hosts.iter().any(|h| h == "local") {
+        hosts.insert(0, "local".into());
+    }
+    hosts.dedup();
+    let selected = {
+        let mut state = ui.state.borrow_mut();
+        if state.placement_hosts == hosts {
+            return;
+        }
+        if !hosts.iter().any(|h| h == &state.placement_host) {
+            state.placement_host = "local".into();
+        }
+        state.placement_hosts = hosts.clone();
+        state.placement_host.clone()
+    };
+    let labels: Vec<String> = hosts.iter().map(|h| placement_label(h)).collect();
+    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    ui.placement_dropdown
+        .set_model(Some(&gtk4::StringList::new(&label_refs)));
+    let index = hosts.iter().position(|h| h == &selected).unwrap_or(0);
+    ui.placement_dropdown.set_selected(index as u32);
+}
+
 fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
     if ui.connection.borrow().is_none() || *ui.snapshot_inflight.borrow() {
         return;
@@ -1280,6 +1366,7 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
             st.last_json = text;
             st.snapshot = snap.clone();
         }
+        update_placement_selector(&ui2, &snap);
         ui2.wq_notebook.set_tab_label_text(
             &ui2.workers_page,
             &format!(

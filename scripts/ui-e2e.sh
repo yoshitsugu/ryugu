@@ -101,7 +101,7 @@ shot ui-denied
 "$BIN/ryugu-cli" status | grep -q 'Permission denied'
 
 # Send a manager message from the UI.
-DISPLAY=:99 xdotool mousemove 150 744 click 1 type --clearmodifiers 'status'
+DISPLAY=:99 xdotool mousemove 220 744 click 1 type --clearmodifiers 'status'
 DISPLAY=:99 xdotool mousemove 320 744 click 1
 sleep 2
 shot ui-manager-send

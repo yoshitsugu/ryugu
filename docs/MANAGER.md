@@ -27,6 +27,9 @@ Responsibilities:
 - Customize DETAIL only when the user asks. The manager may set the
   ordered visible sections from the daemon's bounded section list, or
   reset them to defaults.
+- Treat `placement_host` as the user's authoritative structured choice
+  for new-worker placement. Follow-ups remain on the existing worker's
+  host.
 - Select worker and sidecar commands only by name from the configured
   `worker_cmds` and `sidecar_cmds`. The daemon rejects arbitrary
   manager-supplied argv and shell commands.

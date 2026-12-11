@@ -575,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "rex-adapter"
-version = "0.16.5"
+version = "0.16.6"
 dependencies = [
  "libc",
 ]
@@ -615,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "ryugu-app"
-version = "0.16.5"
+version = "0.16.6"
 dependencies = [
  "gtk4",
  "libadwaita",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "ryugu-cli"
-version = "0.16.5"
+version = "0.16.6"
 dependencies = [
  "ryugu-client",
  "serde_json",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "ryugu-client"
-version = "0.16.5"
+version = "0.16.6"
 dependencies = [
  "libc",
  "serde",
@@ -643,14 +643,14 @@ dependencies = [
 
 [[package]]
 name = "ryugu-core"
-version = "0.16.5"
+version = "0.16.6"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "ryugu-daemon"
-version = "0.16.5"
+version = "0.16.6"
 dependencies = [
  "libc",
  "rex-adapter",

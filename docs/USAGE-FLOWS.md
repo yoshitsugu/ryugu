@@ -21,9 +21,10 @@ expected after connecting a real agent.
    tell reception what to do.
    - Examples: "Requeue TEST2" and "Resolve test100 as failed."
 3. Clear any remaining 🔐 or ❓ cards in INBOX first.
-4. Adjust the day's worker limit using the limit in the WORKERS heading
-   (for example, 2 on a day with heavy work or 4 on a day with many small
-   fixes).
+4. The worker limit is chosen from this machine's memory and shown in the
+   WORKERS heading. To change it for the day, tell reception (for example,
+   "limit 2" on a day with heavy work) or run `ryugu-cli limit --n 4`;
+   `ryugu-cli limit --n auto` goes back to the automatic value.
 
 ## Flow 2: Add a new request
 

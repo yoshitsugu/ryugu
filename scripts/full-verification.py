@@ -704,8 +704,17 @@ def main() -> int:
         check("manager task retry", h.task(manager_task)["status"] == "queued")
         h.cli("chat", "--text", "mock limit")
         check("manager limit", h.snapshot()["worker_limit"] == 3)
+        h.cli("limit", "--n", "auto")
+        snap = h.snapshot()
+        check(
+            "CLI limit auto",
+            snap["worker_limit_is_auto"] is True
+            and snap["worker_limit"] == snap["worker_limit_auto_basis"]["limit"],
+            snap["worker_limit_auto_basis"],
+        )
         h.cli("limit", "--n", "2")
-        check("CLI limit", h.snapshot()["worker_limit"] == 2)
+        snap = h.snapshot()
+        check("CLI limit", snap["worker_limit"] == 2 and snap["worker_limit_is_auto"] is False)
         h.cli("chat", "--text", "mock resume scheduler")
         check("manager resume scheduler", h.snapshot()["paused"] is False)
         h.complete_mock_worker(manager_task)

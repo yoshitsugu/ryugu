@@ -1441,6 +1441,19 @@ fn handle_method(
                 },
             )
         }
+        "mark_task_seen" => {
+            require(role, &[Role::Operator])?;
+            let task_id = param_str(params, "task_id")?;
+            let revision = params
+                .get("revision")
+                .and_then(Value::as_i64)
+                .ok_or(("invalid_argument", "revision is required".into()))?;
+            daemon
+                .lock_store()
+                .mark_task_seen(task_id, revision)
+                .map_err(store_err)?;
+            Ok(json!({"ok": true}))
+        }
         "rename_worker" => {
             require(role, &[Role::Operator])?;
             let worker_id = param_str(params, "worker_id")?;

@@ -519,6 +519,18 @@ impl Store {
         ] {
             let _ = conn.execute(migration, []);
         }
+        // seen_revision is the task revision the operator last looked at.
+        // Results that existed before this column count as seen, so an
+        // upgrade does not mark every old result as new.
+        if conn
+            .execute("ALTER TABLE tasks ADD COLUMN seen_revision INTEGER", [])
+            .is_ok()
+        {
+            conn.execute(
+                "UPDATE tasks SET seen_revision=revision WHERE status IN ('done','failed')",
+                [],
+            )?;
+        }
         // Backfill: pre-worker tasks each get their own worker.
         {
             let mut stmt = conn.prepare(
@@ -2657,7 +2669,11 @@ impl Store {
                      ORDER BY t.enqueue_seq DESC LIMIT 1),
                     (SELECT COUNT(*) FROM tasks t WHERE t.worker_id=w.id AND t.status='queued'),
                     (SELECT a.agent_state FROM attempts a JOIN tasks t ON t.id=a.task_id
-                     WHERE t.worker_id=w.id ORDER BY t.enqueue_seq DESC, a.attempt_no DESC LIMIT 1)
+                     WHERE t.worker_id=w.id ORDER BY t.enqueue_seq DESC, a.attempt_no DESC LIMIT 1),
+                    (SELECT t.revision FROM tasks t WHERE t.worker_id=w.id
+                     ORDER BY t.enqueue_seq DESC LIMIT 1),
+                    (SELECT COALESCE(t.seen_revision >= t.revision, 0) FROM tasks t
+                     WHERE t.worker_id=w.id ORDER BY t.enqueue_seq DESC LIMIT 1)
              FROM workers w WHERE w.archived=0 ORDER BY w.updated_at DESC",
         )?;
         let rows = stmt
@@ -2680,6 +2696,8 @@ impl Store {
                     "latest_task_status": r.get::<_, Option<String>>(14)?,
                     "queued": r.get::<_, i64>(15)?,
                     "agent_state": r.get::<_, Option<String>>(16)?,
+                    "latest_task_revision": r.get::<_, Option<i64>>(17)?,
+                    "latest_task_seen": r.get::<_, Option<i64>>(18)?.is_some_and(|v| v != 0),
                 }))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -3224,6 +3242,31 @@ impl Store {
         Ok(())
     }
 
+    /// Records that the operator has looked at `task_id` as of `revision`.
+    /// A later status change bumps the task revision, so the task reads as
+    /// unseen again. The task's `updated_at` and `revision` are left alone:
+    /// looking at a result is not a change to the task.
+    pub fn mark_task_seen(&mut self, task_id: &str, revision: i64) -> StoreResult<()> {
+        let current: Option<i64> = self
+            .conn
+            .query_row("SELECT revision FROM tasks WHERE id=?1", [task_id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(current) = current else {
+            return rejected("not_found", "task not found");
+        };
+        if revision > current {
+            return rejected("invalid_argument", "revision is newer than the task");
+        }
+        self.conn.execute(
+            "UPDATE tasks SET seen_revision=?2
+             WHERE id=?1 AND (seen_revision IS NULL OR seen_revision < ?2)",
+            params![task_id, revision],
+        )?;
+        Ok(())
+    }
+
     /// Host of the worker a follow-up request targets, if it names one.
     /// Follow-ups always run on their worker's host.
     pub fn assignment_host(
@@ -3259,7 +3302,8 @@ impl Store {
             "SELECT t.id, t.title, t.brief, t.repo_path, t.priority, t.enqueue_seq,
                     t.status, t.revision, t.result_json, t.created_at, t.updated_at,
                     a.id, a.attempt_no, a.state, a.agent_state, a.worktree_path,
-                    a.branch, a.base_commit, t.worker_id
+                    a.branch, a.base_commit, t.worker_id,
+                    COALESCE(t.seen_revision >= t.revision, 0)
              FROM tasks t
              LEFT JOIN attempts a ON a.task_id = t.id
                   AND a.attempt_no = (SELECT MAX(attempt_no) FROM attempts WHERE task_id = t.id)
@@ -3282,6 +3326,7 @@ impl Store {
                     "created_at": r.get::<_, i64>(9)?,
                     "updated_at": r.get::<_, i64>(10)?,
                     "worker_id": r.get::<_, Option<String>>(18)?,
+                    "seen": r.get::<_, i64>(19)? != 0,
                     "attempt": match r.get::<_, Option<String>>(11)? {
                         Some(id) => json!({
                             "attempt_id": id,
@@ -3568,6 +3613,63 @@ mod tests {
         let snap = s.snapshot().unwrap();
         assert_eq!(snap["tasks"][0]["status"], "done");
         assert_eq!(snap["reserved_slots"], 0);
+    }
+
+    #[test]
+    fn seen_result_reads_unseen_again_after_a_retry() {
+        let mut s = Store::open_in_memory().unwrap();
+        let t = enqueue(&mut s, "t");
+        let claim = s.claim_next().unwrap().unwrap();
+        s.confirm_spawn(&claim.operation_id, &claim.attempt_id, "123", None, None)
+            .unwrap();
+        s.worker_exited(&claim.attempt_id, 1).unwrap();
+        let snap = s.snapshot().unwrap();
+        assert_eq!(snap["tasks"][0]["status"], "failed");
+        assert_eq!(snap["tasks"][0]["seen"], false);
+        assert_eq!(snap["workers"][0]["latest_task_seen"], false);
+
+        let revision = snap["tasks"][0]["revision"].as_i64().unwrap();
+        assert!(s.mark_task_seen(&t, revision + 1).is_err());
+        s.mark_task_seen(&t, revision).unwrap();
+        let snap = s.snapshot().unwrap();
+        assert_eq!(snap["tasks"][0]["seen"], true);
+        assert_eq!(snap["tasks"][0]["revision"], revision);
+        assert_eq!(snap["workers"][0]["latest_task_seen"], true);
+
+        s.retry_task(&t).unwrap();
+        let snap = s.snapshot().unwrap();
+        assert_eq!(snap["tasks"][0]["seen"], false);
+        // An older revision never moves the mark backwards.
+        s.mark_task_seen(&t, revision).unwrap();
+        assert_eq!(s.snapshot().unwrap()["tasks"][0]["seen"], false);
+        assert!(s.mark_task_seen("task_missing", 1).is_err());
+    }
+
+    #[test]
+    fn upgrade_counts_existing_results_as_seen() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        for (id, status) in [("task_done", "done"), ("task_queued", "queued")] {
+            conn.execute(
+                "INSERT INTO tasks(id, title, brief, enqueue_seq, status, revision, created_at, updated_at)
+                 VALUES (?1, ?1, 'b', 1, ?2, 3, 0, 0)",
+                params![id, status],
+            )
+            .unwrap();
+        }
+        let s = Store::initialize(conn).unwrap();
+        let snap = s.snapshot().unwrap();
+        let seen = |id: &str| {
+            snap["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["task_id"] == id)
+                .unwrap()["seen"]
+                .clone()
+        };
+        assert_eq!(seen("task_done"), true);
+        assert_eq!(seen("task_queued"), false);
     }
 
     #[test]

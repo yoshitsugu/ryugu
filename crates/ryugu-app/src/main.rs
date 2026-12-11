@@ -53,6 +53,7 @@ type DiffMeta = Rc<RefCell<Option<(Option<String>, Option<String>)>>>;
 struct State {
     snapshot: Value,
     last_json: String,
+    last_chat: Value,
     selected_request: Option<String>,
     selected_task: Option<String>,
     selected_worker: Option<String>,
@@ -89,6 +90,7 @@ struct Ui {
     last_success_clock: RefCell<Option<String>>,
     last_error: RefCell<Option<String>>,
     snapshot_inflight: RefCell<bool>,
+    follow_chat: RefCell<bool>,
     callbacks: RefCell<HashMap<u64, Callback>>,
     chat_list: gtk4::ListBox,
     chat_scroll: gtk4::ScrolledWindow,
@@ -601,6 +603,7 @@ fn poll_connection(ui: &Rc<Ui>) {
 
 fn clear_connection_view(ui: &Rc<Ui>) {
     *ui.state.borrow_mut() = State::default();
+    ui.follow_chat.replace(false);
     clear_list(&ui.chat_list);
     clear_list(&ui.inbox_list);
     clear_list(&ui.schedules_list);
@@ -935,6 +938,7 @@ fn build_ui(app: &adw::Application) {
         last_success_clock: RefCell::new(None),
         last_error: RefCell::new(None),
         snapshot_inflight: RefCell::new(false),
+        follow_chat: RefCell::new(false),
         callbacks: RefCell::new(HashMap::new()),
         chat_list,
         chat_scroll,
@@ -1175,6 +1179,7 @@ fn build_ui(app: &adw::Application) {
                 move |result| match result {
                     Ok(_) => {
                         ui3.state.borrow_mut().manager_operation_id = None;
+                        *ui3.follow_chat.borrow_mut() = true;
                         entry2.set_text("");
                         force_refresh(&ui3);
                     }
@@ -1694,14 +1699,18 @@ fn select_row(list: &gtk4::ListBox, id: Option<&String>) {
     list.select_row(None::<&gtk4::ListBoxRow>);
 }
 
-fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
-    ui.state.borrow_mut().rebuilding = true;
-    clear_list(&ui.chat_list);
-    for m in snap["reception_messages"]
+fn rebuild_chat(ui: &Rc<Ui>, snap: &Value) {
+    let adj = ui.chat_scroll.vadjustment();
+    let messages = snap["reception_messages"]
         .as_array()
         .cloned()
-        .unwrap_or_default()
-    {
+        .unwrap_or_default();
+    // Follow new messages only when the reader was already at the bottom, or
+    // when they just sent one.
+    let follow =
+        ui.follow_chat.replace(false) || adj.value() + adj.page_size() >= adj.upper() - 1.0;
+    clear_list(&ui.chat_list);
+    for m in messages {
         let (who, color) = match m["role"].as_str() {
             Some("user") => ("❯ you", "#5ee0b8"),
             Some("reception") => (
@@ -1721,9 +1730,19 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
             -1,
         );
     }
-    {
-        let adj = ui.chat_scroll.vadjustment();
+    if follow {
         glib::idle_add_local_once(move || adj.set_value(adj.upper()));
+    }
+}
+
+fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
+    ui.state.borrow_mut().rebuilding = true;
+    // Rebuild the chat only when its messages changed, so that other state
+    // updates don't move a reader who scrolled up to older messages.
+    let chat = &snap["reception_messages"];
+    if ui.state.borrow().last_chat != *chat {
+        ui.state.borrow_mut().last_chat = chat.clone();
+        rebuild_chat(ui, snap);
     }
     clear_list(&ui.inbox_list);
     for item in snap["inbox"].as_array().cloned().unwrap_or_default() {

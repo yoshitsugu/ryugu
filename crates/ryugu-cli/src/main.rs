@@ -13,6 +13,36 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+// Scripts check output with `ryugu-cli status | grep -q ...`. grep closes the
+// pipe at the first match, and std's print macros panic on the broken pipe,
+// which fails the pipeline under `set -o pipefail`. These shadow std's macros
+// in this file and exit quietly instead, as `grep -q` already has its answer.
+macro_rules! print {
+    ($($arg:tt)*) => {
+        write_stdout(format_args!($($arg)*))
+    };
+}
+
+macro_rules! println {
+    () => {
+        print!("\n")
+    };
+    ($($arg:tt)*) => {
+        print!("{}\n", format_args!($($arg)*))
+    };
+}
+
+fn write_stdout(args: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = out.write_fmt(args).and_then(|()| out.flush()) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        panic!("failed printing to stdout: {e}");
+    }
+}
+
 static PROFILE_NAME: OnceLock<String> = OnceLock::new();
 static CONNECTION: OnceLock<Mutex<Option<Connection>>> = OnceLock::new();
 

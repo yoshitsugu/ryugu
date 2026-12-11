@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use ryugu_core::{DetailConfig, Priority, WorkerLimit, ct_eq, sha256_hex};
 use store::{
-    Claim, EnqueueRequest, ManagerTurn, ScheduleSpec, SidecarRecord, Store, StoreError,
-    UnvalidatedEnqueueRequest, UnvalidatedScheduleSpec, random_hex,
+    AutoWorkerLimit, Claim, EnqueueRequest, ManagerTurn, ScheduleSpec, SidecarRecord, Store,
+    StoreError, UnvalidatedEnqueueRequest, UnvalidatedScheduleSpec, WorkerLimitSetting, random_hex,
 };
 
 const PROTOCOL_VERSION: u64 = 1;
@@ -1120,7 +1120,8 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         ensure_private_dir(parent)?;
     }
     let db_path = cfg.state_dir.join("ryugu.db");
-    let mut store = Store::open(&db_path)?;
+    let auto_limit = AutoWorkerLimit::detect();
+    let mut store = Store::open(&db_path, auto_limit)?;
     if db_path.exists() {
         let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
     }
@@ -1134,6 +1135,24 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             "host_limits",
             &serde_json::to_string(&limits).unwrap_or_else(|_| "{}".into()),
         );
+    }
+    let basis = format!(
+        "{} GiB, {} CPUs",
+        auto_limit
+            .memory_gib
+            .map_or_else(|| "unknown".to_owned(), |gib| gib.to_string()),
+        auto_limit.cpus
+    );
+    match store.worker_limit_setting() {
+        WorkerLimitSetting::Auto => eprintln!(
+            "ryugu-daemon: worker limit {} (automatic: {basis})",
+            auto_limit.limit().get()
+        ),
+        WorkerLimitSetting::Manual(limit) => eprintln!(
+            "ryugu-daemon: worker limit {} (set by hand; automatic would be {} from {basis})",
+            limit.get(),
+            auto_limit.limit().get()
+        ),
     }
     let unknown = store.reconcile_on_startup()?;
     if unknown > 0 {
@@ -1857,19 +1876,20 @@ fn handle_method(
         }
         "set_worker_limit" => {
             require(role, &[Role::Operator])?;
-            let n = params
+            let raw = params
                 .get("limit")
-                .and_then(serde_json::Value::as_u64)
                 .ok_or(("invalid_argument", "params.limit required".into()))?;
-            let limit = u32::try_from(n)
-                .ok()
-                .and_then(|n| WorkerLimit::new(n).ok())
-                .ok_or(("invalid_argument", "limit must be 1..=64".into()))?;
-            daemon
-                .lock_store()
-                .set_worker_limit(limit)
-                .map_err(store_err)?;
-            Ok(json!({"ok": true, "worker_limit": n}))
+            let setting = parse_worker_limit(raw).ok_or((
+                "invalid_argument",
+                "limit must be 1..=64 or \"auto\"".into(),
+            ))?;
+            let mut store = daemon.lock_store();
+            store.set_worker_limit(setting).map_err(store_err)?;
+            Ok(json!({
+                "ok": true,
+                "worker_limit": store.worker_limit().get(),
+                "worker_limit_is_auto": setting == WorkerLimitSetting::Auto,
+            }))
         }
         "pause_scheduler" | "resume_scheduler" => {
             require(role, &[Role::Operator])?;
@@ -2591,18 +2611,19 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                 let _ = store.add_reception_message("reception", &body, None);
             }
             Some("limit") => {
-                let limit = action["limit"].as_u64();
                 let mut store = daemon.lock_store();
-                let body = match limit {
-                    Some(n) if (1..=64).contains(&n) => {
-                        match store
-                            .set_worker_limit(WorkerLimit::new(u32::try_from(n).unwrap()).unwrap())
-                        {
-                            Ok(()) => format!("Worker limit set to {n}."),
-                            Err(e) => format!("Could not set worker limit: {e}"),
-                        }
+                let body = match parse_worker_limit(&action["limit"]) {
+                    Some(setting) => match store.set_worker_limit(setting) {
+                        Ok(()) if setting == WorkerLimitSetting::Auto => format!(
+                            "Worker limit set to automatic ({}).",
+                            store.worker_limit().get()
+                        ),
+                        Ok(()) => format!("Worker limit set to {}.", store.worker_limit().get()),
+                        Err(e) => format!("Could not set worker limit: {e}"),
+                    },
+                    None => {
+                        "Could not set worker limit: limit must be 1..=64 or \"auto\"".to_string()
                     }
-                    _ => "Could not set worker limit: limit must be 1..=64".to_string(),
                 };
                 let _ = store.add_reception_message("reception", &body, None);
             }
@@ -2652,6 +2673,15 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
         return Ok(());
     }
     Ok(())
+}
+
+/// Reads a requested worker limit: a number in 1..=64, or "auto".
+fn parse_worker_limit(raw: &Value) -> Option<WorkerLimitSetting> {
+    if raw.as_str() == Some("auto") {
+        return Some(WorkerLimitSetting::Auto);
+    }
+    let n = u32::try_from(raw.as_u64()?).ok()?;
+    WorkerLimit::new(n).ok().map(WorkerLimitSetting::Manual)
 }
 
 // ---- scheduler & monitor ---------------------------------------------

@@ -329,6 +329,87 @@ pub fn next_daily(now: i64, hhmm: &str) -> Option<i64> {
 
 pub struct Store {
     conn: Connection,
+    auto_limit: AutoWorkerLimit,
+}
+
+/// This machine's resources, from which the automatic worker limit is
+/// derived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoWorkerLimit {
+    pub memory_gib: Option<u64>,
+    pub cpus: u32,
+}
+
+impl AutoWorkerLimit {
+    /// Reads `MemTotal` from `/proc/meminfo`. Under WSL2 this is the memory
+    /// given to the WSL VM, which is what workers can actually use. If the
+    /// CPU count cannot be read it is taken as 1, which leaves the limit to
+    /// memory and the lower bound of 2.
+    pub fn detect() -> Self {
+        let memory_gib = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|text| mem_total_gib(&text));
+        let cpus = std::thread::available_parallelism()
+            .map_or(1, |n| u32::try_from(n.get()).unwrap_or(u32::MAX));
+        Self { memory_gib, cpus }
+    }
+
+    pub fn limit(self) -> WorkerLimit {
+        WorkerLimit::auto(self.memory_gib, self.cpus)
+    }
+}
+
+/// `MemTotal` rounded up to a whole GiB. `MemTotal` is below the installed
+/// size by what the firmware and kernel keep (a 16 GB machine reports
+/// 15.4 to 15.7 GiB), so rounding down would put most machines one step
+/// lower than intended.
+fn mem_total_gib(meminfo: &str) -> Option<u64> {
+    let kib: u64 = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kib.div_ceil(1024 * 1024))
+}
+
+/// Fixed machine for tests: the automatic limit is 2, the old default.
+#[cfg(test)]
+pub const TEST_AUTO_LIMIT: AutoWorkerLimit = AutoWorkerLimit {
+    memory_gib: Some(8),
+    cpus: 4,
+};
+
+/// What `settings.worker_limit` holds: a number set by hand, or "auto".
+/// Any value that is not a valid number is read as automatic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerLimitSetting {
+    Auto,
+    Manual(WorkerLimit),
+}
+
+impl WorkerLimitSetting {
+    fn parse(stored: Option<&str>) -> Self {
+        stored
+            .and_then(|v| WorkerLimit::parse(v).ok())
+            .map_or(Self::Auto, Self::Manual)
+    }
+
+    fn effective(self, auto: AutoWorkerLimit) -> WorkerLimit {
+        match self {
+            Self::Auto => auto.limit(),
+            Self::Manual(limit) => limit,
+        }
+    }
+
+    fn stored_value(self) -> String {
+        match self {
+            Self::Auto => "auto".to_owned(),
+            Self::Manual(limit) => limit.get().to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -467,7 +548,7 @@ pub struct SidecarRecord<'a> {
 }
 
 impl Store {
-    pub fn open(path: &Path) -> StoreResult<Self> {
+    pub fn open(path: &Path, auto_limit: AutoWorkerLimit) -> StoreResult<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -475,17 +556,24 @@ impl Store {
              PRAGMA foreign_keys = ON;
              PRAGMA synchronous = FULL;",
         )?;
-        Self::initialize(conn)
+        Self::initialize(conn, auto_limit)
+    }
+
+    /// Tests get a fixed automatic limit of 2 so they do not depend on the
+    /// machine running them.
+    #[cfg(test)]
+    pub fn open_in_memory() -> StoreResult<Self> {
+        Self::open_in_memory_with(TEST_AUTO_LIMIT)
     }
 
     #[cfg(test)]
-    pub fn open_in_memory() -> StoreResult<Self> {
+    pub fn open_in_memory_with(auto_limit: AutoWorkerLimit) -> StoreResult<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        Self::initialize(conn)
+        Self::initialize(conn, auto_limit)
     }
 
-    fn initialize(conn: Connection) -> StoreResult<Self> {
+    fn initialize(conn: Connection, auto_limit: AutoWorkerLimit) -> StoreResult<Self> {
         conn.execute_batch(SCHEMA)?;
         // Replaced by inbox_open_dedupe_per_attempt: a dedupe key is scoped to
         // one attempt, so two workers may use the same key at once.
@@ -573,9 +661,33 @@ impl Store {
             [now_secs()],
         )?;
         conn.execute(
-            "INSERT OR IGNORE INTO settings(key, value) VALUES ('worker_limit', '2'), ('paused', '0')",
+            "INSERT OR IGNORE INTO settings(key, value) VALUES ('worker_limit', 'auto'), ('paused', '0')",
             [],
         )?;
+        // One-time move to the automatic limit. Databases created before it
+        // existed hold '2', the old fixed default. Keep '2' only when the
+        // event log shows someone set the limit by hand.
+        let auto_migrated: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key='worker_limit_auto_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if auto_migrated.is_none() {
+            conn.execute(
+                "UPDATE settings SET value='auto'
+                 WHERE key='worker_limit' AND value='2' AND NOT EXISTS (
+                   SELECT 1 FROM events WHERE event_type='setting_changed'
+                     AND json_extract(payload_json, '$.key')='worker_limit'
+                 )",
+                [],
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES ('worker_limit_auto_v1', '1')",
+                [],
+            )?;
+        }
         conn.execute(
             "INSERT OR IGNORE INTO settings(key, value) VALUES ('daemon_id', ?1)",
             [format!("daemon_{}", random_hex(16))],
@@ -617,7 +729,7 @@ impl Store {
                 [],
             )?;
         }
-        Ok(Store { conn })
+        Ok(Store { conn, auto_limit })
     }
 
     fn event(tx: &rusqlite::Transaction, kind: &str, payload: &Value) -> StoreResult<()> {
@@ -701,16 +813,17 @@ impl Store {
         self.set_detail_config(&DetailConfig::default())
     }
 
-    pub fn worker_limit(&self) -> WorkerLimit {
-        self.setting("worker_limit")
-            .ok()
-            .flatten()
-            .and_then(|v| WorkerLimit::parse(&v).ok())
-            .unwrap_or_default()
+    pub fn worker_limit_setting(&self) -> WorkerLimitSetting {
+        let stored = self.setting("worker_limit").ok().flatten();
+        WorkerLimitSetting::parse(stored.as_deref())
     }
 
-    pub fn set_worker_limit(&mut self, limit: WorkerLimit) -> StoreResult<()> {
-        self.set_setting("worker_limit", &limit.get().to_string())
+    pub fn worker_limit(&self) -> WorkerLimit {
+        self.worker_limit_setting().effective(self.auto_limit)
+    }
+
+    pub fn set_worker_limit(&mut self, setting: WorkerLimitSetting) -> StoreResult<()> {
+        self.set_setting("worker_limit", &setting.stored_value())
     }
 
     pub fn set_paused(&mut self, paused: bool) -> StoreResult<()> {
@@ -925,15 +1038,15 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
-        let worker_limit = tx
+        let stored_limit = tx
             .query_row(
                 "SELECT value FROM settings WHERE key='worker_limit'",
                 [],
                 |r| r.get::<_, String>(0),
             )
-            .optional()?
-            .and_then(|v| WorkerLimit::parse(&v).ok())
-            .unwrap_or_default();
+            .optional()?;
+        let worker_limit =
+            WorkerLimitSetting::parse(stored_limit.as_deref()).effective(self.auto_limit);
         let reserved: i64 = tx.query_row(
             "SELECT COUNT(*) FROM attempts WHERE slot_released_at IS NULL",
             [],
@@ -3326,6 +3439,12 @@ impl Store {
             "tasks": tasks,
             "inbox": inbox,
             "worker_limit": self.worker_limit().get(),
+            "worker_limit_is_auto": self.worker_limit_setting() == WorkerLimitSetting::Auto,
+            "worker_limit_auto_basis": {
+                "limit": self.auto_limit.limit().get(),
+                "memory_gib": self.auto_limit.memory_gib,
+                "cpus": self.auto_limit.cpus,
+            },
             "paused": self.paused(),
             "reserved_slots": self.reserved_slots()?,
             "unknown_attempts": self.unknown_attempts()?,
@@ -3432,7 +3551,8 @@ mod tests {
     #[test]
     fn slot_limit_includes_preparing_attempts() {
         let mut s = Store::open_in_memory().unwrap();
-        s.set_worker_limit(WorkerLimit::new(2).unwrap()).unwrap();
+        s.set_worker_limit(WorkerLimitSetting::Manual(WorkerLimit::new(2).unwrap()))
+            .unwrap();
         for i in 0..4 {
             enqueue(&mut s, &format!("t{i}"));
         }
@@ -3455,7 +3575,8 @@ mod tests {
     #[test]
     fn priority_then_fifo_dispatch() {
         let mut s = Store::open_in_memory().unwrap();
-        s.set_worker_limit(WorkerLimit::new(1).unwrap()).unwrap();
+        s.set_worker_limit(WorkerLimitSetting::Manual(WorkerLimit::new(1).unwrap()))
+            .unwrap();
         enqueue(&mut s, "low");
         s.enqueue("high", "b", None, 10, None, None).unwrap();
         let claim = s.claim_next().unwrap().unwrap();
@@ -3537,7 +3658,8 @@ mod tests {
     #[test]
     fn exit_without_report_fails_task_and_releases_slot() {
         let mut s = Store::open_in_memory().unwrap();
-        s.set_worker_limit(WorkerLimit::new(1).unwrap()).unwrap();
+        s.set_worker_limit(WorkerLimitSetting::Manual(WorkerLimit::new(1).unwrap()))
+            .unwrap();
         let t = enqueue(&mut s, "t");
         let claim = s.claim_next().unwrap().unwrap();
         s.confirm_spawn(&claim.operation_id, &claim.attempt_id, "123", None, None)
@@ -3573,7 +3695,8 @@ mod tests {
     #[test]
     fn follow_up_waits_until_previous_attempt_releases_its_slot() {
         let mut s = Store::open_in_memory().unwrap();
-        s.set_worker_limit(WorkerLimit::new(4).unwrap()).unwrap();
+        s.set_worker_limit(WorkerLimitSetting::Manual(WorkerLimit::new(4).unwrap()))
+            .unwrap();
         let first = enqueue(&mut s, "first");
         let claim = s.claim_next().unwrap().unwrap();
         s.report_result(
@@ -3614,7 +3737,8 @@ mod tests {
     #[test]
     fn dedupe_key_is_scoped_to_the_attempt() {
         let mut s = Store::open_in_memory().unwrap();
-        s.set_worker_limit(WorkerLimit::new(2).unwrap()).unwrap();
+        s.set_worker_limit(WorkerLimitSetting::Manual(WorkerLimit::new(2).unwrap()))
+            .unwrap();
         enqueue(&mut s, "a");
         enqueue(&mut s, "b");
         let first = s.claim_next().unwrap().unwrap();
@@ -3667,7 +3791,7 @@ mod tests {
              WHERE dedupe_key IS NOT NULL AND status = 'open';",
         )
         .unwrap();
-        let s = Store::initialize(conn).unwrap();
+        let s = Store::initialize(conn, TEST_AUTO_LIMIT).unwrap();
         let left: i64 = s
             .conn
             .query_row(
@@ -4000,7 +4124,7 @@ mod tests {
             random_hex(4)
         ));
         {
-            let mut s = Store::open(&path).unwrap();
+            let mut s = Store::open(&path, TEST_AUTO_LIMIT).unwrap();
             s.submit_manager_message("running", Some("op_running_123"), "local")
                 .unwrap();
             s.submit_manager_message("queued", Some("op_queued_123"), "build")
@@ -4010,7 +4134,7 @@ mod tests {
                 "running"
             );
         }
-        let mut s = Store::open(&path).unwrap();
+        let mut s = Store::open(&path, TEST_AUTO_LIMIT).unwrap();
         assert_eq!(
             s.operation_status("op_running_123").unwrap()["turn_state"],
             "unknown"
@@ -4075,5 +4199,123 @@ mod tests {
         );
         assert!(s.attempt_context("../etc/passwd").is_err());
         assert!(s.attempt_context("attempt_missing").is_err());
+    }
+
+    fn reopen(s: Store, auto_limit: AutoWorkerLimit) -> Store {
+        let Store { conn, .. } = s;
+        Store::initialize(conn, auto_limit).unwrap()
+    }
+
+    /// Makes the database look like one created before the automatic
+    /// limit existed.
+    fn as_pre_auto_db(s: &Store) {
+        s.conn
+            .execute_batch(
+                "UPDATE settings SET value='2' WHERE key='worker_limit';
+                 DELETE FROM settings WHERE key='worker_limit_auto_v1';
+                 DELETE FROM events WHERE event_type='setting_changed';
+                 -- A real daemon records host_limits on every start.
+                 INSERT INTO events(event_type, payload_json, created_at)
+                 VALUES ('setting_changed', '{\"key\":\"host_limits\",\"value\":\"{}\"}', 0);",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn new_store_uses_automatic_worker_limit() {
+        let mut s = Store::open_in_memory_with(AutoWorkerLimit {
+            memory_gib: Some(16),
+            cpus: 12,
+        })
+        .unwrap();
+        let snap = s.snapshot().unwrap();
+        assert_eq!(snap["worker_limit"], 4);
+        assert_eq!(snap["worker_limit_is_auto"], true);
+        assert_eq!(
+            snap["worker_limit_auto_basis"],
+            json!({"limit": 4, "memory_gib": 16, "cpus": 12})
+        );
+        for i in 0..5 {
+            enqueue(&mut s, &format!("t{i}"));
+        }
+        for _ in 0..4 {
+            assert!(s.claim_next().unwrap().is_some());
+        }
+        assert!(s.claim_next().unwrap().is_none());
+    }
+
+    #[test]
+    fn manual_worker_limit_wins_until_set_back_to_auto() {
+        let mut s = Store::open_in_memory_with(AutoWorkerLimit {
+            memory_gib: Some(16),
+            cpus: 16,
+        })
+        .unwrap();
+        s.set_worker_limit(WorkerLimitSetting::Manual(WorkerLimit::new(3).unwrap()))
+            .unwrap();
+        assert_ne!(s.worker_limit_setting(), WorkerLimitSetting::Auto);
+        assert_eq!(s.worker_limit().get(), 3);
+        s.set_worker_limit(WorkerLimitSetting::Auto).unwrap();
+        assert_eq!(s.worker_limit_setting(), WorkerLimitSetting::Auto);
+        assert_eq!(s.worker_limit().get(), 4);
+    }
+
+    #[test]
+    fn old_default_moves_to_auto_once() {
+        let auto = AutoWorkerLimit {
+            memory_gib: Some(32),
+            cpus: 16,
+        };
+        let s = Store::open_in_memory_with(auto).unwrap();
+        as_pre_auto_db(&s);
+        let mut s = reopen(s, auto);
+        assert_eq!(s.worker_limit_setting(), WorkerLimitSetting::Auto);
+        assert_eq!(s.worker_limit().get(), 8);
+        // A 2 chosen after the move is kept on the next start.
+        s.set_worker_limit(WorkerLimitSetting::Manual(WorkerLimit::new(2).unwrap()))
+            .unwrap();
+        s.conn
+            .execute("DELETE FROM events WHERE event_type='setting_changed'", [])
+            .unwrap();
+        let s = reopen(s, auto);
+        assert_eq!(s.worker_limit().get(), 2);
+    }
+
+    #[test]
+    fn hand_set_two_is_not_migrated() {
+        let auto = AutoWorkerLimit {
+            memory_gib: Some(32),
+            cpus: 16,
+        };
+        let mut s = Store::open_in_memory_with(auto).unwrap();
+        as_pre_auto_db(&s);
+        s.set_worker_limit(WorkerLimitSetting::Manual(WorkerLimit::new(2).unwrap()))
+            .unwrap();
+        let s = reopen(s, auto);
+        assert_ne!(s.worker_limit_setting(), WorkerLimitSetting::Auto);
+        assert_eq!(s.worker_limit().get(), 2);
+    }
+
+    #[test]
+    fn hand_set_value_other_than_two_is_kept() {
+        let auto = AutoWorkerLimit {
+            memory_gib: Some(32),
+            cpus: 16,
+        };
+        let s = Store::open_in_memory_with(auto).unwrap();
+        as_pre_auto_db(&s);
+        s.conn
+            .execute("UPDATE settings SET value='5' WHERE key='worker_limit'", [])
+            .unwrap();
+        let s = reopen(s, auto);
+        assert_eq!(s.worker_limit().get(), 5);
+    }
+
+    #[test]
+    fn mem_total_is_rounded_up_to_whole_gib() {
+        let gib = |kib: u64| mem_total_gib(&format!("MemFree: 1 kB\nMemTotal: {kib} kB\n"));
+        assert_eq!(gib(16_165_856), Some(16));
+        assert_eq!(gib(16 * 1024 * 1024), Some(16));
+        assert_eq!(mem_total_gib("MemFree: 1 kB\n"), None);
     }
 }

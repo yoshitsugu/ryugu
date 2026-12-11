@@ -104,6 +104,23 @@ impl WorkerLimit {
     pub const fn get(self) -> u32 {
         self.0
     }
+
+    /// Limit used when the user has not chosen one.
+    ///
+    /// Reserves 4 GiB for the OS, desktop, daemon and GUI, then allows one
+    /// worker per 3 GiB, which is the estimated peak of a cargo build or
+    /// test run in a worker's worktree (not measured). The result stays
+    /// within 2..=8: above 8, permission prompts pile up faster than a
+    /// person can answer them and API usage grows with every worker. It
+    /// does not exceed the logical CPU count unless that would go below 2.
+    /// Without a memory reading the old fixed default is used.
+    pub fn auto(memory_gib: Option<u64>, cpus: u32) -> Self {
+        let Some(gib) = memory_gib else {
+            return Self::DEFAULT;
+        };
+        let by_memory = u32::try_from(gib.saturating_sub(4) / 3).unwrap_or(u32::MAX);
+        Self(by_memory.min(8).min(cpus).max(2))
+    }
 }
 
 impl Default for WorkerLimit {
@@ -522,6 +539,19 @@ mod tests {
         assert!(TaskTitle::parse("  ").is_err());
         assert!(DailyTime::parse("24:00").is_err());
         assert_eq!(DailyTime::parse("09:05").unwrap().to_string(), "09:05");
+    }
+
+    #[test]
+    fn auto_worker_limit_follows_memory_within_bounds() {
+        let auto = |gib, cpus| WorkerLimit::auto(Some(gib), cpus).get();
+        assert_eq!(auto(8, 16), 2);
+        assert_eq!(auto(16, 16), 4);
+        assert_eq!(auto(24, 16), 6);
+        assert_eq!(auto(32, 16), 8);
+        assert_eq!(auto(32, 4), 4, "not above the CPU count");
+        assert_eq!(auto(32, 1), 2, "never below the old default");
+        assert_eq!(auto(2, 16), 2);
+        assert_eq!(WorkerLimit::auto(None, 16), WorkerLimit::DEFAULT);
     }
 
     #[test]

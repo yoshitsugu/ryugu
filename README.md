@@ -42,8 +42,12 @@ Send a request from the GUI, or use the CLI:
 ```bash
 ./target/debug/ryugu-cli chat --text "Add tests for authentication"
 ./target/debug/ryugu-cli status
-./target/debug/ryugu-cli limit --n 2
 ```
+
+By default the worker limit follows this machine's memory: one worker per
+3 GiB after reserving 4 GiB, at most 8 and at most the CPU count, but never
+below 2. To choose a number yourself, run `ryugu-cli limit --n 4`;
+`ryugu-cli limit --n auto` returns to the automatic value.
 
 ## How it works
 

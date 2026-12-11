@@ -9,7 +9,8 @@ then pass around values that cannot represent invalid combinations.
 Constructors enforce the invariant; callers do not repeat range
 checks:
 
-- `WorkerLimit`: 1..=64.
+- `WorkerLimit`: 1..=64. `WorkerLimit::auto` derives the default from
+  memory and CPU count (2..=8).
 - `Priority`: -100..=100.
 - `TaskTitle`: non-empty, at most 200 characters.
 - `TaskBrief`: at most 20,000 characters.

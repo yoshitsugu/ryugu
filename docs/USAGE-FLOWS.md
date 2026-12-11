@@ -161,9 +161,12 @@ popover to stop the block.
 - Use ⇲ at the upper right of the UI to choose a host (local or a configured
   remote host) and adopt an existing Rex session as a worker. From the CLI,
   use `ryugu-cli rex-sessions` and `ryugu-cli adopt --session LABEL`.
-- For remote placement, ask the manager to "Do it on the build host" or run
-  `ryugu-cli enqueue --host build ...`. The `repo_path` is a path on that
-  host.
+- For remote placement, choose the host in the selector beside the manager
+  input before sending the request. The selection is sent as structured
+  data and is authoritative for new workers; follow-ups stay on their
+  existing worker's host. From the CLI, use `ryugu-cli chat --host build
+  --text ...` or `ryugu-cli enqueue --host build ...`. The `repo_path` is a
+  path on that host.
 - To continue on another device, use `⋮` at the right end of the worker row
   and choose Handoff, or use 📱 at the upper right of the UI, to check the
   host and session label. Open that session in the Rex client. From the CLI,

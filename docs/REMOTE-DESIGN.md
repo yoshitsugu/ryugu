@@ -10,7 +10,10 @@ to other machines, so a host without `allowed_roots` accepts no
 `repo_path`. Follow-up tasks are checked against their worker's host.
 
 Placement is per worker (`workers.host`); follow-ups stay on the host.
-Enqueue via manager natural language, CLI `--host`, or the IPC `host`
+The GUI placement selector beside the manager input sends
+`placement_host` as structured data with each manager message; the daemon
+forces it for new workers and ignores it for follow-ups. Enqueue is also
+available via CLI `--host` or the IPC `host`
 field. Host worker limits apply in addition to the global limit.
 
 The daemon uses SSH (BatchMode) to prepare the remote worktree/workspace

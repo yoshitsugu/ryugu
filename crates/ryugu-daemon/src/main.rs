@@ -1494,9 +1494,24 @@ fn handle_method(
             require(role, &[Role::Operator])?;
             let body = param_str(params, "body")?;
             let operation_id = params.get("operation_id").and_then(|v| v.as_str());
+            let placement_host = params
+                .get("placement_host")
+                .and_then(|v| v.as_str())
+                .unwrap_or("local");
+            if !daemon
+                .cfg
+                .rex_hosts
+                .iter()
+                .any(|h| h.name == placement_host)
+            {
+                return Err((
+                    "invalid_argument",
+                    format!("unknown placement host {placement_host}"),
+                ));
+            }
             let mut store = daemon.lock_store();
             store
-                .submit_manager_message(body, operation_id)
+                .submit_manager_message(body, operation_id, placement_host)
                 .map_err(store_err)
         }
         "operation_status" => {
@@ -2181,6 +2196,19 @@ fn enqueue_task(daemon: &Daemon, f: &EnqueueFields) -> MethodResult {
 // The default command is the bundled simulated reception; a real
 // agent (e.g. a Claude Code wrapper) only has to speak this contract.
 
+/// The GUI/CLI placement selector is authoritative for new workers.
+/// Follow-ups stay on their existing worker's host, so the selector is
+/// ignored when the manager targets an existing worker/task.
+fn manager_enqueue_host<'a>(action: &'a Value, placement_host: &'a str) -> Option<&'a str> {
+    if action["worker_id"].as_str().is_some()
+        || action["continuation_of_task_id"].as_str().is_some()
+    {
+        action["host"].as_str()
+    } else {
+        Some(placement_host)
+    }
+}
+
 fn manager_loop(daemon: &Daemon) {
     loop {
         let turn = {
@@ -2241,7 +2269,9 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                 "message_id": turn.message_id,
                 "body": turn.body,
                 "operation_id": turn.operation_id,
+                "placement_host": turn.placement_host,
             },
+            "placement_host": turn.placement_host,
             "messages": store
                 .reception_history_until(turn.message_id, 50)
                 .map_err(|e| e.to_string())?,
@@ -2330,7 +2360,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                         title,
                         brief: action["brief"].as_str().unwrap_or(""),
                         repo_path: action["repo_path"].as_str(),
-                        host: action["host"].as_str(),
+                        host: manager_enqueue_host(&action, &turn.placement_host),
                         priority: 0,
                         idempotency_key: Some(&action_key),
                         origin_request_id: None,
@@ -3231,6 +3261,22 @@ mod tests {
         assert!(!mutex.is_poisoned());
         *lock_unpoisoned(&mutex, "test") += 1;
         assert_eq!(*mutex.lock().unwrap(), 42);
+    }
+
+    #[test]
+    fn placement_selector_forces_new_worker_host_only() {
+        assert_eq!(
+            manager_enqueue_host(&json!({"host": "other"}), "build"),
+            Some("build")
+        );
+        assert_eq!(
+            manager_enqueue_host(&json!({"worker_id": "worker_1", "host": "build"}), "local"),
+            Some("build")
+        );
+        assert_eq!(
+            manager_enqueue_host(&json!({"continuation_of_task_id": "task_1"}), "build"),
+            None
+        );
     }
 
     #[test]

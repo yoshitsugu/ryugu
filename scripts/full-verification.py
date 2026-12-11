@@ -314,6 +314,14 @@ if "You are the Ryugu manager agent" in prompt:
                 if block.get("kind") == "sidecar":
                     block_id = block["block_id"]
         actions = [{"type": "sidecar_op", "op": "close", "block_id": block_id}]
+    elif "mock placement selector" in body:
+        actions = [{
+            "type": "enqueue",
+            "title": "placement selector task",
+            "brief": "placement selector task",
+            "worker_name": "placement-check",
+            "host": "build",
+        }]
     elif "mock arbitrary worker command" in body:
         actions = [{
             "type": "enqueue",
@@ -579,6 +587,20 @@ def main() -> int:
                 for b in w["blocks"]
             ),
         )
+        h.cli("chat", "--host", "local", "--text", "mock placement selector")
+        check(
+            "manager placement selector overrides action host",
+            any(
+                w["title"] == "placement-check" and w["host"] == "local"
+                for w in h.snapshot()["workers"]
+            ),
+        )
+        placement_task = next(
+            t["task_id"]
+            for t in h.snapshot()["tasks"]
+            if t["title"] == "placement selector task"
+        )
+        h.complete_mock_worker(placement_task)
         task_count = len(h.snapshot()["tasks"])
         h.cli("chat", "--text", "mock arbitrary worker command")
         check(

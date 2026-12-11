@@ -2710,8 +2710,9 @@ impl Store {
                     "latest_task_status": r.get::<_, Option<String>>(14)?,
                     "queued": r.get::<_, i64>(15)?,
                     "agent_state": r.get::<_, Option<String>>(16)?,
-                    // An archived result can no longer be opened, so it
-                    // cannot stay unseen either.
+                    // The detail pane shows only unarchived tasks, so an
+                    // archived result could never be marked; it counts as
+                    // seen instead.
                     "latest_task_seen": r.get::<_, Option<i64>>(17)?.is_some_and(|v| v != 0),
                 }))
             })?
@@ -3260,7 +3261,9 @@ impl Store {
     /// Records that the operator has looked at `task_id` as of `revision`.
     /// A later status change bumps the task revision, so the task reads as
     /// unseen again. The task's `updated_at` and `revision` are left alone:
-    /// looking at a result is not a change to the task.
+    /// looking at a result is not a change to the task. Unlike other
+    /// mutations it records no event: the GUI marks results as the operator
+    /// reads them, and the audit log would fill with reads.
     pub fn mark_task_seen(&mut self, task_id: &str, revision: i64) -> StoreResult<()> {
         let current: Option<i64> = self
             .conn
@@ -3341,6 +3344,8 @@ impl Store {
                     "created_at": r.get::<_, i64>(9)?,
                     "updated_at": r.get::<_, i64>(10)?,
                     "worker_id": r.get::<_, Option<String>>(18)?,
+                    // Meaningful only for done and failed tasks; a task without
+                    // a result has never been seen.
                     "seen": r.get::<_, i64>(19)? != 0,
                     "attempt": match r.get::<_, Option<String>>(11)? {
                         Some(id) => json!({

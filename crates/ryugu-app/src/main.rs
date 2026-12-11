@@ -598,6 +598,8 @@ fn start_connection(ui: &Rc<Ui>) {
     *ui.snapshot_inflight.borrow_mut() = false;
     // The cleared callbacks would have released these.
     ui.state.borrow_mut().seen_inflight.clear();
+    // The notification watch is kept: reconnecting to the same daemon
+    // notifies what changed while it was out of reach.
     *ui.connection.borrow_mut() = None;
     set_connection_state(ui, ConnectionState::Connecting, None);
     let profile = ui.profile.borrow().clone();
@@ -1029,6 +1031,11 @@ fn build_ui(app: &adw::Application) {
                 return;
             }
             let id = row.map(|r| r.widget_name().to_string());
+            if id.is_some() {
+                // A selected inbox item would keep the detail pane, so the
+                // clicked worker would neither show nor become seen.
+                ui2.inbox_list.unselect_all();
+            }
             let latest = id.as_ref().and_then(|wid| {
                 ui2.state.borrow().snapshot["workers"]
                     .as_array()
@@ -1059,6 +1066,9 @@ fn build_ui(app: &adw::Application) {
                 return;
             }
             let task_id = row.map(|r| r.widget_name().to_string());
+            if task_id.is_some() {
+                ui2.inbox_list.unselect_all();
+            }
             let worker_id = task_id.as_ref().and_then(|tid| {
                 let st = ui2.state.borrow();
                 let tasks = if st.show_archive {
@@ -1463,6 +1473,9 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
                     rebuild_inbox(&ui2, &snap);
                 }
                 update_terminal_tabs(&ui2);
+                // Sends a mark again after one was lost; nothing changes in
+                // the snapshot until it arrives.
+                mark_selected_seen(&ui2);
                 return;
             }
             st.last_json = text;
@@ -1513,7 +1526,7 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
         set_status(
             &ui2,
             &format!(
-                "workers {}/{} reserved{needs_you_text}{unseen_text}{busy}{unknown_text}",
+                "workers {}/{} reserved{busy}{unknown_text}{needs_you_text}{unseen_text}",
                 snap["reserved_slots"], snap["worker_limit"]
             ),
         );

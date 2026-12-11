@@ -3638,6 +3638,14 @@ mod tests {
         assert_eq!(a1["request_id"], a2["request_id"]);
         let b1 = ask(&mut s, &second);
         assert_ne!(a1["request_id"], b1["request_id"]);
+        // Reception questions have no attempt and still share one key space.
+        let r1 = s
+            .ask_human(None, None, "reception_question", &payload, Some("k"))
+            .unwrap();
+        let r2 = s
+            .ask_human(None, None, "reception_question", &payload, Some("k"))
+            .unwrap();
+        assert_eq!(r1["request_id"], r2["request_id"]);
     }
 
     #[test]
@@ -3675,16 +3683,21 @@ mod tests {
     fn next_daily_keeps_hhmm_after_a_dst_gap() {
         // TZ is process-wide, so the check runs in a child test process.
         if std::env::var_os("RYUGU_TEST_TZ_CHILD").is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "store::tests::next_daily_keeps_hhmm_after_a_dst_gap",
                 ])
                 .env("TZ", "America/New_York")
                 .env("RYUGU_TEST_TZ_CHILD", "1")
-                .status()
+                .output()
                 .unwrap();
-            assert!(status.success());
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            // A renamed test would make the child run nothing and still pass.
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
             return;
         }
         // 2026-03-08 12:00 EDT; 02:30 did not exist that day.

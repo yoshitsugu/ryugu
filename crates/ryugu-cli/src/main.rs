@@ -77,8 +77,12 @@ fn main() {
 fn usage() {
     eprintln!(
         "usage: ryugu-cli <command> [options]\n\
-         operator: [--profile NAME] chat --text TEXT [--host HOST] [--operation-id ID] | chat-log\n\
+         operator: [--profile NAME]; after the command, --space NAME (or RYUGU_SPACE) picks the space,\n\
+         \x20         or the default space when none is given\n\
+         \x20         chat --text TEXT [--host HOST] [--operation-id ID] | chat-log\n\
          \x20         enqueue --title T --brief B [--repo PATH] [--host H] [--priority N] [--worker ID] [--worker-name NAME] [--continuation-of TASK] [--idempotency-key K]\n\
+         \x20         spaces | space-add --name N [--icon I] [--color C] [--repo PATH] [--host H] [--instructions TEXT]\n\
+         \x20         space-set --space N [--name N] [--icon I] [--color C] [--repo PATH|\"\"] [--host H] [--instructions TEXT]\n\
          \x20         detail-config [--sections summary,result,brief | --reset]\n\
          \x20         status | inbox | events [--since N]\n\
          \x20         answer --request ID --revision N (--decision allow|deny | --text TEXT)\n\
@@ -138,8 +142,8 @@ fn op(method: &str, params: &Value) -> Result<Value, String> {
     let timeout = match method {
         "worker_diff" | "list_rex_sessions" | "start_sidecar" => Duration::from_secs(20),
         // A remote repo_path is resolved over SSH (up to 30s) before the
-        // daemon talks to Rex.
-        "enqueue" => Duration::from_secs(40),
+        // daemon answers.
+        "enqueue" | "create_space" | "update_space" => Duration::from_secs(40),
         "adopt_rex_session" => Duration::from_secs(60),
         _ => Duration::from_secs(10),
     };
@@ -164,6 +168,68 @@ fn worker(method: &str, mut params: Value) -> Result<Value, String> {
         Duration::from_secs(10)
     };
     call_endpoint(&endpoint, "worker", method, &params, timeout).map_err(|e| e.to_string())
+}
+
+/// The space a command works in: `--space`, else `RYUGU_SPACE`. `None`
+/// leaves the choice to the daemon, which uses the default space.
+fn space_opt(opts: &HashMap<String, String>) -> Option<String> {
+    opts.get("space")
+        .cloned()
+        .or_else(|| std::env::var("RYUGU_SPACE").ok())
+        .filter(|space| !space.is_empty())
+}
+
+/// `params` with the command's space added, when one was named.
+fn in_space(opts: &HashMap<String, String>, mut params: Value) -> Value {
+    if let Some(space) = space_opt(opts) {
+        params["space"] = json!(space);
+    }
+    params
+}
+
+/// Fields of `space-add` and `space-set`, as the daemon names them.
+fn space_fields(opts: &HashMap<String, String>, params: &mut Value) {
+    for (opt, field) in [
+        ("name", "name"),
+        ("icon", "icon"),
+        ("color", "color"),
+        ("repo", "default_repo_path"),
+        ("host", "default_host"),
+        ("instructions", "instructions"),
+    ] {
+        if let Some(value) = opts.get(opt) {
+            params[field] = json!(value);
+        }
+    }
+}
+
+fn print_space(space: &Value) {
+    let mut marks = Vec::new();
+    if let Some(n) = space["needs_you"].as_u64().filter(|n| *n > 0) {
+        marks.push(format!("{n} need you"));
+    }
+    if let Some(n) = space["unseen"].as_u64().filter(|n| *n > 0) {
+        marks.push(format!("{n} unseen"));
+    }
+    if space["unread"] == true {
+        marks.push("unread reply".to_owned());
+    }
+    if let Some(n) = space["running"].as_u64().filter(|n| *n > 0) {
+        marks.push(format!("{n} running"));
+    }
+    println!(
+        "{} {} [{}] host={} repo={}{}",
+        space["icon"].as_str().unwrap_or(""),
+        space["name"].as_str().unwrap_or(""),
+        space["color"].as_str().unwrap_or(""),
+        space["default_host"].as_str().unwrap_or("local"),
+        space["default_repo_path"].as_str().unwrap_or("-"),
+        if marks.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", marks.join(", "))
+        }
+    );
 }
 
 fn need<'a>(opts: &'a HashMap<String, String>, key: &str) -> Result<&'a str, String> {
@@ -200,7 +266,7 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             if let Some(k) = opts.get("idempotency-key") {
                 params["idempotency_key"] = json!(k);
             }
-            let r = op("enqueue", &params)?;
+            let r = op("enqueue", &in_space(opts, params))?;
             println!("{}", r["task_id"].as_str().unwrap_or("?"));
             if r["deduplicated"] == true {
                 eprintln!("(deduplicated: existing task returned)");
@@ -275,7 +341,7 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             if let Some(repo) = opts.get("repo") {
                 params["repo_path"] = json!(repo);
             }
-            let v = op("adopt_rex_session", &params)?;
+            let v = op("adopt_rex_session", &in_space(opts, params))?;
             println!("{}", v["worker_id"].as_str().unwrap_or("?"));
             Ok(())
         }
@@ -361,13 +427,36 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             Ok(())
         }
         "status" => {
-            let snap = op("snapshot", &json!({}))?;
+            let snap = op("snapshot", &in_space(opts, json!({})))?;
             print_snapshot(&snap, true);
             Ok(())
         }
         "inbox" => {
-            let snap = op("snapshot", &json!({}))?;
+            let snap = op("snapshot", &in_space(opts, json!({})))?;
+            print_space_line(&snap);
             print_inbox(&snap);
+            Ok(())
+        }
+        "spaces" => {
+            let spaces = op("list_spaces", &json!({}))?;
+            for space in spaces.as_array().cloned().unwrap_or_default() {
+                print_space(&space);
+            }
+            Ok(())
+        }
+        "space-add" => {
+            need(opts, "name")?;
+            let mut params = json!({});
+            space_fields(opts, &mut params);
+            let space = op("create_space", &params)?;
+            print_space(&space);
+            Ok(())
+        }
+        "space-set" => {
+            let mut params = json!({"space": need(opts, "space")?});
+            space_fields(opts, &mut params);
+            let space = op("update_space", &params)?;
+            print_space(&space);
             Ok(())
         }
         "events" => {
@@ -539,12 +628,12 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             } else {
                 return Err("schedule needs --every-secs N or --daily HH:MM".into());
             }
-            let v = op("create_schedule", &params)?;
+            let v = op("create_schedule", &in_space(opts, params))?;
             println!("{}", v["schedule_id"].as_str().unwrap_or(""));
             Ok(())
         }
         "schedules" => {
-            let v = op("list_schedules", &json!({}))?;
+            let v = op("list_schedules", &in_space(opts, json!({})))?;
             for sc in v.as_array().cloned().unwrap_or_default() {
                 let when = if sc["kind"] == "daily" {
                     format!("daily {}", sc["daily_hhmm"].as_str().unwrap_or(""))
@@ -583,31 +672,34 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
                 .get("operation-id")
                 .cloned()
                 .unwrap_or_else(new_operation_id);
-            let sent = op(
-                "reception_send",
-                &json!({
-                    "body": need(opts, "text")?,
-                    "operation_id": operation_id,
-                    "placement_host": opts.get("host").map_or("local", String::as_str),
-                }),
-            )?;
+            let mut params = json!({
+                "body": need(opts, "text")?,
+                "operation_id": operation_id,
+            });
+            // Without --host the daemon places new workers on the space's
+            // default host.
+            if let Some(host) = opts.get("host") {
+                params["placement_host"] = json!(host);
+            }
+            let sent = op("reception_send", &in_space(opts, params))?;
             let after = sent["id"].as_i64().unwrap_or(0);
             // Wait for the reception agent to finish this turn.
             for _ in 0..150 {
-                let snap = op("snapshot", &json!({}))?;
+                let snap = op("snapshot", &in_space(opts, json!({})))?;
                 let new: Vec<&Value> = snap["reception_messages"].as_array().map_or_default(|a| {
                     a.iter()
                         .filter(|m| m["id"].as_i64().unwrap_or(0) > after)
                         .collect()
                 });
                 if snap["reception_busy"] != true && !new.is_empty() {
-                    for m in new {
+                    for m in &new {
                         println!(
                             "{}: {}",
                             m["role"].as_str().unwrap_or(""),
                             m["body"].as_str().unwrap_or("")
                         );
                     }
+                    mark_read(opts, &snap, new.into_iter());
                     return Ok(());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(200));
@@ -615,18 +707,18 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             Err("reception agent did not reply in time".into())
         }
         "chat-log" => {
-            let snap = op("snapshot", &json!({}))?;
-            for m in snap["reception_messages"]
+            let snap = op("snapshot", &in_space(opts, json!({})))?;
+            let messages = snap["reception_messages"]
                 .as_array()
-                .cloned()
-                .unwrap_or_default()
-            {
+                .map_or_default(|a| a.iter().collect::<Vec<_>>());
+            for m in &messages {
                 println!(
                     "{}: {}",
                     m["role"].as_str().unwrap_or(""),
                     m["body"].as_str().unwrap_or("")
                 );
             }
+            mark_read(opts, &snap, messages.into_iter());
             Ok(())
         }
         "simulated-worker" => simulated_worker(),
@@ -667,7 +759,54 @@ fn auto_limit_note(snap: &Value) -> String {
     }
 }
 
+/// Marks the space's conversation as read up to the newest message that
+/// was printed, so `spaces` stops showing an unread reply.
+fn mark_read<'a>(
+    opts: &HashMap<String, String>,
+    snap: &Value,
+    printed: impl Iterator<Item = &'a Value>,
+) {
+    // A daemon from before spaces has no read mark.
+    if snap["space"].is_null() {
+        return;
+    }
+    if let Some(newest) = printed.filter_map(|m| m["id"].as_i64()).max() {
+        // The messages were printed; failing here would read as a failed
+        // send.
+        if let Err(e) = op(
+            "mark_space_read",
+            &in_space(opts, json!({"message_id": newest})),
+        ) {
+            eprintln!("ryugu-cli: could not mark the replies as read: {e}");
+        }
+    }
+}
+
 fn print_snapshot(snap: &Value, with_tasks: bool) {
+    print_space_line(snap);
+    print_snapshot_body(snap, with_tasks);
+}
+
+/// The space being shown, and how many items wait in the others.
+fn print_space_line(snap: &Value) {
+    // A daemon from before spaces sends neither field.
+    if let Some(name) = snap["space"]["name"].as_str() {
+        let elsewhere: u64 = snap["spaces"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|space| space["space_id"] != snap["space"]["space_id"])
+            .filter_map(|space| space["needs_you"].as_u64())
+            .sum();
+        if elsewhere > 0 {
+            println!("space: {name} ({elsewhere} need you in other spaces)");
+        } else {
+            println!("space: {name}");
+        }
+    }
+}
+
+fn print_snapshot_body(snap: &Value, with_tasks: bool) {
     println!(
         "workers: {}/{} reserved{}{}",
         snap["reserved_slots"],
@@ -1311,9 +1450,9 @@ fn claude_manager() -> Result<(), String> {
 fn manager_prompt(input: &str) -> String {
     format!(
         "{}{}{}",
-        "You are the Ryugu manager agent. Your responsibilities: manage\nworkers, queue, schedules and limits; keep work flowing; alert the\nuser when a worker is stuck, failing, or needs attention; and present\nstate within human cognitive limits (summarize, prioritize, never dump\nraw lists). Pace information: do not flood the user with text they\nhave not read; queue notices, deliver one decision at a time, and\nsummarize the rest briefly when they return. Keep each message to a\nfew chunks; show state instead of asking the user to recall it; give\na recommendation with at most a few alternatives; close open loops\nor leave a ready-to-resume note when switching topics. You have NO tools and must never do the work yourself;\ndelegate everything to workers via enqueue actions. Input JSON:\n",
+        "You are the Ryugu manager agent. Your responsibilities: manage\nworkers, queue, schedules and limits; keep work flowing; alert the\nuser when a worker is stuck, failing, or needs attention; and present\nstate within human cognitive limits (summarize, prioritize, never dump\nraw lists). Pace information: do not flood the user with text they\nhave not read; queue notices, deliver one decision at a time, and\nsummarize the rest briefly when they return. Keep each message to a\nfew chunks; show state instead of asking the user to recall it; give\na recommendation with at most a few alternatives; close open loops\nor leave a ready-to-resume note when switching topics. You have NO tools and must never do the work yourself;\ndelegate everything to workers via enqueue actions. You manage one space:\ninput.space names it and holds the user's standing instructions for\nit, which you follow. You see only this space's conversation, workers,\ntasks, schedules and inbox; never refer to or act on others. Worker\nslots are shared by every space: input.capacity says how many are\nused, not by what. pause, limit and detail_config change every space,\nso use them only when the user asks. Input JSON:\n",
         input,
-        "\n\nReply with ONLY JSON-lines actions, one per line:\n{\"type\":\"reply\",\"body\":\"...\"}\n{\"type\":\"enqueue\",\"title\":\"...\",\"brief\":\"...\",\"repo_path\":\"/abs/path\",\"host\":\"local\",\"worker_id\":\"worker_... (follow-ups only)\",\"continuation_of_task_id\":\"task_... (preferred for follow-ups)\",\"worker_cmd\":\"name from input.worker_cmds\",\"worker_name\":\"kebab-name\"}\n{\"type\":\"reset\",\"body\":\"...\"}\n{\"type\":\"task_op\",\"op\":\"cancel|hold|resume|retry|resolve_fail|resolve_requeue\",\"task_id\":\"...\"}\n{\"type\":\"schedule\",\"title\":\"...\",\"brief\":\"...\",\"kind\":\"daily\",\"daily_hhmm\":\"09:00\"}\n{\"type\":\"schedule\",\"title\":\"...\",\"brief\":\"...\",\"kind\":\"interval\",\"interval_secs\":3600}\n{\"type\":\"pause\",\"paused\":true}\n{\"type\":\"limit\",\"limit\":4}\n{\"type\":\"limit\",\"limit\":\"auto\"}\n{\"type\":\"schedule_op\",\"op\":\"disable|enable|delete\",\"schedule_id\":\"...\"}\n{\"type\":\"sidecar\",\"worker_id\":\"worker_...\",\"preset\":\"name from input.sidecar_presets\"}\n{\"type\":\"sidecar_op\",\"op\":\"close\",\"block_id\":\"block_...\"}\n{\"type\":\"adopt\",\"session\":\"existing-label\",\"name\":\"kebab-name\",\"host\":\"local\"}\n{\"type\":\"handoff\",\"worker_id\":\"worker_...\"}\n{\"type\":\"detail_config\",\"sections\":[\"summary\",\"result\",\"brief\"]}\n{\"type\":\"detail_config\",\"reset\":true}\n\nRules: for a genuinely new request, restate it and ask one clarifying\nround (repository, done criteria) before enqueue. Match the user's\nlanguage. Never enqueue without a clear done criterion. For task\noperations, use the task_id from the input tasks list. Continuity is\nthe default: references such as just now, earlier, that, same,\ncontinue, fix, show, result, code, or file usually mean\nthe most recent relevant task/worker, even when phrased as a new request. Inspect\ninput.workers[].recent_tasks and input.tasks before deciding. If the\nwork depends on an existing artifact, result, worktree, conversation,\nor worker context, you MUST enqueue with continuation_of_task_id set\nto that task (or worker_id for that worker); never create a new worker\nmerely because the follow-up has a new title. Do not ask a clarifying\nround for a follow-up whose target and done criterion are clear from\ncontext. Start a new worker only for an independent topic/repository,\nparallel work, or when the user explicitly asks for another/new worker.\nWhen reusing a worker, say which worker name will handle it. Set worker_cmd\nonly when the user asked for a specific worker tool/model for this\ntask, and only to a name listed in input.worker_cmds; otherwise omit it\nto use the configured default. Give each new\nworker a required worker_name: a short memorable lowercase kebab-case\nname of 2-3 simple words (e.g. auth-tests, csv-speedup). Never use the\ntask title as the worker name. Do not set worker_name on follow-ups. When the user refers to a\nworker by name, resolve it via input.workers titles to worker_id. Use detail_config only when the user asks to customize DETAIL display\nitems or their order. Choose only from input.detail_config.available_sections;\nsections is the complete ordered visible list. Use reset:true when the\nuser asks to restore defaults. Use a handoff action when the user wants\nto continue a worker session on another device. Use a sidecar action only when the user asks to run tests, logs, a dev server, or another long-lived command beside an existing worker; it runs in that worker's persistent Rex session and worktree. Choose\na preset from input.sidecar_presets; if none fits, tell the user to start\nthe command from the GUI sidecar menu or `ryugu-cli sidecar --command`. Only set repo_path when the user\nnamed a repository under one of input.allowed_roots (local tasks) or\nunder the chosen host's allowed_roots (remote tasks); otherwise omit\nrepo_path entirely (the task runs in a scratch workspace). input.placement_host is the user's structured new-worker placement\nselection and is authoritative: new workers run there even if the\nmessage text suggests another host. Follow-ups stay on the existing\nworker's host. repo_path refers to a path on the placement host and\nmust be under that host's allowed_roots (or input.allowed_roots for\nlocal). You may\nanswer inbox permission requests yourself ONLY when clearly low-risk\nand reversible (reading files, running tests/builds, creating files\ninside the task workspace). Never auto-allow destructive commands,\nnetwork access, credential use, pushes, or anything outside the\nworkspace; leave those for the user and say so briefly."
+        "\n\nReply with ONLY JSON-lines actions, one per line:\n{\"type\":\"reply\",\"body\":\"...\"}\n{\"type\":\"enqueue\",\"title\":\"...\",\"brief\":\"...\",\"repo_path\":\"/abs/path\",\"host\":\"local\",\"worker_id\":\"worker_... (follow-ups only)\",\"continuation_of_task_id\":\"task_... (preferred for follow-ups)\",\"worker_cmd\":\"name from input.worker_cmds\",\"worker_name\":\"kebab-name\"}\n{\"type\":\"reset\",\"body\":\"...\"}\n{\"type\":\"task_op\",\"op\":\"cancel|hold|resume|retry|resolve_fail|resolve_requeue\",\"task_id\":\"...\"}\n{\"type\":\"schedule\",\"title\":\"...\",\"brief\":\"...\",\"kind\":\"daily\",\"daily_hhmm\":\"09:00\"}\n{\"type\":\"schedule\",\"title\":\"...\",\"brief\":\"...\",\"kind\":\"interval\",\"interval_secs\":3600}\n{\"type\":\"pause\",\"paused\":true}\n{\"type\":\"limit\",\"limit\":4}\n{\"type\":\"limit\",\"limit\":\"auto\"}\n{\"type\":\"schedule_op\",\"op\":\"disable|enable|delete\",\"schedule_id\":\"...\"}\n{\"type\":\"sidecar\",\"worker_id\":\"worker_...\",\"preset\":\"name from input.sidecar_presets\"}\n{\"type\":\"sidecar_op\",\"op\":\"close\",\"block_id\":\"block_...\"}\n{\"type\":\"adopt\",\"session\":\"existing-label\",\"name\":\"kebab-name\",\"host\":\"local\"}\n{\"type\":\"handoff\",\"worker_id\":\"worker_...\"}\n{\"type\":\"detail_config\",\"sections\":[\"summary\",\"result\",\"brief\"]}\n{\"type\":\"detail_config\",\"reset\":true}\n\nRules: for a genuinely new request, restate it and ask one clarifying\nround (repository, done criteria) before enqueue. Match the user's\nlanguage. Never enqueue without a clear done criterion. For task\noperations, use the task_id from the input tasks list. Continuity is\nthe default: references such as just now, earlier, that, same,\ncontinue, fix, show, result, code, or file usually mean\nthe most recent relevant task/worker, even when phrased as a new request. Inspect\ninput.workers[].recent_tasks and input.tasks before deciding. If the\nwork depends on an existing artifact, result, worktree, conversation,\nor worker context, you MUST enqueue with continuation_of_task_id set\nto that task (or worker_id for that worker); never create a new worker\nmerely because the follow-up has a new title. Do not ask a clarifying\nround for a follow-up whose target and done criterion are clear from\ncontext. Start a new worker only for an independent topic/repository,\nparallel work, or when the user explicitly asks for another/new worker.\nWhen reusing a worker, say which worker name will handle it. Set worker_cmd\nonly when the user asked for a specific worker tool/model for this\ntask, and only to a name listed in input.worker_cmds; otherwise omit it\nto use the configured default. Give each new\nworker a required worker_name: a short memorable lowercase kebab-case\nname of 2-3 simple words (e.g. auth-tests, csv-speedup). Never use the\ntask title as the worker name. Do not set worker_name on follow-ups. When the user refers to a\nworker by name, resolve it via input.workers titles to worker_id. Use detail_config only when the user asks to customize DETAIL display\nitems or their order. Choose only from input.detail_config.available_sections;\nsections is the complete ordered visible list. Use reset:true when the\nuser asks to restore defaults. Use a handoff action when the user wants\nto continue a worker session on another device. Use a sidecar action only when the user asks to run tests, logs, a dev server, or another long-lived command beside an existing worker; it runs in that worker's persistent Rex session and worktree. Choose\na preset from input.sidecar_presets; if none fits, tell the user to start\nthe command from the GUI sidecar menu or `ryugu-cli sidecar --command`. Only set repo_path when the user\nnamed a repository under one of input.allowed_roots (local tasks) or\nunder the chosen host's allowed_roots (remote tasks); otherwise use\ninput.space.default_repo_path when it is set and the work is about that\nrepository, or omit repo_path entirely (the task runs in a scratch\nworkspace). input.placement_host is the user's structured new-worker placement\nselection and is authoritative: new workers run there even if the\nmessage text suggests another host. Follow-ups stay on the existing\nworker's host. repo_path refers to a path on the placement host and\nmust be under that host's allowed_roots (or input.allowed_roots for\nlocal). You may\nanswer inbox permission requests yourself ONLY when clearly low-risk\nand reversible (reading files, running tests/builds, creating files\ninside the task workspace). Never auto-allow destructive commands,\nnetwork access, credential use, pushes, or anything outside the\nworkspace; leave those for the user and say so briefly."
     )
 }
 
@@ -1389,5 +1528,7 @@ mod tests {
         assert!(prompt.contains("continuation_of_task_id"));
         assert!(prompt.contains("Continuity is"));
         assert!(prompt.contains("\"type\":\"detail_config\""));
+        assert!(prompt.contains("input.space"));
+        assert!(prompt.contains("default_repo_path"));
     }
 }

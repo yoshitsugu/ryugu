@@ -18,9 +18,11 @@ checks:
 - `DailyTime`: a valid `HH:MM` wall-clock time.
 - `DetailConfig`: ordered, non-empty, duplicate-free `DetailSection`
   values.
-- `TaskId`, `WorkerId`, `AttemptId`, `OperationId`, `ScheduleId`, and
-  `RequestId`: distinct identifier types, so one kind of ID cannot be
-  passed where another is expected.
+- `SpaceName`: trimmed, 1..=40 characters, no control characters.
+- `TaskId`, `WorkerId`, `AttemptId`, `OperationId`, `ScheduleId`,
+  `RequestId`, and `SpaceId`: distinct identifier types, so one kind of
+  ID cannot be passed where another is expected. `SpaceId::DEFAULT` is
+  the space that everything from before spaces moves into.
 
 ## Choice types
 

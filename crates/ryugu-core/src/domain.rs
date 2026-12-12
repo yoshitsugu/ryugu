@@ -77,6 +77,48 @@ id_type!(AttemptId, "attempt");
 id_type!(OperationId, "operation");
 id_type!(ScheduleId, "schedule");
 id_type!(RequestId, "request");
+id_type!(SpaceId, "space");
+
+impl SpaceId {
+    /// The space that holds everything created before spaces existed, and
+    /// everything a client that names no space works in.
+    pub const DEFAULT: &'static str = "space_default";
+
+    pub fn default_space() -> Self {
+        Self(Self::DEFAULT.to_owned())
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.0 == Self::DEFAULT
+    }
+}
+
+/// Display name of a space: trimmed, 1..=40 characters, no control
+/// characters. Uniqueness is the store's to check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SpaceName(String);
+
+impl SpaceName {
+    pub const MAX_CHARS: usize = 40;
+
+    pub fn parse(value: &str) -> DomainResult<Self> {
+        let value = value.trim();
+        if value.is_empty() || value.chars().count() > Self::MAX_CHARS {
+            return Err(DomainError::new("space name must be 1..=40 characters"));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(DomainError::new(
+                "space name must not contain control characters",
+            ));
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 /// Maximum number of workers that may hold execution slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -490,7 +532,7 @@ impl EnqueueRequest {
 }
 
 /// Unvalidated schedule input as received from JSON or another caller.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct UnvalidatedScheduleSpec<'a> {
     pub title: &'a str,
     pub brief: &'a str,
@@ -557,6 +599,16 @@ mod tests {
         assert_eq!(auto(32, 1), 2, "never below the old default");
         assert_eq!(auto(2, 16), 2);
         assert_eq!(WorkerLimit::auto(None, 16), WorkerLimit::DEFAULT);
+    }
+
+    #[test]
+    fn space_names_are_trimmed_and_bounded() {
+        assert_eq!(SpaceName::parse("  infra ").unwrap().as_str(), "infra");
+        assert!(SpaceName::parse("   ").is_err());
+        assert!(SpaceName::parse(&"a".repeat(41)).is_err());
+        assert!(SpaceName::parse(&"あ".repeat(40)).is_ok());
+        assert!(SpaceName::parse("a\tb").is_err());
+        assert!(SpaceId::default_space().is_default());
     }
 
     #[test]

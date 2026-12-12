@@ -10,8 +10,8 @@ mod domain;
 pub use domain::{
     AttemptId, DailyTime, DetailConfig, DetailSection, DomainError, DomainResult, EnqueueRequest,
     IntervalSecs, OperationId, Priority, RequestId, ScheduleId, ScheduleSpec, ScheduleTiming,
-    TaskBrief, TaskId, TaskTitle, UnvalidatedEnqueueRequest, UnvalidatedScheduleSpec,
-    WorkerAssignment, WorkerId, WorkerLimit,
+    SpaceId, SpaceName, TaskBrief, TaskId, TaskTitle, UnvalidatedEnqueueRequest,
+    UnvalidatedScheduleSpec, WorkerAssignment, WorkerId, WorkerLimit,
 };
 
 /// Business state of a task.

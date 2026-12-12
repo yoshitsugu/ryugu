@@ -3021,15 +3021,22 @@ impl Store {
 
     /// Archive finished tasks beyond the most recent `keep`.
     /// Archived tasks stay in the DB (history) but leave the UI list.
+    /// Keeps the newest `keep` finished tasks of each space, so that a busy
+    /// space does not archive another space's results before they are seen.
     pub fn archive_finished(&mut self, keep: i64) -> StoreResult<Value> {
         let n = self.conn.execute(
             "UPDATE tasks SET archived=1
-             WHERE archived=0 AND status IN ('done','failed','cancelled')
-               AND id NOT IN (
-                 SELECT id FROM tasks
-                 WHERE archived=0 AND status IN ('done','failed','cancelled')
-                 ORDER BY updated_at DESC LIMIT ?1
-               )",
+             WHERE id IN (
+               SELECT id FROM (
+                 SELECT t.id, ROW_NUMBER() OVER (
+                   PARTITION BY COALESCE(w.space_id, 'space_default')
+                   ORDER BY t.updated_at DESC, t.rowid DESC
+                 ) AS n
+                 FROM tasks t LEFT JOIN workers w ON w.id = t.worker_id
+                 WHERE t.archived=0 AND t.status IN ('done','failed','cancelled')
+               )
+               WHERE n > ?1
+             )",
             params![keep],
         )?;
         Ok(json!({"ok": true, "archived": n}))
@@ -4150,9 +4157,75 @@ impl Store {
             "schedules": self.list_schedules(space)?,
             "archived_tasks": self.archived_tasks(space)?,
             "workers": self.list_workers(space)?,
+            "attention": self.attention()?,
             "detail_config": self.detail_config(),
             "last_seq": last_seq,
         }))
+    }
+
+    /// What the GUI notifies about, in every active space: open inbox
+    /// items, tasks that need attention, and done or failed tasks whose
+    /// result is unseen. It notifies from this whichever space it shows, so
+    /// each entry carries its space and the names a notification needs.
+    /// (Wider than a task's `needs_attention` status.)
+    fn attention(&self) -> StoreResult<Value> {
+        let mut stmt = self.conn.prepare(
+            "SELECT i.request_id, i.task_id, i.kind, i.payload_json,
+                    COALESCE(w.space_id, i.space_id), w.title
+             FROM inbox_items i
+             LEFT JOIN tasks t ON t.id = i.task_id
+             LEFT JOIN workers w ON w.id = t.worker_id
+             JOIN spaces s ON s.id = COALESCE(w.space_id, i.space_id) AND s.archived = 0
+             WHERE i.status = 'open'
+             ORDER BY i.created_at ASC, i.rowid ASC",
+        )?;
+        let requests = stmt
+            .query_map([], |r| {
+                let payload =
+                    serde_json::from_str::<Value>(&r.get::<_, String>(3)?).unwrap_or(Value::Null);
+                Ok(json!({
+                    "request_id": r.get::<_, String>(0)?,
+                    "task_id": r.get::<_, Option<String>>(1)?,
+                    "kind": r.get::<_, String>(2)?,
+                    "summary": payload["summary"].as_str().unwrap_or_default(),
+                    "space_id": r.get::<_, String>(4)?,
+                    // None for the manager's own questions.
+                    "worker": r.get::<_, Option<String>>(5)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, t.status, s.id, COALESCE(w.title, t.title), t.title,
+                    t.result_json
+             FROM tasks t
+             LEFT JOIN workers w ON w.id = t.worker_id
+             -- A task without a worker shows in the default space, as in
+             -- the snapshot.
+             JOIN spaces s ON s.id = COALESCE(w.space_id, 'space_default')
+                  AND s.archived = 0
+             WHERE t.archived = 0
+               AND (t.status = 'needs_attention'
+                    OR (t.status IN ('done', 'failed') AND t.seen_revision < t.revision))
+             ORDER BY t.enqueue_seq ASC",
+        )?;
+        let tasks = stmt
+            .query_map([], |r| {
+                let result = r
+                    .get::<_, Option<String>>(5)?
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .unwrap_or(Value::Null);
+                let title: String = r.get(4)?;
+                Ok(json!({
+                    "task_id": r.get::<_, String>(0)?,
+                    "status": r.get::<_, String>(1)?,
+                    "space_id": r.get::<_, String>(2)?,
+                    "label": r.get::<_, String>(3)?,
+                    "summary": result["summary"].as_str().unwrap_or(&title),
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!({"requests": requests, "tasks": tasks}))
     }
 
     pub fn events_since(&self, seq: i64, limit: i64) -> StoreResult<Value> {
@@ -4701,6 +4774,39 @@ mod tests {
             s.assignment_host(Some("worker_missing"), None).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn finished_tasks_are_archived_per_space() {
+        let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
+        let old_work = enqueue_in(&mut s, &work, "old work")["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let older = enqueue(&mut s, "older");
+        let newer = enqueue(&mut s, "newer");
+        for (task, at) in [(&old_work, 100), (&older, 200), (&newer, 300)] {
+            s.cancel_task(task).unwrap();
+            s.conn
+                .execute(
+                    "UPDATE tasks SET updated_at=?2 WHERE id=?1",
+                    params![task, at],
+                )
+                .unwrap();
+        }
+        s.archive_finished(1).unwrap();
+        let archived = |s: &Store, task: &str| -> bool {
+            s.conn
+                .query_row("SELECT archived FROM tasks WHERE id=?1", [task], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        assert!(archived(&s, &older));
+        assert!(!archived(&s, &newer));
+        // The oldest of all, but the only one in its space.
+        assert!(!archived(&s, &old_work));
     }
 
     #[test]
@@ -5263,6 +5369,93 @@ mod tests {
             1
         );
         assert_eq!(s.space(&work).unwrap()["needs_you"], 2);
+    }
+
+    #[test]
+    fn attention_lists_every_space_with_its_space() {
+        let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
+        let home = enqueue(&mut s, "default task");
+        let away = enqueue_in(&mut s, &work, "work task");
+        let queued = enqueue_in(&mut s, &work, "still queued");
+        let manager_question = s
+            .ask_human_in(
+                Some(&work),
+                None,
+                None,
+                "reception_question",
+                &reception_payload(),
+                None,
+            )
+            .unwrap();
+        let first = s.claim_next().unwrap().unwrap();
+        let second = s.claim_next().unwrap().unwrap();
+        let (in_home, in_work) = if first.task_id == home.as_str() {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_eq!(in_work.task_id, away["task_id"].as_str().unwrap());
+        s.ask_human(
+            Some(&in_work.attempt_id),
+            Some(&in_work.capability),
+            "permission",
+            &json!({
+                "summary": "Write a file", "decision_needed": "d", "background": "b",
+                "impact": "i", "recommendation": "r"
+            }),
+            None,
+        )
+        .unwrap();
+        s.report_result(
+            &in_home.attempt_id,
+            &in_home.capability,
+            &json!({"summary": "all green"}),
+        )
+        .unwrap();
+        s.worker_exited(&in_home.attempt_id, 0).unwrap();
+
+        // The same list whichever space the snapshot shows.
+        let attention = s.snapshot(&d()).unwrap()["attention"].clone();
+        assert_eq!(attention, s.snapshot(&work).unwrap()["attention"]);
+        let requests = attention["requests"].as_array().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["space_id"], work.as_str());
+        assert_eq!(requests[0]["worker"], Value::Null);
+        assert_eq!(requests[0]["summary"], "s");
+        assert_eq!(requests[1]["space_id"], work.as_str());
+        assert_eq!(requests[1]["task_id"], away["task_id"]);
+        assert_eq!(requests[1]["worker"], "work-task");
+        assert_eq!(requests[1]["kind"], "permission");
+        // Only tasks with a result or waiting on the operator.
+        let tasks = attention["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["task_id"], home.as_str());
+        assert_eq!(tasks[0]["status"], "done");
+        assert_eq!(tasks[0]["space_id"], "space_default");
+        assert_eq!(tasks[0]["label"], "default-task");
+        assert_eq!(tasks[0]["summary"], "all green");
+        assert!(!tasks.iter().any(|t| t["task_id"] == queued["task_id"]));
+
+        // An answered item leaves; a failure comes in; a seen result leaves.
+        let request_id = manager_question["request_id"].as_str().unwrap();
+        s.answer_inbox(request_id, 1, &json!({"text": "yes"}), "op")
+            .unwrap();
+        let third = s.claim_next().unwrap().unwrap();
+        assert_eq!(third.task_id, queued["task_id"].as_str().unwrap());
+        s.worker_exited(&third.attempt_id, 1).unwrap();
+        let revision = s.snapshot(&d()).unwrap()["tasks"][0]["revision"]
+            .as_i64()
+            .unwrap();
+        s.mark_task_seen(&home, revision).unwrap();
+        let attention = s.snapshot(&d()).unwrap()["attention"].clone();
+        let requests = attention["requests"].as_array().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["kind"], "permission");
+        let tasks = attention["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["task_id"], queued["task_id"]);
+        assert_eq!(tasks[0]["status"], "failed");
     }
 
     #[test]

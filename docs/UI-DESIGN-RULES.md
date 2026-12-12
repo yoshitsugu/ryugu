@@ -29,6 +29,12 @@ Derived sizes:
 - Corner radius: **4px** for controls, tabs, and list rows. Diff data rows are
   square because they form a continuous grid.
 - Border: **1px**. Selection indicator: **2px**.
+- Space rail: **48px** wide, darker than depth −1. Each space is a
+  **36×36px** button with an **8px** radius at the lower left of a 40px
+  square, 6px from either side of the rail. The squares are 8px apart, so
+  the buttons are 12px apart. A 2px white bar left of the button marks the
+  shown space. The square's top right corner holds a 16px
+  amber count of what needs you, or a 10px blue dot for something new.
 - Fixed control widths are multiples of 8px: icon 28px (height-derived),
   Send 80px, Allow/Deny 96px, diff anchor 128px. The diff gutter is
   adaptive (32–64px) based on the largest line number shown, so code gets

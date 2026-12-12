@@ -204,9 +204,18 @@ spaces.
 4. Change a space with `ryugu-cli space-set --space work [--name N]
    [--icon I] [--color C] [--repo PATH | --repo ""] [--host H]
    [--instructions TEXT]`.
-5. The GUI does not show spaces yet: it shows only `default`, and asks
-   for nothing in the other spaces. Check those with `ryugu-cli spaces`
-   and `ryugu-cli inbox --space NAME`.
+5. In the GUI, the rail at the far left lists the spaces of the
+   connection. A number marks what needs you in a space and a blue dot
+   something new there. Click a space, or press Ctrl+1 to Ctrl+9, to show
+   it. Ctrl+Shift+Down and Ctrl+Shift+Up go to the next or previous space
+   that needs you, or else to one with something new. Each space keeps
+   its selection, open tab, chat position and unsent text while another
+   one is shown. The rail's + adds a space.
+6. MANAGER's title also opens a menu of the spaces. Hide the rail from
+   the ⚙ menu (Show spaces) or with Ctrl+Shift+S; the status bar then
+   adds what needs you in the other spaces. Notifications come from every
+   space, name it while there are two or more, and open the item in its
+   space.
 
 ## Flow 11: Move the control device from desktop to laptop
 

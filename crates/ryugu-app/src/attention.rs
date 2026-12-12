@@ -62,6 +62,63 @@ pub fn needs_you_count(snap: &Value) -> usize {
     inbox + stuck
 }
 
+/// What waits on the operator in every space: the daemon's per-space counts
+/// summed, or the one view's own count from a daemon without spaces.
+pub fn needs_you_total(snap: &Value) -> usize {
+    snap["spaces"].as_array().map_or_else(
+        || needs_you_count(snap),
+        |spaces| spaces.iter().map(|s| space_count(s, "needs_you")).sum(),
+    )
+}
+
+/// Unseen results in every space, counted like `needs_you_total`.
+pub fn unseen_total(snap: &Value) -> usize {
+    snap["spaces"].as_array().map_or_else(
+        || unseen_count(snap),
+        |spaces| spaces.iter().map(|s| space_count(s, "unseen")).sum(),
+    )
+}
+
+/// What waits on the operator in the spaces other than the one shown.
+pub fn needs_you_elsewhere(snap: &Value) -> usize {
+    if snap["spaces"].is_array() {
+        needs_you_total(snap).saturating_sub(space_count(&snap["space"], "needs_you"))
+    } else {
+        0
+    }
+}
+
+/// Open inbox items in every space the snapshot tells of.
+pub fn open_request_ids(snap: &Value) -> Vec<String> {
+    let (requests, _) = watched(snap);
+    requests.into_iter().map(|r| r.request_id).collect()
+}
+
+fn space_count(space: &Value, key: &str) -> usize {
+    space[key]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0)
+}
+
+/// The one mark a space shows on the rail, strongest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RailMark {
+    /// Items waiting on the operator.
+    NeedsYou(usize),
+    /// An unseen result or an unread manager reply.
+    Unseen,
+    None,
+}
+
+pub fn rail_mark(space: &Value) -> RailMark {
+    match space_count(space, "needs_you") {
+        0 if space_count(space, "unseen") > 0 || space["unread"] == true => RailMark::Unseen,
+        0 => RailMark::None,
+        n => RailMark::NeedsYou(n),
+    }
+}
+
 /// The inbox item the detail pane shows: the selected one, while it is open.
 pub fn shown_request<'a>(snap: &'a Value, selected: Option<&str>) -> Option<&'a Value> {
     let selected = selected?;
@@ -142,18 +199,134 @@ fn task_label(snap: &Value, task: &Value) -> String {
 pub enum Notice {
     /// A new inbox item; shown on its own until it is answered.
     Request {
+        space_id: Option<String>,
         request_id: String,
         title: String,
         body: String,
     },
     /// A task that failed or needs attention; shown on its own.
     Attention {
+        space_id: Option<String>,
         task_id: String,
         title: String,
         body: String,
     },
     /// A task that is done; done tasks share one notification.
     Done { label: String },
+}
+
+/// An inbox item as the watch reads it, from any space.
+struct WatchedRequest {
+    request_id: String,
+    space_id: Option<String>,
+    kind: String,
+    owner: String,
+    summary: String,
+}
+
+/// A task as the watch reads it, from any space.
+struct WatchedTask {
+    task_id: String,
+    space_id: Option<String>,
+    status: String,
+    label: String,
+    summary: String,
+}
+
+fn str_field(value: &Value, key: &str) -> String {
+    value[key].as_str().unwrap_or_default().to_owned()
+}
+
+/// What to watch in `snap`: the daemon's list of every space when it sends
+/// one, or else the inbox and tasks of the one view an older daemon has.
+fn watched(snap: &Value) -> (Vec<WatchedRequest>, Vec<WatchedTask>) {
+    let all = &snap["attention"];
+    if all.is_object() {
+        let requests = all["requests"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter_map(|r| {
+                Some(WatchedRequest {
+                    request_id: r["request_id"].as_str()?.to_owned(),
+                    space_id: r["space_id"].as_str().map(str::to_owned),
+                    kind: str_field(r, "kind"),
+                    owner: if r["task_id"].is_null() {
+                        "manager".to_owned()
+                    } else {
+                        r["worker"].as_str().unwrap_or("worker").to_owned()
+                    },
+                    summary: str_field(r, "summary"),
+                })
+            })
+            .collect();
+        let tasks = all["tasks"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter_map(|t| {
+                Some(WatchedTask {
+                    task_id: t["task_id"].as_str()?.to_owned(),
+                    space_id: t["space_id"].as_str().map(str::to_owned),
+                    status: t["status"].as_str()?.to_owned(),
+                    label: str_field(t, "label"),
+                    summary: str_field(t, "summary"),
+                })
+            })
+            .collect();
+        return (requests, tasks);
+    }
+    let requests = snap["inbox"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(|item| {
+            Some(WatchedRequest {
+                request_id: item["request_id"].as_str()?.to_owned(),
+                space_id: None,
+                kind: str_field(item, "kind"),
+                owner: inbox_owner(snap, item),
+                summary: item["payload"]["summary"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            })
+        })
+        .collect();
+    let tasks = snap["tasks"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(|task| {
+            Some(WatchedTask {
+                task_id: task["task_id"].as_str()?.to_owned(),
+                space_id: None,
+                status: task["status"].as_str()?.to_owned(),
+                label: task_label(snap, task),
+                summary: task["result"]["summary"]
+                    .as_str()
+                    .or_else(|| task["title"].as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+            })
+        })
+        .collect();
+    (requests, tasks)
+}
+
+/// `[name] ` for a notification about `space_id`, while there is more than
+/// one space to tell apart; empty otherwise.
+pub fn space_prefix(snap: &Value, space_id: Option<&str>) -> String {
+    let Some(spaces) = snap["spaces"].as_array() else {
+        return String::new();
+    };
+    if spaces.len() < 2 {
+        return String::new();
+    }
+    space_id
+        .and_then(|id| spaces.iter().find(|s| s["space_id"] == id))
+        .and_then(|s| s["name"].as_str())
+        .map_or_else(String::new, |name| format!("[{name}] "))
 }
 
 /// What the previous snapshot held, to tell what is new in the next one.
@@ -170,59 +343,49 @@ impl Watch {
     /// snapshot only records the state, so connecting does not announce
     /// everything that was already waiting.
     pub fn update(&mut self, snap: &Value) -> (Vec<Notice>, Vec<String>) {
-        let items = snap["inbox"].as_array().map_or(&[][..], Vec::as_slice);
-        let tasks = snap["tasks"].as_array().map_or(&[][..], Vec::as_slice);
+        let (items, tasks) = watched(snap);
         let mut notices = Vec::new();
         let mut requests = HashSet::new();
         for item in items {
-            let Some(request_id) = item["request_id"].as_str() else {
-                continue;
-            };
-            requests.insert(request_id.to_owned());
-            if !self.primed || self.requests.contains(request_id) {
+            requests.insert(item.request_id.clone());
+            if !self.primed || self.requests.contains(&item.request_id) {
                 continue;
             }
-            let owner = inbox_owner(snap, item);
-            let title = match item["kind"].as_str() {
-                Some("permission") => format!("🔐 Permission: {owner}"),
-                _ => format!("❓ Question: {owner}"),
+            let prefix = space_prefix(snap, item.space_id.as_deref());
+            let title = match item.kind.as_str() {
+                "permission" => format!("{prefix}🔐 Permission: {}", item.owner),
+                _ => format!("{prefix}❓ Question: {}", item.owner),
             };
             notices.push(Notice::Request {
-                request_id: request_id.to_owned(),
+                space_id: item.space_id,
+                request_id: item.request_id,
                 title,
-                body: item["payload"]["summary"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
+                body: item.summary,
             });
         }
         let mut statuses = HashMap::new();
         for task in tasks {
-            let (Some(task_id), Some(status)) = (task["task_id"].as_str(), task["status"].as_str())
-            else {
-                continue;
-            };
-            statuses.insert(task_id.to_owned(), status.to_owned());
-            if !self.primed || self.statuses.get(task_id).map(String::as_str) == Some(status) {
+            statuses.insert(task.task_id.clone(), task.status.clone());
+            if !self.primed || self.statuses.get(&task.task_id) == Some(&task.status) {
                 continue;
             }
-            let label = task_label(snap, task);
-            let summary = task["result"]["summary"]
-                .as_str()
-                .or_else(|| task["title"].as_str())
-                .unwrap_or_default()
-                .to_owned();
-            match status {
-                "done" => notices.push(Notice::Done { label }),
+            let prefix = space_prefix(snap, task.space_id.as_deref());
+            let label = task.label;
+            match task.status.as_str() {
+                "done" => notices.push(Notice::Done {
+                    label: format!("{prefix}{label}"),
+                }),
                 "failed" => notices.push(Notice::Attention {
-                    task_id: task_id.to_owned(),
-                    title: format!("❌ Failed: {label}"),
-                    body: summary,
+                    space_id: task.space_id,
+                    task_id: task.task_id,
+                    title: format!("{prefix}❌ Failed: {label}"),
+                    body: task.summary,
                 }),
                 "needs_attention" => notices.push(Notice::Attention {
-                    task_id: task_id.to_owned(),
-                    title: format!("⚠️ Needs attention: {label}"),
-                    body: summary,
+                    space_id: task.space_id,
+                    task_id: task.task_id,
+                    title: format!("{prefix}⚠️ Needs attention: {label}"),
+                    body: task.summary,
                 }),
                 _ => {}
             }
@@ -391,11 +554,13 @@ mod tests {
             notices,
             vec![
                 Notice::Request {
+                    space_id: None,
                     request_id: "r2".into(),
                     title: "❓ Question: csv-import".into(),
                     body: "Which branch?".into(),
                 },
                 Notice::Request {
+                    space_id: None,
                     request_id: "r3".into(),
                     title: "🔐 Permission: manager".into(),
                     body: "Run a command".into(),
@@ -404,17 +569,116 @@ mod tests {
                     label: "auth-tests".into()
                 },
                 Notice::Attention {
+                    space_id: None,
                     task_id: "t2".into(),
                     title: "❌ Failed: csv-import".into(),
                     body: "2 tests failed".into(),
                 },
                 Notice::Attention {
+                    space_id: None,
                     task_id: "t3".into(),
                     title: "⚠️ Needs attention: new task".into(),
                     body: "new task".into(),
                 },
             ]
         );
+    }
+
+    fn spaces_snap(attention: &Value) -> Value {
+        json!({
+            "space": {"space_id": "s_home", "name": "default", "needs_you": 1},
+            "spaces": [
+                {"space_id": "s_home", "name": "default", "needs_you": 1, "unseen": 0},
+                {"space_id": "s_work", "name": "work", "needs_you": 2, "unseen": 3},
+            ],
+            // This space's own lists are not what the watch reads.
+            "inbox": [],
+            "tasks": [],
+            "attention": attention,
+        })
+    }
+
+    #[test]
+    fn counts_every_space_and_the_others() {
+        let s = spaces_snap(&json!({"requests": [], "tasks": []}));
+        assert_eq!(needs_you_total(&s), 3);
+        assert_eq!(unseen_total(&s), 3);
+        assert_eq!(needs_you_elsewhere(&s), 2);
+        // An older daemon has one view and no other spaces.
+        let old = snap(
+            &json!([{"request_id": "r1", "task_id": null, "kind": "question"}]),
+            &json!([]),
+        );
+        assert_eq!(needs_you_total(&old), 1);
+        assert_eq!(needs_you_elsewhere(&old), 0);
+    }
+
+    #[test]
+    fn rail_mark_prefers_what_needs_you() {
+        assert_eq!(
+            rail_mark(&json!({"needs_you": 2, "unseen": 1})),
+            RailMark::NeedsYou(2)
+        );
+        assert_eq!(
+            rail_mark(&json!({"needs_you": 0, "unseen": 1})),
+            RailMark::Unseen
+        );
+        assert_eq!(rail_mark(&json!({"unread": true})), RailMark::Unseen);
+        assert_eq!(
+            rail_mark(&json!({"needs_you": 0, "unread": false})),
+            RailMark::None
+        );
+    }
+
+    #[test]
+    fn watches_every_space_and_names_it() {
+        let mut watch = Watch::default();
+        watch.update(&spaces_snap(&json!({"requests": [], "tasks": []})));
+        let next = spaces_snap(&json!({
+            "requests": [
+                {"request_id": "r1", "task_id": "t1", "kind": "permission",
+                 "summary": "Write a file", "space_id": "s_work", "worker": "csv-import"},
+                {"request_id": "r2", "task_id": null, "kind": "question",
+                 "summary": "Which repo?", "space_id": "s_home", "worker": null},
+            ],
+            "tasks": [
+                {"task_id": "t2", "status": "failed", "space_id": "s_work",
+                 "label": "auth-tests", "summary": "2 tests failed"},
+                {"task_id": "t3", "status": "done", "space_id": "s_home",
+                 "label": "docs", "summary": "ok"},
+            ],
+        }));
+        let (notices, _) = watch.update(&next);
+        assert_eq!(
+            notices,
+            vec![
+                Notice::Request {
+                    space_id: Some("s_work".into()),
+                    request_id: "r1".into(),
+                    title: "[work] 🔐 Permission: csv-import".into(),
+                    body: "Write a file".into(),
+                },
+                Notice::Request {
+                    space_id: Some("s_home".into()),
+                    request_id: "r2".into(),
+                    title: "[default] ❓ Question: manager".into(),
+                    body: "Which repo?".into(),
+                },
+                Notice::Attention {
+                    space_id: Some("s_work".into()),
+                    task_id: "t2".into(),
+                    title: "[work] ❌ Failed: auth-tests".into(),
+                    body: "2 tests failed".into(),
+                },
+                Notice::Done {
+                    label: "[default] docs".into()
+                },
+            ]
+        );
+        assert_eq!(open_request_ids(&next), vec!["r1", "r2"]);
+        // One space is nothing to tell apart.
+        let one = json!({"spaces": [{"space_id": "s_home", "name": "default"}]});
+        assert_eq!(space_prefix(&one, Some("s_home")), "");
     }
 
     #[test]

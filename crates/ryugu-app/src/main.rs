@@ -337,7 +337,7 @@ button.space-add:hover { color: #eceef2; border-color: #7f8694; }
 .space-count {
     background-color: #f0a35e; color: #101216;
     border: 2px solid #0b0c10; border-radius: 8px;
-    min-width: 12px; min-height: 12px; padding: 0 2px;
+    min-width: 12px; min-height: 12px; padding: 0;
     font-family: sans-serif; font-size: 10px; font-weight: 700;
 }
 .space-dot {
@@ -884,7 +884,18 @@ fn build_ui(app: &adw::Application) {
     let chat_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     // A button only so that, with spaces, it can open their menu; a daemon
     // without spaces leaves it insensitive.
-    let chat_title = gtk4::Button::with_label("MANAGER");
+    // An explicit label: the one a button makes from set_label() does not
+    // keep its ellipsis, and a long space name would widen the column.
+    // The arrow sits apart so that the ellipsis never hides it.
+    let chat_title_label = gtk4::Label::new(Some("MANAGER"));
+    chat_title_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    let chat_title_arrow = gtk4::Label::new(Some("▾"));
+    chat_title_arrow.set_visible(false);
+    let chat_title_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    chat_title_box.append(&chat_title_label);
+    chat_title_box.append(&chat_title_arrow);
+    let chat_title = gtk4::Button::new();
+    chat_title.set_child(Some(&chat_title_box));
     chat_title.add_css_class("pane-title-button");
     chat_title.set_halign(gtk4::Align::Start);
     chat_title.set_sensitive(false);
@@ -893,9 +904,6 @@ fn build_ui(app: &adw::Application) {
     chat_meta.set_halign(gtk4::Align::Start);
     chat_meta.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
     chat_meta.set_visible(false);
-    if let Some(label) = chat_title.child().and_downcast::<gtk4::Label>() {
-        label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-    }
     let chat_head = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     // Pane titles start 16px from the column edge.
     chat_head.set_margin_start(8);
@@ -1262,14 +1270,16 @@ fn build_ui(app: &adw::Application) {
         let ui2 = Rc::clone(&ui);
         open_request.connect_activate(move |_, target| {
             ui2.window.present();
-            ui2.notebook.set_current_page(Some(0));
             let Some((space, request_id)) = target.and_then(glib::Variant::get::<(String, String)>)
             else {
                 return;
             };
+            // Another space keeps its open tab for later and opens on the
+            // first page.
             if spaces::open_in_space(&ui2, &space, spaces::Opened::Request(request_id.clone())) {
                 return;
             }
+            ui2.notebook.set_current_page(Some(0));
             ui2.state.borrow_mut().selected_request = Some(request_id.clone());
             select_row(&ui2.inbox_list, Some(&request_id));
             update_detail(&ui2);
@@ -1279,7 +1289,6 @@ fn build_ui(app: &adw::Application) {
         let ui2 = Rc::clone(&ui);
         open_task.connect_activate(move |_, target| {
             ui2.window.present();
-            ui2.notebook.set_current_page(Some(0));
             let Some((space, task_id)) = target.and_then(glib::Variant::get::<(String, String)>)
             else {
                 return;
@@ -1287,6 +1296,7 @@ fn build_ui(app: &adw::Application) {
             if spaces::open_in_space(&ui2, &space, spaces::Opened::Task(task_id.clone())) {
                 return;
             }
+            ui2.notebook.set_current_page(Some(0));
             select_task(&ui2, &task_id);
         });
         app.add_action(&open_task);
@@ -1632,6 +1642,11 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
             Ok(snap) => snap,
             Err(error) => {
                 mark_request_error(&ui2, &error);
+                // The operator moved to another space meanwhile.
+                if ui2.state.borrow().space != asked {
+                    refresh(&ui2, None);
+                    return;
+                }
                 if asked.is_some() && error.code() == Some("not_found") {
                     // The space was archived or the daemon lost it.
                     spaces::fall_back_to_default(&ui2);
@@ -1708,13 +1723,14 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
             && ui2.state.borrow().open_worker_popovers == 0
         {
             rebuild_lists(&ui2, &snap);
+            // After the chat has its new rows and its scroll position; a
+            // chat left as it was may not show the newest reply.
+            let ui3 = Rc::clone(&ui2);
+            glib::idle_add_local_once(move || spaces::mark_read_if_shown(&ui3));
         }
         update_detail(&ui2);
         update_terminal_tabs(&ui2);
         mark_selected_seen(&ui2);
-        // After the chat has its new rows and its scroll position.
-        let ui3 = Rc::clone(&ui2);
-        glib::idle_add_local_once(move || spaces::mark_read_if_shown(&ui3));
         let unknown = snap["unknown_attempts"].as_u64().unwrap_or(0);
         let busy = if snap["reception_busy"] == true {
             " · manager thinking…"

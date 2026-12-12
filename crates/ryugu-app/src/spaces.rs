@@ -5,7 +5,7 @@
 //! window keeps its widgets.
 
 use super::{
-    MUTATION_TIMEOUT, Rc, Ui, Value, attention, call_async, can_mutate, clear_list,
+    ClientError, MUTATION_TIMEOUT, Rc, Ui, Value, attention, call_async, can_mutate, clear_list,
     current_settings, force_refresh, gio, glib, json, mark_request_error, open_settings,
     placement_label, set_status, update_detail, update_settings,
 };
@@ -48,7 +48,8 @@ pub fn build_rail() -> (gtk4::ScrolledWindow, gtk4::Box) {
     rail_box.set_margin_top(12);
     rail_box.set_margin_bottom(12);
     let rail = gtk4::ScrolledWindow::new();
-    rail.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    // Scrolls without a scrollbar, which would widen the rail.
+    rail.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::External);
     rail.set_width_request(48);
     rail.set_child(Some(&rail_box));
     rail.add_css_class("space-rail");
@@ -201,7 +202,9 @@ pub fn fall_back_to_default(ui: &Rc<Ui>) {
     });
     {
         let mut st = ui.state.borrow_mut();
-        st.space = None;
+        if let Some(gone) = st.space.take() {
+            st.space_views.remove(&gone);
+        }
         st.selected_request = None;
         st.selected_task = None;
         st.selected_worker = None;
@@ -264,16 +267,29 @@ fn show_placement(ui: &Ui, space: &Value) {
         .set_selected(u32::try_from(index).unwrap_or(0));
 }
 
+/// Sets the MANAGER title, with the menu arrow when it opens the spaces.
+fn set_title_text(ui: &Ui, text: &str, arrow: bool) {
+    let Some(row) = ui.chat_title.child() else {
+        return;
+    };
+    if let Some(label) = row.first_child().and_downcast::<gtk4::Label>() {
+        label.set_text(text);
+    }
+    if let Some(mark) = row.last_child() {
+        mark.set_visible(arrow);
+    }
+}
+
 fn show_title(ui: &Ui, snap: &Value) {
     let space = &snap["space"];
     let Some(name) = space["name"].as_str() else {
-        ui.chat_title.set_label("MANAGER");
+        set_title_text(ui, "MANAGER", false);
         ui.chat_title.set_tooltip_text(None);
         ui.chat_title.set_sensitive(false);
         ui.chat_meta.set_visible(false);
         return;
     };
-    ui.chat_title.set_label(&format!("MANAGER · {name} ▾"));
+    set_title_text(ui, &format!("MANAGER · {name}"), true);
     ui.chat_title.set_sensitive(true);
     ui.chat_title
         .set_tooltip_text(Some("Switch or add spaces (Ctrl+1–9)"));
@@ -383,7 +399,9 @@ fn rail_item(button: &gtk4::Button, selected: bool) -> (gtk4::Box, gtk4::Overlay
         bar.add_css_class("selected");
     }
     bar.set_size_request(2, 24);
-    bar.set_valign(gtk4::Align::Center);
+    // Centred on the button, which sits at the bottom of its square.
+    bar.set_valign(gtk4::Align::End);
+    bar.set_margin_bottom(6);
     item.append(&bar);
     button.set_size_request(36, 36);
     button.set_halign(gtk4::Align::Start);
@@ -411,6 +429,8 @@ fn clear_space_view(ui: &Rc<Ui>) {
         st.last_json.clear();
         st.last_chat = Value::Null;
         st.last_rail.clear();
+        // A send that asked to follow the chat was in the space left.
+        ui.follow_chat.replace(false);
         // The rows go, and with them a worker name being edited and the
         // menus of the workers; nothing else would let the lists redraw.
         st.editing_worker = None;
@@ -527,17 +547,19 @@ fn step_to_waiting_space(ui: &Rc<Ui>, step: isize) {
         return;
     }
     let current = ui.state.borrow().space.clone();
-    let here = spaces
+    let len = spaces.len().cast_signed();
+    // From the space after the shown one round to the one before it; all of
+    // them, in order, when the shown one is not in the list.
+    let (start, count) = match spaces
         .iter()
         .position(|s| s["space_id"].as_str() == current.as_deref())
-        .unwrap_or(0);
-    let len = spaces.len().cast_signed();
-    let order: Vec<&Value> = (1..len)
-        .map(|k| {
-            &spaces[(here.cast_signed() + step * k)
-                .rem_euclid(len)
-                .cast_unsigned()]
-        })
+    {
+        Some(here) => (here.cast_signed() + step, len - 1),
+        None if step > 0 => (0, len),
+        None => (len - 1, len),
+    };
+    let order: Vec<&Value> = (0..count)
+        .map(|k| &spaces[(start + step * k).rem_euclid(len).cast_unsigned()])
         .collect();
     let pick = order
         .iter()
@@ -665,6 +687,14 @@ fn show_space_menu(ui: &Rc<Ui>, anchor: &gtk4::Button) {
 pub fn mark_read_if_shown(ui: &Rc<Ui>) {
     if !ui.window.is_active() || !can_mutate(ui) {
         return;
+    }
+    // The lists, the chat among them, wait while a worker is being renamed
+    // or its menu is open; the chat may not show the newest reply.
+    {
+        let st = ui.state.borrow();
+        if st.editing_worker.is_some() || st.open_worker_popovers > 0 {
+            return;
+        }
     }
     if !chat_at_bottom(ui) {
         return;
@@ -834,11 +864,24 @@ fn open_add_space(ui: &Rc<Ui>) {
     } else {
         format!("Inside {}", roots.join(", "))
     };
-    lower.append(&field("Default repository", &repo, Some(&roots_hint)));
+    let repo_field = field("Default repository", &repo, Some(&roots_hint));
+    let repo_hint = repo_field.last_child().and_downcast::<gtk4::Label>();
+    lower.append(&repo_field);
     let labels: Vec<String> = hosts.iter().map(|h| placement_label(h)).collect();
     let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     let host = gtk4::DropDown::from_strings(&label_refs);
     host.set_height_request(28);
+    if let Some(repo_hint) = repo_hint {
+        let hosts = hosts.clone();
+        host.connect_selected_notify(move |host| {
+            match hosts.get(host.selected() as usize).map(String::as_str) {
+                Some("local") | None => repo_hint.set_text(&roots_hint),
+                Some(name) => repo_hint.set_text(&format!(
+                    "A path on {name}, inside the roots that host allows."
+                )),
+            }
+        });
+    }
     let host_field = field("Default placement", &host, None);
     host_field.set_valign(gtk4::Align::Start);
     lower.append(&host_field);
@@ -916,7 +959,10 @@ fn open_add_space(ui: &Rc<Ui>) {
                 Err(err) => {
                     mark_request_error(&ui3, &err);
                     create2.set_sensitive(true);
-                    let text = if err.is_transport() {
+                    let text = if matches!(err, ClientError::Disconnected | ClientError::QueueFull)
+                    {
+                        format!("Not sent: {err}")
+                    } else if err.is_transport() {
                         force_refresh(&ui3);
                         "The result is unknown; check the spaces before trying again.".to_owned()
                     } else {

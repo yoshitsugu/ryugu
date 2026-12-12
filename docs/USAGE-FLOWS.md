@@ -207,13 +207,15 @@ spaces.
 5. In the GUI, the rail at the far left lists the spaces of the
    connection. A number marks what needs you in a space and a blue dot
    something new there. Click a space, or press Ctrl+1 to Ctrl+9, to show
-   it; Ctrl+Shift+Down and Ctrl+Shift+Up go to the next or previous space
-   that needs you. Each space keeps its selection, open tab, chat position
-   and unsent text while another one is shown. The rail's + adds a space.
-6. Hide the rail from the ⚙ menu (Show spaces) or with Ctrl+Shift+S.
-   MANAGER's title then switches spaces, and the status bar adds what
-   needs you in the other spaces. Notifications come from every space,
-   name it while there are two or more, and open the item in its space.
+   it. Ctrl+Shift+Down and Ctrl+Shift+Up go to the next or previous space
+   that needs you, or else to one with something new. Each space keeps
+   its selection, open tab, chat position and unsent text while another
+   one is shown. The rail's + adds a space.
+6. MANAGER's title also opens a menu of the spaces. Hide the rail from
+   the ⚙ menu (Show spaces) or with Ctrl+Shift+S; the status bar then
+   adds what needs you in the other spaces. Notifications come from every
+   space, name it while there are two or more, and open the item in its
+   space.
 
 ## Flow 11: Move the control device from desktop to laptop
 

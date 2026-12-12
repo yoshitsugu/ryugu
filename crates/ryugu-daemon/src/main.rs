@@ -25,9 +25,9 @@ use std::time::Duration;
 
 use ryugu_core::{DetailConfig, Priority, SpaceId, SpaceName, WorkerLimit, ct_eq, sha256_hex};
 use store::{
-    AutoLimitBasis, Claim, EnqueueRequest, ManagerTurn, NewSpace, ScheduleSpec, SidecarRecord,
-    SpaceChanges, Store, StoreError, UnvalidatedEnqueueRequest, UnvalidatedScheduleSpec,
-    WorkerLimitSetting, random_hex,
+    AdoptedSession, AutoLimitBasis, Claim, EnqueueRequest, ManagerTurn, NewSpace, ScheduleSpec,
+    SidecarRecord, SpaceChanges, Store, StoreError, UnvalidatedEnqueueRequest,
+    UnvalidatedScheduleSpec, WorkerLimitSetting, random_hex,
 };
 
 const PROTOCOL_VERSION: u64 = 1;
@@ -796,12 +796,14 @@ fn adopt_rex_session(
     store
         .adopt_worker(
             space,
-            &worker_name,
-            &session_label,
-            session_id.as_deref(),
-            host,
-            repo_path.as_deref(),
-            &blocks,
+            &AdoptedSession {
+                name: &worker_name,
+                session_label: &session_label,
+                session_id: session_id.as_deref(),
+                host,
+                repo_path: repo_path.as_deref(),
+                blocks: &blocks,
+            },
         )
         .map_err(store_err)
 }
@@ -1581,8 +1583,10 @@ fn handle_method(
         }
         "create_space" => {
             require(role, &[Role::Operator])?;
-            let name = param_space_name(params)?
-                .ok_or(("invalid_argument", "params.name (string) is required".into()))?;
+            let name = param_space_name(params)?.ok_or((
+                "invalid_argument",
+                "params.name (string) is required".into(),
+            ))?;
             let text = |key: &str| params.get(key).and_then(Value::as_str);
             let host = text("default_host").unwrap_or("local");
             let repo_path = validate_space_target(daemon, host, text("default_repo_path"))?;
@@ -1610,12 +1614,12 @@ fn handle_method(
                 .or_else(|| current["default_host"].as_str())
                 .unwrap_or("local")
                 .to_owned();
-            // An empty default_repo_path clears it.
-            let repo_change = match params.get("default_repo_path") {
-                None => None,
-                Some(Value::Null) => Some(None),
-                Some(Value::String(p)) if p.is_empty() => Some(None),
-                Some(Value::String(p)) => Some(Some(p.as_str())),
+            // An empty or null default_repo_path clears it.
+            let (new_repo, clear_repo) = match params.get("default_repo_path") {
+                None => (None, false),
+                Some(Value::Null) => (None, true),
+                Some(Value::String(p)) if p.is_empty() => (None, true),
+                Some(Value::String(p)) => (Some(p.as_str()), false),
                 Some(_) => {
                     return Err((
                         "invalid_argument",
@@ -1624,13 +1628,14 @@ fn handle_method(
                 }
             };
             // A new host must still reach the repository the space keeps.
-            let repo_to_check = match repo_change {
-                Some(change) => change,
-                None if text("default_host").is_some() => current["default_repo_path"].as_str(),
-                None => None,
+            let repo_to_check = match (new_repo, clear_repo) {
+                (Some(repo), _) => Some(repo),
+                (None, false) if text("default_host").is_some() => {
+                    current["default_repo_path"].as_str()
+                }
+                _ => None,
             };
             let checked_repo = validate_space_target(daemon, &host, repo_to_check)?;
-            let repo_change = repo_change.map(|change| change.and(checked_repo.as_deref()));
             daemon
                 .lock_store()
                 .update_space(
@@ -1640,7 +1645,8 @@ fn handle_method(
                         icon: text("icon"),
                         color: text("color"),
                         instructions: text("instructions"),
-                        default_repo_path: repo_change,
+                        default_repo_path: new_repo.and(checked_repo.as_deref()),
+                        clear_default_repo_path: clear_repo,
                         default_host: text("default_host"),
                     },
                 )
@@ -1664,8 +1670,7 @@ fn handle_method(
             let body = param_str(params, "body")?;
             let operation_id = params.get("operation_id").and_then(|v| v.as_str());
             let space = param_space(daemon, params)?;
-            let space_host = daemon.lock_store().space(&space).map_err(store_err)?
-                ["default_host"]
+            let space_host = daemon.lock_store().space(&space).map_err(store_err)?["default_host"]
                 .as_str()
                 .unwrap_or("local")
                 .to_owned();
@@ -2424,7 +2429,8 @@ fn manager_loop(daemon: &Daemon) {
                 let result = run_reception_inner(daemon, &turn);
                 let mut store = daemon.lock_store();
                 if let Err(error) = &result {
-                    let _ = store.add_reception_message(&turn.space_id,
+                    let _ = store.add_reception_message(
+                        &turn.space_id,
                         "system",
                         &format!("reception agent error: {error}"),
                         Some(&json!({"turn_id": turn.id})),
@@ -2557,7 +2563,8 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
             Some("reply") => {
                 if let Some(body) = action["body"].as_str() {
                     let mut store = daemon.lock_store();
-                    let _ = store.add_reception_message(&turn.space_id,
+                    let _ = store.add_reception_message(
+                        &turn.space_id,
                         "reception",
                         body,
                         Some(&json!({"turn_id": turn.id, "action_index": action_index})),
@@ -2567,8 +2574,12 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
             Some("reset") => {
                 let body = action["body"].as_str().unwrap_or("Closed.");
                 let mut store = daemon.lock_store();
-                let _ =
-                    store.add_reception_message(&turn.space_id, "reception", body, Some(&json!({"reset": true})));
+                let _ = store.add_reception_message(
+                    &turn.space_id,
+                    "reception",
+                    body,
+                    Some(&json!({"reset": true})),
+                );
             }
             Some("enqueue") => {
                 let title = action["title"].as_str().unwrap_or("Untitled task");
@@ -2593,7 +2604,8 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                 let _ = match result {
                     Ok(v) => {
                         let worker_name = v["worker_name"].as_str().unwrap_or("worker");
-                        store.add_reception_message(&turn.space_id,
+                        store.add_reception_message(
+                            &turn.space_id,
                             "reception",
                             &format!("Enqueued: {title} → {worker_name}"),
                             Some(&json!({
@@ -2603,7 +2615,8 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                             })),
                         )
                     }
-                    Err((_, e)) => store.add_reception_message(&turn.space_id,
+                    Err((_, e)) => store.add_reception_message(
+                        &turn.space_id,
                         "reception",
                         &format!("Could not enqueue: {e}"),
                         None,
@@ -2617,7 +2630,11 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                     let mut store = daemon.lock_store();
                     // A task in another space reads as missing: this
                     // manager cannot see it.
-                    if store.task_space(task_id).map_err(|e| e.to_string())?.as_ref() != Some(space)
+                    if store
+                        .task_space(task_id)
+                        .map_err(|e| e.to_string())?
+                        .as_ref()
+                        != Some(space)
                     {
                         return Err("task not found".into());
                     }
@@ -2851,7 +2868,9 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                 let op = action["op"].as_str().unwrap_or("");
                 let id = action["schedule_id"].as_str().unwrap_or("");
                 let mut store = daemon.lock_store();
-                let owned = store.schedule_space(id).map(|owner| owner.as_ref() == Some(space));
+                let owned = store
+                    .schedule_space(id)
+                    .map(|owner| owner.as_ref() == Some(space));
                 let body = match op {
                     _ if !matches!(owned, Ok(true)) => Err(owned.err().unwrap_or_else(|| {
                         store::StoreError::Rejected("not_found", "schedule not found".into())
@@ -2875,7 +2894,8 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
             }
             Some(other) => {
                 let mut store = daemon.lock_store();
-                let _ = store.add_reception_message(&turn.space_id,
+                let _ = store.add_reception_message(
+                    &turn.space_id,
                     "system",
                     &format!("manager produced unknown action type: {other}"),
                     None,
@@ -2889,7 +2909,8 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
         // diagnosable from the chat instead of silently doing nothing.
         let preview: String = raw.chars().take(2000).collect();
         let mut store = daemon.lock_store();
-        let _ = store.add_reception_message(&turn.space_id,
+        let _ = store.add_reception_message(
+            &turn.space_id,
             "system",
             &format!("reception produced no actions; raw output:\n{preview}"),
             None,

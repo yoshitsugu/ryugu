@@ -11,7 +11,7 @@
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -251,9 +251,6 @@ CREATE TABLE IF NOT EXISTS inbox_items (
     created_at INTEGER NOT NULL,
     answered_at INTEGER
 );
-CREATE UNIQUE INDEX IF NOT EXISTS inbox_open_dedupe_per_attempt
-    ON inbox_items(dedupe_key, IFNULL(attempt_id, ''))
-    WHERE dedupe_key IS NOT NULL AND status = 'open';
 CREATE TABLE IF NOT EXISTS decisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     request_id TEXT NOT NULL REFERENCES inbox_items(request_id),
@@ -603,6 +600,16 @@ pub struct NewSpace<'a> {
     pub default_host: &'a str,
 }
 
+/// A Rex session that becomes a worker.
+pub struct AdoptedSession<'a> {
+    pub name: &'a str,
+    pub session_label: &'a str,
+    pub session_id: Option<&'a str>,
+    pub host: &'a str,
+    pub repo_path: Option<&'a str>,
+    pub blocks: &'a [Value],
+}
+
 /// Changes to a space; `None` leaves a field as it is.
 #[derive(Default)]
 pub struct SpaceChanges<'a> {
@@ -610,8 +617,9 @@ pub struct SpaceChanges<'a> {
     pub icon: Option<&'a str>,
     pub color: Option<&'a str>,
     pub instructions: Option<&'a str>,
-    /// `Some(None)` clears the default repository.
-    pub default_repo_path: Option<Option<&'a str>>,
+    pub default_repo_path: Option<&'a str>,
+    /// Clears the default repository; wins over `default_repo_path`.
+    pub clear_default_repo_path: bool,
     pub default_host: Option<&'a str>,
 }
 
@@ -716,8 +724,7 @@ impl Store {
 
     fn initialize(conn: Connection, auto_limit: AutoLimitBasis) -> StoreResult<Self> {
         conn.execute_batch(SCHEMA)?;
-        // Replaced by inbox_open_dedupe_per_attempt: a dedupe key is scoped to
-        // one attempt, so two workers may use the same key at once.
+        // Replaced by inbox_open_dedupe_scoped (see migrate_spaces).
         conn.execute_batch("DROP INDEX IF EXISTS inbox_open_dedupe;")?;
         for migration in [
             "ALTER TABLE tasks ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
@@ -957,8 +964,15 @@ impl Store {
                     [pending_alerts_key(&SpaceId::default_space())],
                 )?;
             }
+            // A dedupe key is scoped to one attempt, so two workers may use
+            // the same key at once, and to one space for the manager's own
+            // questions. Replaces inbox_open_dedupe_per_attempt.
             conn.execute_batch(
-                "CREATE UNIQUE INDEX IF NOT EXISTS spaces_active_name
+                "DROP INDEX IF EXISTS inbox_open_dedupe_per_attempt;
+                 CREATE UNIQUE INDEX IF NOT EXISTS inbox_open_dedupe_scoped
+                     ON inbox_items(dedupe_key, IFNULL(attempt_id, ''), IFNULL(space_id, ''))
+                     WHERE dedupe_key IS NOT NULL AND status = 'open';
+                 CREATE UNIQUE INDEX IF NOT EXISTS spaces_active_name
                      ON spaces(name COLLATE NOCASE) WHERE archived=0;
                  CREATE INDEX IF NOT EXISTS workers_space ON workers(space_id, archived);
                  CREATE INDEX IF NOT EXISTS reception_space ON reception_messages(space_id, id);
@@ -1166,8 +1180,7 @@ impl Store {
                 .chars()
                 .next()
                 .and_then(|c| c.to_uppercase().next())
-                .map(String::from)
-                .unwrap_or_default(),
+                .map_or_default(String::from),
         };
         validate_space_icon(&icon)?;
         if let Some(color) = new.color {
@@ -1267,7 +1280,7 @@ impl Store {
                  icon=COALESCE(?3, icon),
                  color=COALESCE(?4, color),
                  instructions=COALESCE(?5, instructions),
-                 default_repo_path=CASE WHEN ?6 THEN ?7 ELSE default_repo_path END,
+                 default_repo_path=CASE WHEN ?6 THEN NULL ELSE COALESCE(?7, default_repo_path) END,
                  default_host=COALESCE(?8, default_host),
                  updated_at=?9
              WHERE id=?1",
@@ -1277,8 +1290,8 @@ impl Store {
                 changes.icon,
                 changes.color,
                 changes.instructions,
-                changes.default_repo_path.is_some(),
-                changes.default_repo_path.flatten(),
+                changes.clear_default_repo_path,
+                changes.default_repo_path,
                 changes.default_host,
                 now
             ],
@@ -2992,11 +3005,8 @@ impl Store {
                 idempotency_key: Some(&key),
                 ..UnvalidatedEnqueueRequest::default()
             })?;
-            let v = self.enqueue_request_with_cmd(
-                req,
-                None,
-                Some(&SpaceId::from_generated(space)),
-            )?;
+            let v =
+                self.enqueue_request_with_cmd(req, None, Some(&SpaceId::from_generated(space)))?;
             let task_id = v["task_id"].as_str().unwrap_or("").to_string();
             self.conn.execute(
                 "UPDATE schedules SET last_task_id=?2, last_fired_at=?3 WHERE id=?1",
@@ -3852,27 +3862,25 @@ impl Store {
         drop(stmt);
         // Pacing, per space: if an alert is already unread (no user
         // message since), queue further alerts instead of flooding the chat.
-        let mut unread: HashMap<String, bool> = HashMap::new();
+        // Spaces whose latest alert is still unread.
+        let mut unread: HashSet<String> = HashSet::new();
         for (id, title, status, space) in rows {
             self.conn.execute(
                 "INSERT OR IGNORE INTO manager_alerts(task_id, created_at) VALUES (?1, ?2)",
                 params![id, now_secs()],
             )?;
             let space = SpaceId::from_generated(space);
-            let space_unread = match unread.get(space.as_str()) {
-                Some(value) => *value,
-                None => {
-                    let (last_user, last_alert): (i64, i64) = self.conn.query_row(
-                        "SELECT
-                           (SELECT COALESCE(MAX(id),0) FROM reception_messages
-                            WHERE role='user' AND space_id=?1),
-                           (SELECT COALESCE(MAX(id),0) FROM reception_messages
-                            WHERE role='reception' AND body LIKE '⚠️%' AND space_id=?1)",
-                        [space.as_str()],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )?;
-                    last_alert > last_user
-                }
+            let space_unread = unread.contains(space.as_str()) || {
+                let (last_user, last_alert): (i64, i64) = self.conn.query_row(
+                    "SELECT
+                       (SELECT COALESCE(MAX(id),0) FROM reception_messages
+                        WHERE role='user' AND space_id=?1),
+                       (SELECT COALESCE(MAX(id),0) FROM reception_messages
+                        WHERE role='reception' AND body LIKE '⚠️%' AND space_id=?1)",
+                    [space.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                last_alert > last_user
             };
             if space_unread {
                 let key = pending_alerts_key(&space);
@@ -3888,7 +3896,7 @@ impl Store {
                     None,
                 )?;
             }
-            unread.insert(space.as_str().to_owned(), true);
+            unread.insert(space.as_str().to_owned());
         }
         Ok(())
     }
@@ -3896,13 +3904,16 @@ impl Store {
     pub fn adopt_worker(
         &mut self,
         space: &SpaceId,
-        name: &str,
-        session_label: &str,
-        session_id: Option<&str>,
-        host: &str,
-        repo_path: Option<&str>,
-        blocks: &[Value],
+        session: &AdoptedSession<'_>,
     ) -> StoreResult<Value> {
+        let AdoptedSession {
+            name,
+            session_label,
+            session_id,
+            host,
+            repo_path,
+            blocks,
+        } = *session;
         if let Some((existing, existing_space)) = self
             .conn
             .query_row(
@@ -4232,7 +4243,8 @@ mod tests {
     #[test]
     fn reception_messages_roundtrip() {
         let mut s = Store::open_in_memory().unwrap();
-        s.add_reception_message(&d(), "user", "hello", None).unwrap();
+        s.add_reception_message(&d(), "user", "hello", None)
+            .unwrap();
         s.add_reception_message(
             &d(),
             "reception",
@@ -5004,6 +5016,361 @@ mod tests {
     fn reopen(s: Store, auto_limit: AutoLimitBasis) -> Store {
         let Store { conn, .. } = s;
         Store::initialize(conn, auto_limit).unwrap()
+    }
+
+    fn space(s: &mut Store, name: &str) -> SpaceId {
+        let created = s
+            .create_space(&NewSpace {
+                name: SpaceName::parse(name).unwrap(),
+                icon: None,
+                color: None,
+                instructions: "",
+                default_repo_path: None,
+                default_host: "local",
+            })
+            .unwrap();
+        SpaceId::from_generated(created["space_id"].as_str().unwrap())
+    }
+
+    fn enqueue_in(s: &mut Store, space: &SpaceId, title: &str) -> Value {
+        let req = EnqueueRequest::parse(UnvalidatedEnqueueRequest {
+            title,
+            brief: "brief",
+            ..UnvalidatedEnqueueRequest::default()
+        })
+        .unwrap();
+        s.enqueue_request_with_cmd(req, None, Some(space)).unwrap()
+    }
+
+    fn reception_payload() -> Value {
+        json!({
+            "summary": "s", "decision_needed": "d", "background": "b",
+            "impact": "i", "recommendation": "r"
+        })
+    }
+
+    /// Makes the database look like one created before spaces existed.
+    fn as_pre_space_db(s: &Store) {
+        s.conn
+            .execute_batch(
+                "DROP INDEX workers_space;
+                 DROP INDEX inbox_open_dedupe_scoped;
+                 DROP INDEX reception_space;
+                 DROP INDEX schedules_space;
+                 DROP INDEX spaces_active_name;
+                 ALTER TABLE workers DROP COLUMN space_id;
+                 ALTER TABLE reception_messages DROP COLUMN space_id;
+                 ALTER TABLE schedules DROP COLUMN space_id;
+                 ALTER TABLE inbox_items DROP COLUMN space_id;
+                 DELETE FROM spaces;
+                 UPDATE settings SET key='pending_alerts' WHERE key='pending_alerts:space_default';
+                 CREATE UNIQUE INDEX inbox_open_dedupe_per_attempt
+                     ON inbox_items(dedupe_key, IFNULL(attempt_id, ''))
+                     WHERE dedupe_key IS NOT NULL AND status = 'open';",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn upgrade_moves_everything_into_the_default_space() {
+        let mut s = Store::open_in_memory().unwrap();
+        let task = enqueue(&mut s, "old work");
+        s.add_reception_message(&d(), "user", "hello", None)
+            .unwrap();
+        s.add_reception_message(&d(), "reception", "hi", None)
+            .unwrap();
+        s.ask_human(None, None, "reception_question", &reception_payload(), None)
+            .unwrap();
+        s.create_schedule(
+            &d(),
+            &ScheduleSpec::parse(UnvalidatedScheduleSpec {
+                title: "nightly",
+                brief: "b",
+                kind: "daily",
+                daily_hhmm: Some("03:00"),
+                ..UnvalidatedScheduleSpec::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        s.set_setting(&pending_alerts_key(&d()), r#"["a" failed"#)
+            .unwrap();
+        as_pre_space_db(&s);
+
+        let s = reopen(s, TEST_AUTO_LIMIT);
+        let snap = s.snapshot(&d()).unwrap();
+        assert_eq!(snap["space"]["name"], "default");
+        assert_eq!(snap["tasks"][0]["task_id"], task.as_str());
+        assert_eq!(snap["workers"].as_array().unwrap().len(), 1);
+        assert_eq!(snap["reception_messages"].as_array().unwrap().len(), 2);
+        assert_eq!(snap["inbox"].as_array().unwrap().len(), 1);
+        assert_eq!(snap["schedules"].as_array().unwrap().len(), 1);
+        // What was there before the upgrade counts as read.
+        assert_eq!(snap["space"]["unread"], false);
+        assert_eq!(
+            s.setting(&pending_alerts_key(&d())).unwrap().as_deref(),
+            Some(r#"["a" failed"#)
+        );
+        assert_eq!(s.setting("pending_alerts").unwrap(), None);
+        let old_index: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type='index' AND name='inbox_open_dedupe_per_attempt'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_index, 0);
+
+        // Opening again changes nothing.
+        let s = reopen(s, TEST_AUTO_LIMIT);
+        assert_eq!(s.list_spaces().unwrap().as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn spaces_keep_their_conversation_workers_and_inbox_apart() {
+        let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
+        let home = enqueue(&mut s, "default task");
+        let away = enqueue_in(&mut s, &work, "work task");
+        assert_eq!(away["space_id"], work.as_str());
+        s.submit_manager_message(&work, "for work", None, "local")
+            .unwrap();
+        s.submit_manager_message(&d(), "for default", None, "local")
+            .unwrap();
+        s.ask_human_in(
+            Some(&work),
+            None,
+            None,
+            "reception_question",
+            &reception_payload(),
+            Some("same-key"),
+        )
+        .unwrap();
+        // The same dedupe key in another space is another question.
+        let other = s
+            .ask_human_in(
+                None,
+                None,
+                None,
+                "reception_question",
+                &reception_payload(),
+                Some("same-key"),
+            )
+            .unwrap();
+        assert_eq!(other["deduplicated"], false);
+
+        let snap = s.snapshot(&work).unwrap();
+        let titles: Vec<_> = snap["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, ["work task"]);
+        assert_eq!(snap["workers"].as_array().unwrap().len(), 1);
+        assert_eq!(snap["reception_messages"][0]["body"], "for work");
+        assert_eq!(snap["reception_messages"].as_array().unwrap().len(), 1);
+        assert_eq!(snap["inbox"].as_array().unwrap().len(), 1);
+        // Slots and limits stay daemon-wide.
+        assert_eq!(
+            snap["worker_limit"],
+            s.snapshot(&d()).unwrap()["worker_limit"]
+        );
+
+        let snap = s.snapshot(&d()).unwrap();
+        assert_eq!(snap["tasks"][0]["task_id"], home.as_str());
+        assert_eq!(snap["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(snap["reception_messages"][0]["body"], "for default");
+        assert_eq!(snap["inbox"].as_array().unwrap().len(), 1);
+
+        let spaces = snap["spaces"].as_array().unwrap();
+        assert_eq!(spaces.len(), 2);
+        assert_eq!(spaces[0]["name"], "default");
+        assert_eq!(spaces[1]["name"], "Work");
+        assert_eq!(spaces[1]["needs_you"], 1);
+
+        // Turns carry their space, in the order they were sent.
+        let turn = s.claim_next_manager_turn().unwrap().unwrap();
+        assert_eq!(turn.space_id, work);
+        assert!(s.manager_busy(&work));
+        assert!(s.manager_busy(&d()));
+        s.finish_manager_turn(&turn.id, None).unwrap();
+        assert!(!s.manager_busy(&work));
+        let turn = s.claim_next_manager_turn().unwrap().unwrap();
+        assert!(turn.space_id.is_default());
+        let history = s
+            .reception_history_until(&d(), turn.message_id, 50)
+            .unwrap();
+        assert_eq!(history.len(), 1);
+    }
+
+    #[test]
+    fn follow_ups_stay_in_their_workers_space() {
+        let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
+        let first = enqueue_in(&mut s, &work, "first");
+        let follow_up = |space: Option<&SpaceId>, s: &mut Store| {
+            let req = EnqueueRequest::parse(UnvalidatedEnqueueRequest {
+                title: "again",
+                brief: "b",
+                worker_id: first["worker_id"].as_str(),
+                ..UnvalidatedEnqueueRequest::default()
+            })
+            .unwrap();
+            s.enqueue_request_with_cmd(req, None, space)
+        };
+        let err = follow_up(Some(&d()), &mut s).unwrap_err();
+        assert!(matches!(err, StoreError::Rejected("invalid_argument", _)));
+        // Without a space it stays where its worker is.
+        let again = follow_up(None, &mut s).unwrap();
+        assert_eq!(again["space_id"], work.as_str());
+        assert_eq!(
+            s.snapshot(&work).unwrap()["tasks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            s.task_space(again["task_id"].as_str().unwrap()).unwrap(),
+            Some(work)
+        );
+    }
+
+    #[test]
+    fn alerts_go_to_the_space_of_the_worker_and_wait_there() {
+        let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
+        for title in ["one", "two"] {
+            let created = enqueue_in(&mut s, &work, title);
+            let task = created["task_id"].as_str().unwrap().to_owned();
+            let claim = s.claim_next().unwrap().unwrap();
+            assert_eq!(claim.task_id, task);
+            s.confirm_spawn(&claim.operation_id, &claim.attempt_id, "1", None, None)
+                .unwrap();
+            s.worker_exited(&claim.attempt_id, 1).unwrap();
+        }
+        s.manager_alerts().unwrap();
+        let alerts = |s: &Store, space: &SpaceId| {
+            s.reception_history(space, 50)
+                .unwrap()
+                .into_iter()
+                .filter(|m| m["body"].as_str().unwrap().starts_with("⚠️"))
+                .count()
+        };
+        assert_eq!(alerts(&s, &work), 1);
+        assert_eq!(alerts(&s, &d()), 0);
+        // The second waits for the user's next message in that space.
+        assert!(
+            s.setting(&pending_alerts_key(&work))
+                .unwrap()
+                .unwrap()
+                .contains("two")
+        );
+        s.submit_manager_message(&d(), "hello", None, "local")
+            .unwrap();
+        assert_eq!(alerts(&s, &work), 1);
+        s.submit_manager_message(&work, "hello", None, "local")
+            .unwrap();
+        assert_eq!(alerts(&s, &work), 2);
+    }
+
+    #[test]
+    fn schedules_fire_into_their_space() {
+        let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
+        s.create_schedule(
+            &work,
+            &ScheduleSpec::parse(UnvalidatedScheduleSpec {
+                title: "hourly",
+                brief: "b",
+                kind: "interval",
+                interval_secs: Some(3600),
+                ..UnvalidatedScheduleSpec::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(s.list_schedules(&d()).unwrap(), json!([]));
+        let fired = s.fire_due_schedules(now_secs() + 7200).unwrap();
+        assert_eq!(fired.len(), 1);
+        assert_eq!(s.task_space(&fired[0]).unwrap(), Some(work));
+    }
+
+    #[test]
+    fn spaces_are_created_renamed_and_read() {
+        let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
+        let created = s.space(&work).unwrap();
+        assert_eq!(created["icon"], "W");
+        assert!(SPACE_COLORS.contains(&created["color"].as_str().unwrap()));
+        assert_eq!(s.resolve_space("work").unwrap(), work);
+        assert_eq!(s.resolve_space(work.as_str()).unwrap(), work);
+        assert!(s.resolve_space("nope").is_err());
+
+        let taken = s.create_space(&NewSpace {
+            name: SpaceName::parse("WORK").unwrap(),
+            icon: None,
+            color: None,
+            instructions: "",
+            default_repo_path: None,
+            default_host: "local",
+        });
+        assert!(matches!(taken, Err(StoreError::Rejected("conflict", _))));
+        let bad_color = s.update_space(
+            &work,
+            &SpaceChanges {
+                color: Some("chartreuse"),
+                ..SpaceChanges::default()
+            },
+        );
+        assert!(matches!(
+            bad_color,
+            Err(StoreError::Rejected("invalid_argument", _))
+        ));
+        let renamed = s
+            .update_space(
+                &work,
+                &SpaceChanges {
+                    name: Some(SpaceName::parse("Office").unwrap()),
+                    instructions: Some("Be brief."),
+                    default_repo_path: Some("/repo"),
+                    ..SpaceChanges::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(renamed["name"], "Office");
+        assert_eq!(renamed["instructions"], "Be brief.");
+        assert_eq!(renamed["default_repo_path"], "/repo");
+        let cleared = s
+            .update_space(
+                &work,
+                &SpaceChanges {
+                    clear_default_repo_path: true,
+                    ..SpaceChanges::default()
+                },
+            )
+            .unwrap();
+        assert!(cleared["default_repo_path"].is_null());
+        assert_eq!(cleared["instructions"], "Be brief.");
+
+        let reply = s
+            .add_reception_message(&work, "reception", "done", None)
+            .unwrap();
+        let id = reply["id"].as_i64().unwrap();
+        assert_eq!(s.space(&work).unwrap()["unread"], true);
+        assert!(s.mark_space_read(&work, id + 1).is_err());
+        s.mark_space_read(&work, id).unwrap();
+        assert_eq!(s.space(&work).unwrap()["unread"], false);
+        // It only moves forward.
+        s.mark_space_read(&work, 0).unwrap();
+        assert_eq!(s.space(&work).unwrap()["last_read_message_id"], id);
+        // The user's own messages never make a space unread.
+        s.submit_manager_message(&work, "hi", None, "local")
+            .unwrap();
+        assert_eq!(s.space(&work).unwrap()["unread"], false);
     }
 
     /// Makes the database look like one created before the automatic

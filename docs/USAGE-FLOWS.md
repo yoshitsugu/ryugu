@@ -181,6 +181,26 @@ popover to stop the block.
   host and session label. Open that session in the Rex client. From the CLI,
   use `ryugu-cli handoff --worker ID`.
 
+## Flow 10.5: Spaces
+
+A space keeps one area of work apart: its own manager conversation,
+workers, INBOX and schedules. Everything from before spaces is in the
+`default` space. Worker slots and the worker limit are shared by all
+spaces.
+
+1. Add a space: `ryugu-cli space-add --name work [--repo PATH]
+   [--host H] [--instructions TEXT]`. The repository and host are the
+   space's defaults for new workers; the instructions go to its manager
+   on every turn.
+2. Work in it with `--space work` on `chat`, `chat-log`, `status`,
+   `inbox`, `enqueue`, `schedule` and `schedules`, or set
+   `RYUGU_SPACE=work` for a shell. Without either, commands use
+   `default`.
+3. `ryugu-cli spaces` lists the spaces with what waits in each.
+   `status` names the space and how many items need you elsewhere.
+4. Change a space with `ryugu-cli space-set --space work [--name N]
+   [--repo PATH | --repo ""] [--host H] [--instructions TEXT]`.
+
 ## Flow 11: Move the control device from desktop to laptop
 
 1. Leave the daemon and manager state running normally on the desktop.

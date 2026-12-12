@@ -532,7 +532,7 @@ impl EnqueueRequest {
 }
 
 /// Unvalidated schedule input as received from JSON or another caller.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct UnvalidatedScheduleSpec<'a> {
     pub title: &'a str,
     pub brief: &'a str,

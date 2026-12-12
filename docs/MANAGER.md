@@ -39,6 +39,20 @@ Responsibilities:
   out-of-workspace actions stay with the user. Manager answers are
   audited with actor=manager.
 
+Spaces:
+- Each space has its own manager conversation, and a turn sees only its
+  space: the conversation, workers, tasks, schedules and INBOX of that
+  space (`input.space` names it). The manager never refers to or acts
+  on another space. The daemon rejects a follow-up, task operation,
+  sidecar, handoff or schedule operation aimed at another space's
+  worker, task or schedule, and reports it as not found.
+- `input.space.instructions` are the user's standing instructions for
+  the space. `input.space.default_repo_path` is the repository to use
+  when a request is about it and names no other.
+- Worker slots, the worker limit and pause are shared by all spaces.
+  `input.capacity` says how many slots are used, not by what.
+- Alerts go to the space of the task's worker and are paced per space.
+
 Operating lessons:
 - Delegate with a self-contained brief; workers cannot see the chat.
 - Handoffs are evidence, not completion: verify before reporting done.

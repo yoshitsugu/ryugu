@@ -41,4 +41,33 @@ DONE=$($CLI status | grep -c ' done ' || true)
 echo "done count: $DONE"
 [ "$DONE" = "3" ]
 find "$STATE/workspaces" -name ryugu-result.txt | sort
+
+# Spaces keep their conversation, tasks and schedules apart.
+has() { grep -qF -- "$2" <<<"$1"; }
+must_have() { has "$1" "$2" || { echo "missing: $2"; exit 1; }; }
+must_lack() { ! has "$1" "$2" || { echo "unexpected: $2"; exit 1; }; }
+$CLI space-add --name work --instructions "Work only."
+SPACES=$($CLI spaces)
+echo "$SPACES"
+[ "$(wc -l <<<"$SPACES")" = "2" ]
+$CLI chat --space work --text "list scheduled tasks"
+must_have "$($CLI chat-log --space work)" "list scheduled tasks"
+must_lack "$($CLI chat-log)" "list scheduled tasks"
+$CLI schedule --space work --title "nightly" --brief "b" --daily 03:00
+must_have "$($CLI schedules --space work)" "nightly"
+must_lack "$($CLI schedules)" "nightly"
+T4=$(RYUGU_SPACE=work $CLI enqueue --title "task four" --brief "in work")
+echo "enqueued in work: $T4"
+sleep 1
+WORK_STATUS=$(RYUGU_SPACE=work $CLI status)
+must_have "$WORK_STATUS" "task four"
+DEFAULT_STATUS=$($CLI status)
+must_lack "$DEFAULT_STATUS" "task four"
+# The permission card of task four waits in the work space.
+must_have "$DEFAULT_STATUS" "need you in other spaces"
+# A follow-up cannot be sent to a worker of another space.
+W4=$(grep -oE 'worker_[0-9a-f]+' <<<"$WORK_STATUS" | head -1)
+if $CLI enqueue --space default --title "x" --brief "y" --worker "$W4"; then
+  echo "cross-space follow-up was accepted"; exit 1
+fi
 echo "E2E OK (state: $STATE)"

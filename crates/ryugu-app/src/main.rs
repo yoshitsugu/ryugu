@@ -6,6 +6,7 @@
 //! button click (no keyboard shortcut, no voice) by design.
 
 mod attention;
+mod spaces;
 
 use attention::Notice;
 use gtk4::prelude::*;
@@ -81,6 +82,21 @@ struct State {
     failure_notices: HashSet<String>,
     /// Minute of the clock the inbox waiting times were drawn at.
     inbox_minute: i64,
+    /// The space shown, by id: the one last shown on this connection until
+    /// the daemon answers, `None` with a daemon without spaces, whose
+    /// requests then name no space.
+    space: Option<String>,
+    /// What each space showed when the operator last left it.
+    space_views: HashMap<String, spaces::SpaceView>,
+    /// Where the chat goes after the next rebuild, once a space is shown
+    /// again.
+    chat_restore: Option<spaces::ChatAt>,
+    /// The space and message of a `mark_space_read` call in flight.
+    read_inflight: Option<(String, i64)>,
+    /// The space whose default host the placement selector was set from.
+    placement_space: Option<String>,
+    /// What the rail was last drawn from.
+    last_rail: String,
 }
 
 struct TerminalTab {
@@ -131,6 +147,13 @@ struct Ui {
     queue_list: gtk4::ListBox,
     wq_notebook: gtk4::Notebook,
     workers_page: gtk4::Box,
+    /// The space rail and the column of buttons inside it.
+    rail: gtk4::ScrolledWindow,
+    rail_box: gtk4::Box,
+    /// MANAGER's title; with spaces it names the space and opens their menu.
+    chat_title: gtk4::Button,
+    /// The space's default repository and placement, under the title.
+    chat_meta: gtk4::Label,
 }
 
 const CSS: &str = r"
@@ -286,12 +309,80 @@ dropdown > button {
     min-height: 22px; padding: 2px 8px; font-family: sans-serif; font-size: 13px;
 }
 dropdown > button:hover { background-color: #1d2027; color: #eceef2; }
+/* Spaces: the rail at the far left, one 36px button per space. */
+.space-rail { background-color: #0b0c10; border-right: 1px solid #1a1d24; }
+.space-sel { border-radius: 0 2px 2px 0; background-color: transparent; }
+.space-sel.selected { background-color: #eceef2; }
+button.space-btn {
+    min-height: 36px; min-width: 36px; padding: 0; border: none;
+    border-radius: 8px; box-shadow: none; color: #ffffff;
+    font-family: sans-serif; font-size: 13px; font-weight: 600;
+}
+button.space-btn:hover { filter: brightness(1.15); }
+button.space-blue { background-color: #2f5f9a; }
+button.space-teal { background-color: #2f6f5e; }
+button.space-green { background-color: #3d6e3a; }
+button.space-amber { background-color: #a0662f; }
+button.space-coral { background-color: #9a5546; }
+button.space-red { background-color: #8f3f4a; }
+button.space-pink { background-color: #8a4f7d; }
+button.space-purple { background-color: #6f5fe0; }
+button.space-gray { background-color: #2a2d38; color: #9aa0ad; }
+button.space-add {
+    background-color: transparent; color: #7f8694;
+    border: 1px dashed #3a404c; font-weight: 400; font-size: 13px;
+}
+button.space-add:hover { color: #eceef2; border-color: #7f8694; }
+.space-rule { background-color: #22262f; }
+.space-count {
+    background-color: #f0a35e; color: #101216;
+    border: 2px solid #0b0c10; border-radius: 8px;
+    min-width: 12px; min-height: 12px; padding: 0 2px;
+    font-family: sans-serif; font-size: 10px; font-weight: 700;
+}
+.space-dot {
+    background-color: #5aa8ff; border: 2px solid #0b0c10; border-radius: 6px;
+    min-width: 6px; min-height: 6px;
+}
+button.space-swatch {
+    min-height: 24px; min-width: 24px; padding: 0; border: none;
+    border-radius: 4px; box-shadow: none;
+}
+button.space-swatch:checked { box-shadow: 0 0 0 2px #eceef2; }
+button.pane-title-button {
+    background-color: transparent; border: none; box-shadow: none;
+    color: #7f8694; font-size: 10px; font-weight: 600; letter-spacing: 0.8px;
+    padding: 0; min-height: 20px;
+}
+button.pane-title-button:hover { color: #eceef2; background-color: #1d2027; }
+button.pane-title-button:disabled { color: #7f8694; background-color: transparent; }
+.pane-meta { color: #7f8694; font-family: sans-serif; font-size: 11px; }
+.field-label { color: #aeb4c0; font-family: sans-serif; font-size: 11px; font-weight: 600; }
+.hint { color: #7f8694; font-family: sans-serif; font-size: 11px; }
+.error-text { color: #eda3ad; font-family: sans-serif; font-size: 13px; }
+.text-area { border: 1px solid #2a2f39; border-radius: 4px; }
+.text-area textview, .text-area text { background-color: #171a20; color: #e6e8ec; }
 ";
 
 #[derive(Clone)]
 struct AppSettings {
     font_family: String,
     font_size: u32,
+    /// Whether the space rail is shown.
+    show_spaces: bool,
+    /// The space last shown on each connection profile, by profile name.
+    last_spaces: HashMap<String, String>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            font_family: "monospace".into(),
+            font_size: 13,
+            show_spaces: true,
+            last_spaces: HashMap::new(),
+        }
+    }
 }
 
 fn settings_path() -> std::path::PathBuf {
@@ -300,10 +391,7 @@ fn settings_path() -> std::path::PathBuf {
 }
 
 fn load_settings() -> AppSettings {
-    let mut st = AppSettings {
-        font_family: "monospace".into(),
-        font_size: 13,
-    };
+    let mut st = AppSettings::default();
     if let Ok(body) = std::fs::read_to_string(settings_path())
         && let Ok(v) = serde_json::from_str::<Value>(&body)
     {
@@ -312,6 +400,15 @@ fn load_settings() -> AppSettings {
         }
         if let Some(n) = v["font_size"].as_u64() {
             st.font_size = u32::try_from(n).unwrap_or(u32::MAX).clamp(9, 24);
+        }
+        if let Some(show) = v["show_spaces"].as_bool() {
+            st.show_spaces = show;
+        }
+        if let Some(last) = v["last_spaces"].as_object() {
+            st.last_spaces = last
+                .iter()
+                .filter_map(|(profile, space)| Some((profile.clone(), space.as_str()?.to_owned())))
+                .collect();
         }
     }
     st
@@ -324,8 +421,27 @@ fn save_settings(st: &AppSettings) {
     }
     let _ = std::fs::write(
         path,
-        json!({"font_family": st.font_family, "font_size": st.font_size}).to_string(),
+        json!({
+            "font_family": st.font_family,
+            "font_size": st.font_size,
+            "show_spaces": st.show_spaces,
+            "last_spaces": st.last_spaces,
+        })
+        .to_string(),
     );
+}
+
+fn current_settings() -> AppSettings {
+    SETTINGS.with(|s| s.borrow().clone()).unwrap_or_default()
+}
+
+/// Changes the settings in memory and on disk.
+fn update_settings(change: impl FnOnce(&mut AppSettings)) -> AppSettings {
+    let mut st = current_settings();
+    change(&mut st);
+    SETTINGS.with(|s| *s.borrow_mut() = Some(st.clone()));
+    save_settings(&st);
+    st
 }
 
 thread_local! {
@@ -598,6 +714,7 @@ fn start_connection(ui: &Rc<Ui>) {
     *ui.snapshot_inflight.borrow_mut() = false;
     // The cleared callbacks would have released these.
     ui.state.borrow_mut().seen_inflight.clear();
+    ui.state.borrow_mut().read_inflight = None;
     // The notification watch is kept: reconnecting to the same daemon
     // notifies what changed while it was out of reach.
     *ui.connection.borrow_mut() = None;
@@ -637,6 +754,10 @@ fn poll_connection(ui: &Rc<Ui>) {
 fn clear_connection_view(ui: &Rc<Ui>) {
     withdraw_all_notices(ui);
     *ui.state.borrow_mut() = State::default();
+    // Each connection has its own spaces; its rail comes with its first
+    // snapshot.
+    spaces::forget_rail(ui);
+    spaces::restore_last_space(ui);
     update_attention_titles(ui, 0);
     ui.inbox_title.set_text("INBOX");
     ui.wq_notebook
@@ -737,10 +858,6 @@ fn build_ui(app: &adw::Application) {
     let settings_btn = gtk4::Button::with_label("⚙");
     settings_btn.set_tooltip_text(Some("Settings"));
     header.pack_end(&settings_btn);
-    {
-        let window2 = window.clone();
-        settings_btn.connect_clicked(move |_| open_settings(&window2));
-    }
 
     // Reception chat pane
     let chat_list = gtk4::ListBox::new();
@@ -765,12 +882,26 @@ fn build_ui(app: &adw::Application) {
     chat_input_row.append(&chat_entry);
     chat_input_row.append(&chat_send);
     let chat_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    let chat_title = gtk4::Label::new(Some("MANAGER"));
+    // A button only so that, with spaces, it can open their menu; a daemon
+    // without spaces leaves it insensitive.
+    let chat_title = gtk4::Button::with_label("MANAGER");
+    chat_title.add_css_class("pane-title-button");
     chat_title.set_halign(gtk4::Align::Start);
-    chat_title.set_selectable(true);
-    chat_title.add_css_class("pane-title");
-    chat_title.set_margin_start(8);
-    chat_pane.append(&chat_title);
+    chat_title.set_sensitive(false);
+    let chat_meta = gtk4::Label::new(None);
+    chat_meta.add_css_class("pane-meta");
+    chat_meta.set_halign(gtk4::Align::Start);
+    chat_meta.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+    chat_meta.set_visible(false);
+    if let Some(label) = chat_title.child().and_downcast::<gtk4::Label>() {
+        label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    }
+    let chat_head = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    // Pane titles start 16px from the column edge.
+    chat_head.set_margin_start(8);
+    chat_head.append(&chat_title);
+    chat_head.append(&chat_meta);
+    chat_pane.append(&chat_head);
     chat_pane.append(&chat_scroll);
     chat_pane.append(&chat_input_row);
     chat_pane.set_margin_start(8);
@@ -963,9 +1094,15 @@ fn build_ui(app: &adw::Application) {
     status_row.append(&reconnect_btn);
     status_row.append(&local_btn);
 
+    let (rail, rail_box) = spaces::build_rail();
+    let body = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    body.append(&rail);
+    root_paned.set_hexpand(true);
+    body.append(&root_paned);
+
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     root.append(&header);
-    root.append(&root_paned);
+    root.append(&body);
     root.append(&status_row);
     window.set_content(Some(&root));
 
@@ -1010,7 +1147,12 @@ fn build_ui(app: &adw::Application) {
         queue_list,
         wq_notebook: wq_holder.borrow().clone().unwrap(),
         workers_page: workers_page_holder.borrow().clone().unwrap(),
+        rail,
+        rail_box,
+        chat_title,
+        chat_meta,
     });
+    spaces::connect(&ui, app, &settings_btn);
 
     // Selection handlers
     {
@@ -1113,26 +1255,39 @@ fn build_ui(app: &adw::Application) {
         });
     }
     {
-        let open_request = gio::SimpleAction::new("open-request", Some(glib::VariantTy::STRING));
+        // The target is the item's space (empty from a daemon without
+        // spaces) and its id; an item in another space switches to it.
+        let target_ty = glib::VariantTy::new("(ss)").expect("valid variant type");
+        let open_request = gio::SimpleAction::new("open-request", Some(target_ty));
         let ui2 = Rc::clone(&ui);
         open_request.connect_activate(move |_, target| {
             ui2.window.present();
             ui2.notebook.set_current_page(Some(0));
-            if let Some(request_id) = target.and_then(glib::Variant::str) {
-                ui2.state.borrow_mut().selected_request = Some(request_id.to_owned());
-                select_row(&ui2.inbox_list, Some(&request_id.to_owned()));
-                update_detail(&ui2);
+            let Some((space, request_id)) = target.and_then(glib::Variant::get::<(String, String)>)
+            else {
+                return;
+            };
+            if spaces::open_in_space(&ui2, &space, spaces::Opened::Request(request_id.clone())) {
+                return;
             }
+            ui2.state.borrow_mut().selected_request = Some(request_id.clone());
+            select_row(&ui2.inbox_list, Some(&request_id));
+            update_detail(&ui2);
         });
         app.add_action(&open_request);
-        let open_task = gio::SimpleAction::new("open-task", Some(glib::VariantTy::STRING));
+        let open_task = gio::SimpleAction::new("open-task", Some(target_ty));
         let ui2 = Rc::clone(&ui);
         open_task.connect_activate(move |_, target| {
             ui2.window.present();
             ui2.notebook.set_current_page(Some(0));
-            if let Some(task_id) = target.and_then(glib::Variant::str) {
-                select_task(&ui2, task_id);
+            let Some((space, task_id)) = target.and_then(glib::Variant::get::<(String, String)>)
+            else {
+                return;
+            };
+            if spaces::open_in_space(&ui2, &space, spaces::Opened::Task(task_id.clone())) {
+                return;
             }
+            select_task(&ui2, &task_id);
         });
         app.add_action(&open_task);
     }
@@ -1270,17 +1425,26 @@ fn build_ui(app: &adw::Application) {
             };
             let ui3 = Rc::clone(&ui2);
             let entry2 = entry.clone();
+            // The answer may come back after the operator moved to another
+            // space; it then belongs to the space the text was typed in.
+            let sent_in = ui2.state.borrow().space.clone();
             call_async(
                 &ui2,
                 "reception_send",
-                json!({
-                    "body": text,
-                    "operation_id": operation_id,
-                    "placement_host": selected_placement_host(&ui2),
-                }),
+                spaces::with_space(
+                    &ui2,
+                    json!({
+                        "body": text,
+                        "operation_id": operation_id,
+                        "placement_host": selected_placement_host(&ui2),
+                    }),
+                ),
                 MUTATION_TIMEOUT,
                 move |result| match result {
                     Ok(_) => {
+                        if spaces::sent_elsewhere(&ui3, sent_in.as_deref(), true) {
+                            return;
+                        }
                         ui3.state.borrow_mut().manager_operation_id = None;
                         *ui3.follow_chat.borrow_mut() = true;
                         entry2.set_text("");
@@ -1294,7 +1458,9 @@ fn build_ui(app: &adw::Application) {
                                 "Manager send result unknown; retry will reuse the same operation",
                             );
                         } else {
-                            if error.code() == Some("operation_conflict") {
+                            if error.code() == Some("operation_conflict")
+                                && !spaces::sent_elsewhere(&ui3, sent_in.as_deref(), false)
+                            {
                                 ui3.state.borrow_mut().manager_operation_id = None;
                             }
                             set_status(&ui3, &error.to_string());
@@ -1382,7 +1548,12 @@ fn answer_selected(ui: &Rc<Ui>, answer: &Value) {
         MUTATION_TIMEOUT,
         move |result| match result {
             Ok(_) => {
-                ui2.state.borrow_mut().selected_request = None;
+                // Another item, or another space, may be shown by now.
+                let mut st = ui2.state.borrow_mut();
+                if st.selected_request.as_deref() == Some(request_id.as_str()) {
+                    st.selected_request = None;
+                }
+                drop(st);
                 force_refresh(&ui2);
             }
             Err(error) => {
@@ -1453,17 +1624,30 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
     }
     *ui.snapshot_inflight.borrow_mut() = true;
     let ui2 = Rc::clone(ui);
-    call_async(ui, "snapshot", json!({}), SNAPSHOT_TIMEOUT, move |result| {
+    let asked = ui.state.borrow().space.clone();
+    let params = spaces::with_space(ui, json!({}));
+    call_async(ui, "snapshot", params, SNAPSHOT_TIMEOUT, move |result| {
         *ui2.snapshot_inflight.borrow_mut() = false;
         let snap = match result {
             Ok(snap) => snap,
             Err(error) => {
                 mark_request_error(&ui2, &error);
+                if asked.is_some() && error.code() == Some("not_found") {
+                    // The space was archived or the daemon lost it.
+                    spaces::fall_back_to_default(&ui2);
+                    return;
+                }
                 set_status(&ui2, &error.to_string());
                 return;
             }
         };
         mark_connected(&ui2);
+        // The operator switched spaces while this one was on its way.
+        if ui2.state.borrow().space != asked {
+            refresh(&ui2, None);
+            return;
+        }
+        spaces::take_shown_space(&ui2, &snap);
         let text = snap.to_string();
         {
             let mut st = ui2.state.borrow_mut();
@@ -1478,12 +1662,14 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
                 // Sends a mark again after one was lost; nothing changes in
                 // the snapshot until it arrives.
                 mark_selected_seen(&ui2);
+                spaces::mark_read_if_shown(&ui2);
                 return;
             }
             st.last_json = text;
             st.snapshot = snap.clone();
         }
         update_placement_selector(&ui2, &snap);
+        spaces::show_space(&ui2, &snap);
         let unseen = attention::unseen_count(&snap);
         let unseen_text = if unseen > 0 {
             format!(" · {unseen} unseen")
@@ -1498,9 +1684,21 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
                 snap["worker_limit"].as_i64().unwrap_or(0)
             ),
         );
-        let needs_you = attention::needs_you_count(&snap);
-        let needs_you_text = if needs_you > 0 {
+        // The window title and the status bar count every space; the panes
+        // count the one shown.
+        let needs_you = attention::needs_you_total(&snap);
+        let mut needs_you_text = if needs_you > 0 {
             format!(" · {needs_you} need you")
+        } else {
+            String::new()
+        };
+        let elsewhere = attention::needs_you_elsewhere(&snap);
+        if elsewhere > 0 && !ui2.rail.is_visible() {
+            let _ = write!(needs_you_text, " ({elsewhere} in other spaces)");
+        }
+        let unseen_total = attention::unseen_total(&snap);
+        let unseen_total_text = if unseen_total > 0 {
+            format!(" · {unseen_total} unseen")
         } else {
             String::new()
         };
@@ -1514,6 +1712,9 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
         update_detail(&ui2);
         update_terminal_tabs(&ui2);
         mark_selected_seen(&ui2);
+        // After the chat has its new rows and its scroll position.
+        let ui3 = Rc::clone(&ui2);
+        glib::idle_add_local_once(move || spaces::mark_read_if_shown(&ui3));
         let unknown = snap["unknown_attempts"].as_u64().unwrap_or(0);
         let busy = if snap["reception_busy"] == true {
             " · manager thinking…"
@@ -1528,7 +1729,7 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
         set_status(
             &ui2,
             &format!(
-                "workers {}/{} reserved{busy}{unknown_text}{needs_you_text}{unseen_text}",
+                "workers {}/{} reserved{busy}{unknown_text}{needs_you_text}{unseen_total_text}",
                 snap["reserved_slots"], snap["worker_limit"]
             ),
         );
@@ -1846,9 +2047,14 @@ fn rebuild_chat(ui: &Rc<Ui>, snap: &Value) {
         .cloned()
         .unwrap_or_default();
     // Follow new messages only when the reader was already at the bottom, or
-    // when they just sent one.
-    let follow =
-        ui.follow_chat.replace(false) || adj.value() + adj.page_size() >= adj.upper() - 1.0;
+    // when they just sent one. Coming back to a space puts the reader where
+    // they left it.
+    let restore = ui.state.borrow_mut().chat_restore.take();
+    let follow = match restore {
+        Some(spaces::ChatAt::Bottom) => true,
+        Some(spaces::ChatAt::Offset(_)) => false,
+        None => ui.follow_chat.replace(false) || spaces::chat_at_bottom(ui),
+    };
     clear_list(&ui.chat_list);
     for m in messages {
         let (who, color) = match m["role"].as_str() {
@@ -1872,6 +2078,8 @@ fn rebuild_chat(ui: &Rc<Ui>, snap: &Value) {
     }
     if follow {
         glib::idle_add_local_once(move || adj.set_value(adj.upper()));
+    } else if let Some(spaces::ChatAt::Offset(y)) = restore {
+        glib::idle_add_local_once(move || adj.set_value(y));
     }
 }
 
@@ -2130,6 +2338,7 @@ fn notify_changes(ui: &Rc<Ui>, snap: &Value) {
     for notice in notices {
         match notice {
             Notice::Request {
+                space_id,
                 request_id,
                 title,
                 body,
@@ -2139,11 +2348,12 @@ fn notify_changes(ui: &Rc<Ui>, snap: &Value) {
                 notification.set_priority(gio::NotificationPriority::High);
                 notification.set_default_action_and_target_value(
                     "app.open-request",
-                    Some(&request_id.to_variant()),
+                    Some(&(space_id.unwrap_or_default(), request_id.clone()).to_variant()),
                 );
                 app.send_notification(Some(&format!("request-{request_id}")), &notification);
             }
             Notice::Attention {
+                space_id,
                 task_id,
                 title,
                 body,
@@ -2153,7 +2363,7 @@ fn notify_changes(ui: &Rc<Ui>, snap: &Value) {
                 notification.set_priority(gio::NotificationPriority::High);
                 notification.set_default_action_and_target_value(
                     "app.open-task",
-                    Some(&task_id.to_variant()),
+                    Some(&(space_id.unwrap_or_default(), task_id.clone()).to_variant()),
                 );
                 let id = format!("failed-{task_id}");
                 app.send_notification(Some(&id), &notification);
@@ -2198,15 +2408,7 @@ fn withdraw_background_notices(ui: &Ui) {
 /// switches to another one.
 fn withdraw_all_notices(ui: &Ui) {
     withdraw_background_notices(ui);
-    let requests: Vec<String> =
-        ui.state.borrow().snapshot["inbox"]
-            .as_array()
-            .map_or_else(Vec::new, |items| {
-                items
-                    .iter()
-                    .filter_map(|item| item["request_id"].as_str().map(str::to_owned))
-                    .collect()
-            });
+    let requests = attention::open_request_ids(&ui.state.borrow().snapshot);
     if let Some(app) = ui.window.application() {
         for request_id in requests {
             app.withdraw_notification(&format!("request-{request_id}"));
@@ -3260,7 +3462,10 @@ fn show_adopt_popover(ui: &Rc<Ui>, anchor: &gtk4::Button) {
                                     call_async(
                                         &ui2,
                                         "adopt_rex_session",
-                                        json!({"session": label, "host": adopt_host}),
+                                        spaces::with_space(
+                                            &ui2,
+                                            json!({"session": label, "host": adopt_host}),
+                                        ),
                                         MUTATION_TIMEOUT,
                                         move |result| match result {
                                             Ok(_) => {
@@ -3888,12 +4093,7 @@ fn monospace_fonts() -> Vec<String> {
 }
 
 fn open_settings(parent: &adw::ApplicationWindow) {
-    let st = SETTINGS
-        .with(|s| s.borrow().clone())
-        .unwrap_or(AppSettings {
-            font_family: "monospace".into(),
-            font_size: 13,
-        });
+    let st = current_settings();
     let dialog = gtk4::Window::builder()
         .title("Settings")
         .transient_for(parent)
@@ -3926,12 +4126,10 @@ fn open_settings(parent: &adw::ApplicationWindow) {
                 .cloned()
                 .unwrap_or_else(|| "monospace".into());
             let size = size_spin.value_as_int().cast_unsigned();
-            let new = AppSettings {
-                font_family: family,
-                font_size: size,
-            };
-            SETTINGS.with(|s| *s.borrow_mut() = Some(new.clone()));
-            save_settings(&new);
+            let new = update_settings(|st| {
+                st.font_family = family;
+                st.font_size = size;
+            });
             apply_css(&new);
         }
     };

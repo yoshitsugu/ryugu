@@ -10,6 +10,8 @@ export HOME="$STATE/home"
 export RYUGU_STATE_DIR="$STATE" RYUGU_SOCKET="$STATE/ryugu.sock"
 export FAKE_REX_STATE="$STATE/fake-rex" FAKE_REX_LOG="$STATE/fake-rex.log"
 mkdir -p "$HOME/.config/ryugu" "$STATE/remote-state" "$STATE/remote-work"
+# The clicks below are placed for the window without the space rail.
+echo '{"show_spaces": false}' > "$HOME/.config/ryugu/app.json"
 cat > "$HOME/.config/ryugu/config.json" <<EOF2
 {"rex_hosts":[{"name":"build","server":"fake-build","ssh":"fakehost",
  "state_dir":"$STATE/remote-state","socket":"$RYUGU_SOCKET",
@@ -142,6 +144,10 @@ shot ui-terminal
 
 # Settings and connection-profile popovers.
 DISPLAY=:99 xdotool mousemove 1225 25 click 1
+sleep 1
+shot ui-settings-menu
+# The ⚙ menu: Show spaces, then Settings….
+DISPLAY=:99 xdotool mousemove 1145 112 click 1
 sleep 1
 shot ui-settings
 DISPLAY=:99 xdotool mousemove 165 78 click 1

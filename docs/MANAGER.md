@@ -52,6 +52,9 @@ Spaces:
 - Worker slots, the worker limit and pause are shared by all spaces.
   `input.capacity` says how many slots are used, not by what. The
   `pause`, `limit` and `detail_config` actions change every space.
+- `input.space.worker_cap`, when set, is how many of the space's tasks
+  run at once; the rest wait in the queue while other spaces' tasks
+  start. The operator sets it; the manager cannot change it.
 - Alerts go to the space of the task's worker and are paced per space.
 - The boundary holds only for the manager's actions. Calls made with the
   reception token are not bound to a space. The daemon does not pass

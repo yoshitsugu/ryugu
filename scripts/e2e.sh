@@ -92,4 +92,30 @@ must_have "$(act default "{\"type\":\"schedule_op\",\"op\":\"disable\",\"schedul
 # The same action works in the schedule's own space.
 must_have "$(act work "{\"type\":\"schedule_op\",\"op\":\"disable\",\"schedule_id\":\"$SCHED\"}")" \
   "Schedule disabled."
+# Settings and tidying: a worker moves with its task and its request, and
+# an idle space can be archived and brought back.
+$CLI space-move-worker --worker "$W4" --space default
+must_have "$($CLI status)" "task four"
+must_lack "$(RYUGU_SPACE=work $CLI status)" "task four"
+must_lack "$($CLI status)" "need you in other spaces"
+if ERR=$($CLI space-set --space work --cap 0 2>&1); then
+  echo "a cap of 0 was taken"; exit 1
+fi
+must_have "$ERR" "a number from 1 to 64"
+$CLI space-set --space work --cap 1 --mute --position 0
+SPACES=$($CLI spaces)
+echo "$SPACES"
+head -1 <<<"$SPACES" | grep -qF "work" || { echo "work is not first"; exit 1; }
+must_have "$SPACES" "cap 1, muted"
+if ERR=$($CLI space-archive --space default 2>&1); then
+  echo "the default space was archived"; exit 1
+fi
+must_have "$ERR" "cannot be archived"
+$CLI space-archive --space work
+must_lack "$($CLI spaces)" "work"
+if $CLI status --space work >/dev/null 2>&1; then
+  echo "an archived space still answers"; exit 1
+fi
+$CLI space-unarchive --space work
+must_have "$($CLI spaces)" "work"
 echo "E2E OK (state: $STATE)"

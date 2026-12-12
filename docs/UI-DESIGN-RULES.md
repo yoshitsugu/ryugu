@@ -35,6 +35,9 @@ Derived sizes:
   the buttons are 12px apart. A 2px white bar left of the button marks the
   shown space. The square's top right corner holds a 16px
   amber count of what needs you, or a 10px blue dot for something new.
+  A muted space's button is drawn at 45% opacity and shows no dot; its
+  count stays at full strength. Right-click, the Menu key or Shift+F10
+  opens the space's menu, which hangs to the right of the button.
 - Fixed control widths are multiples of 8px: icon 28px (height-derived),
   Send 80px, Allow/Deny 96px, diff anchor 128px. The diff gutter is
   adaptive (32–64px) based on the largest line number shown, so code gets

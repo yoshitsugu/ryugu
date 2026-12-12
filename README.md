@@ -49,7 +49,9 @@ Send a request from the GUI, or use the CLI:
 By default the worker limit follows this machine's memory: one worker per
 3 GiB after reserving 4 GiB, at most 8 and at most the CPU count, but never
 below 2. To choose a number yourself, run `ryugu-cli limit --n 4`;
-`ryugu-cli limit --n auto` returns to the automatic value.
+`ryugu-cli limit --n auto` returns to the automatic value. A space can
+also hold its own tasks to fewer, so other spaces get the rest:
+`ryugu-cli space-set --space work --cap 1`.
 
 ## How it works
 

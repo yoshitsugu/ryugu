@@ -25,9 +25,9 @@ use std::time::Duration;
 
 use ryugu_core::{DetailConfig, Priority, SpaceId, SpaceName, WorkerLimit, ct_eq, sha256_hex};
 use store::{
-    AdoptedSession, AutoLimitBasis, Claim, EnqueueRequest, ManagerTurn, NewSpace, RepoChange,
-    ScheduleSpec, SidecarRecord, SpaceChanges, Store, StoreError, UnvalidatedEnqueueRequest,
-    UnvalidatedScheduleSpec, WorkerLimitSetting, random_hex,
+    AdoptedSession, AutoLimitBasis, CapChange, Claim, EnqueueRequest, ManagerTurn, NewSpace,
+    RepoChange, ScheduleSpec, SidecarRecord, SpaceChanges, Store, StoreError,
+    UnvalidatedEnqueueRequest, UnvalidatedScheduleSpec, WorkerLimitSetting, random_hex,
 };
 
 const PROTOCOL_VERSION: u64 = 1;
@@ -275,6 +275,9 @@ fn start_sidecar(
         if let Some(existing) = store.open_sidecar(worker_id, &name).map_err(store_err)? {
             return Ok(existing);
         }
+        store
+            .require_worker_space_active(worker_id)
+            .map_err(store_err)?;
         store.worker_context(worker_id).map_err(store_err)?
     };
     let host_name = ctx["host"].as_str().unwrap_or("local").to_string();
@@ -1406,6 +1409,48 @@ fn param_space_name(params: &Value) -> Result<Option<SpaceName>, (&'static str, 
     }
 }
 
+/// `worker_cap`: absent keeps it, null removes it, 1 to 64 sets it.
+fn param_cap(params: &Value) -> Result<CapChange, (&'static str, String)> {
+    match params.get("worker_cap") {
+        None => Ok(CapChange::Keep),
+        Some(Value::Null) => Ok(CapChange::Clear),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .and_then(|n| WorkerLimit::new(n).ok())
+            .map(CapChange::Set)
+            .ok_or((
+                "invalid_argument",
+                "params.worker_cap must be null or a number from 1 to 64".into(),
+            )),
+    }
+}
+
+fn param_opt_bool(params: &Value, key: &str) -> Result<Option<bool>, (&'static str, String)> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err((
+            "invalid_argument",
+            format!("params.{key} must be a boolean"),
+        )),
+    }
+}
+
+fn param_position(params: &Value) -> Result<Option<usize>, (&'static str, String)> {
+    match params.get("position") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or((
+                "invalid_argument",
+                "params.position must be a number from 0".into(),
+            )),
+    }
+}
+
 /// An optional string parameter; any other type is an error rather than
 /// being ignored.
 fn param_opt_str<'a>(
@@ -1613,6 +1658,10 @@ fn handle_method(
                     instructions: param_opt_str(params, "instructions")?.unwrap_or(""),
                     default_repo_path: repo_path.as_deref(),
                     default_host: host,
+                    worker_cap: match param_cap(params)? {
+                        CapChange::Set(cap) => Some(cap),
+                        CapChange::Keep | CapChange::Clear => None,
+                    },
                 })
                 .map_err(store_err)
         }
@@ -1669,9 +1718,48 @@ fn handle_method(
                         instructions: param_opt_str(params, "instructions")?,
                         default_repo_path: repo,
                         default_host: new_host,
+                        worker_cap: param_cap(params)?,
+                        muted: param_opt_bool(params, "muted")?,
+                        position: param_position(params)?,
                     },
                 )
                 .map_err(store_err)
+        }
+        "archive_space" => {
+            require(role, &[Role::Operator])?;
+            let space = daemon
+                .lock_store()
+                .resolve_space(param_str(params, "space")?)
+                .map_err(store_err)?;
+            daemon.lock_store().archive_space(&space).map_err(store_err)
+        }
+        "unarchive_space" => {
+            require(role, &[Role::Operator])?;
+            daemon
+                .lock_store()
+                .unarchive_space(param_str(params, "space")?)
+                .map_err(store_err)
+        }
+        "move_worker" => {
+            require(role, &[Role::Operator])?;
+            let worker_id = param_str(params, "worker_id")?;
+            let space = daemon
+                .lock_store()
+                .resolve_space(param_str(params, "space")?)
+                .map_err(store_err)?;
+            daemon
+                .lock_store()
+                .move_worker(worker_id, &space)
+                .map_err(store_err)
+        }
+        "mark_space_all_seen" => {
+            require(role, &[Role::Operator])?;
+            let space = param_space(daemon, params)?;
+            daemon
+                .lock_store()
+                .mark_space_all_seen(&space)
+                .map_err(store_err)?;
+            Ok(json!({"ok": true}))
         }
         "mark_space_read" => {
             require(role, &[Role::Operator])?;
@@ -2507,6 +2595,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                 "instructions": snap["space"]["instructions"],
                 "default_repo_path": snap["space"]["default_repo_path"],
                 "default_host": snap["space"]["default_host"],
+                "worker_cap": snap["space"]["worker_cap"],
             },
             "capacity": {
                 "worker_limit": snap["worker_limit"],

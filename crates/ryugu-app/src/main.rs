@@ -319,6 +319,9 @@ button.space-btn {
     font-family: sans-serif; font-size: 13px; font-weight: 600;
 }
 button.space-btn:hover { filter: brightness(1.15); }
+/* A muted space fades back; its needs-you count stays bright. */
+button.space-btn.muted { opacity: 0.45; }
+button.space-btn.muted:hover { opacity: 0.7; }
 button.space-blue { background-color: #2f5f9a; }
 button.space-teal { background-color: #2f6f5e; }
 button.space-green { background-color: #3d6e3a; }
@@ -359,6 +362,7 @@ button.pane-title-button:disabled { color: #7f8694; background-color: transparen
 .pane-meta { color: #7f8694; font-family: sans-serif; font-size: 11px; }
 .field-label { color: #aeb4c0; font-family: sans-serif; font-size: 11px; font-weight: 600; }
 .hint { color: #7f8694; font-family: sans-serif; font-size: 11px; }
+.command-text { color: #c6cbd4; font-family: monospace; font-size: 11px; }
 .error-text { color: #eda3ad; font-family: sans-serif; font-size: 13px; }
 .text-area { border: 1px solid #2a2f39; border-radius: 4px; }
 .text-area textview, .text-area text { background-color: #171a20; color: #e6e8ec; }
@@ -3307,6 +3311,29 @@ fn show_worker_menu(
         rename.connect_clicked(move |_| {
             start_rename();
             popover2.popdown();
+        });
+    }
+    let other_spaces = ui.state.borrow().snapshot["spaces"]
+        .as_array()
+        .is_some_and(|spaces| spaces.len() > 1);
+    let move_to = add_item("⇄ Move to space…", other_spaces);
+    if !other_spaces {
+        move_to.set_tooltip_text(Some("Add another space first"));
+    }
+    {
+        let ui2 = Rc::clone(ui);
+        let anchor2 = anchor.clone();
+        let popover2 = popover.clone();
+        let worker_id = worker_id.to_string();
+        let title = title.to_string();
+        move_to.connect_clicked(move |_| {
+            let ui3 = Rc::clone(&ui2);
+            let anchor3 = anchor2.clone();
+            let worker_id = worker_id.clone();
+            let title = title.clone();
+            show_popover_after_worker_menu(&ui2, &popover2, move || {
+                spaces::show_move_worker(&ui3, &anchor3, &worker_id, &title);
+            });
         });
     }
 

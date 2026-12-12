@@ -189,7 +189,7 @@ workers, INBOX and schedules. Everything from before spaces is in the
 spaces.
 
 1. Add a space: `ryugu-cli space-add --name work [--icon I] [--color C]
-   [--repo PATH] [--host H] [--instructions TEXT]`. New workers that
+   [--repo PATH] [--host H] [--instructions TEXT] [--cap N]`. New workers that
    the space's manager starts run on its host, and the manager uses its
    repository when a request is about it. `enqueue` and schedules do not
    use them. The instructions go to its manager on every turn.
@@ -203,15 +203,42 @@ spaces.
    read.
 4. Change a space with `ryugu-cli space-set --space work [--name N]
    [--icon I] [--color C] [--repo PATH | --repo ""] [--host H]
-   [--instructions TEXT]`.
-5. In the GUI, the rail at the far left lists the spaces of the
+   [--instructions TEXT] [--cap N | --cap none] [--mute | --unmute]
+   [--position N]`. `--cap` limits how many of the space's tasks run at
+   once (1 to 64); its other tasks wait while other spaces' tasks start,
+   inside the shared worker limit; `--cap none` removes the limit. A cap
+   stops no task already running, such as one of a worker moved in. A
+   muted space shows no blue dot and sends no notification when work is
+   done. Failures still send a notification, and what needs you still
+   shows its number and sends one. `--position` moves it in the rail,
+   counting from 0.
+5. `ryugu-cli space-move-worker --worker ID --space N` moves a worker,
+   with its tasks and what it asked you, to another space.
+   `ryugu-cli space-archive --space N` takes a space off the rail once
+   none of its tasks is queued, held, running or waiting on you, its
+   manager has no turn queued or running, and no sidecar is open; the
+   default space cannot be archived. Its workers, tasks and chat are
+   kept. Its schedules wait, and enqueueing to its workers, opening a
+   sidecar on one, or retrying or resuming its tasks is refused until it
+   is back.
+   `space-unarchive --space N` brings it back at the end of the rail; a
+   schedule that came due meanwhile runs once right away. The GUI's
+   archive dialog shows this command with the space's id, which also
+   tells apart archived spaces of the same name.
+6. In the GUI, the rail at the far left lists the spaces of the
    connection. A number marks what needs you in a space and a blue dot
    something new there. Click a space, or press Ctrl+1 to Ctrl+9, to show
    it. Ctrl+Shift+Down and Ctrl+Shift+Up go to the next or previous space
    that needs you, or else to one with something new. Each space keeps
    its selection, open tab, chat position and unsent text while another
-   one is shown. The rail's + adds a space.
-6. MANAGER's title also opens a menu of the spaces. Hide the rail from
+   one is shown. The rail's + adds a space. Right-click a space to edit
+   it (name, icon, color, instructions, repository, placement and tasks
+   at once), move it up or down, mute it, mark all of it as read, or
+   archive it; with the keyboard, focus it and press the Menu key or
+   Shift+F10. A muted space is drawn faded. A worker's ⋮ menu moves it
+   to another space.
+7. MANAGER's title also opens a menu of the spaces, with the shown
+   space's Edit, Mute, Mark all as read and Archive. Hide the rail from
    the ⚙ menu (Show spaces) or with Ctrl+Shift+S; the status bar then
    adds what needs you in the other spaces. Notifications come from every
    space, name it while there are two or more, and open the item in its

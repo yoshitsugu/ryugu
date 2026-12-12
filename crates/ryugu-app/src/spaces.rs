@@ -1,19 +1,24 @@
 //! Spaces in the window: the rail on the left that switches between them,
 //! the menu that does the same from MANAGER's title while the rail is
-//! hidden, and the dialog that adds one. A space is a slice of the daemon's
+//! hidden, the menus and dialogs that add, edit, order, mute and archive
+//! them, and the move of a worker to another space. A space is a slice of the daemon's
 //! data, so switching only asks the next snapshot for another space; the
 //! window keeps its widgets.
 
 use super::{
-    ClientError, MUTATION_TIMEOUT, Rc, Ui, Value, attention, call_async, can_mutate, clear_list,
-    current_settings, force_refresh, gio, glib, json, mark_request_error, open_settings,
-    placement_label, set_status, update_detail, update_settings,
+    ClientError, ConnectionKind, ConnectionProfile, MUTATION_TIMEOUT, Rc, Ui, Value, attention,
+    call_async, can_mutate, clear_list, current_settings, force_refresh, gio, glib, json,
+    mark_request_error, open_settings, placement_label, set_status, track_worker_popover,
+    update_detail, update_settings,
 };
 use gtk4::prelude::*;
 
 /// Saving a space can check a remote repository over SSH, which the daemon
 /// gives 30 seconds; the CLI waits as long.
 const SPACE_SAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// The space everything from before spaces is in; it cannot be archived.
+const DEFAULT_SPACE: &str = "space_default";
 
 /// What a space showed when the operator left it, put back when they
 /// return.
@@ -323,6 +328,12 @@ fn draw_rail(ui: &Rc<Ui>, snap: &Value) {
         return;
     }
     ui.state.borrow_mut().last_rail = key;
+    // A redraw replaces the buttons; the space whose button had the focus
+    // gets it back, so the keyboard stays on the rail.
+    let focused = gtk4::prelude::GtkWindowExt::focus(&ui.window)
+        .filter(|widget| widget.has_css_class("space-btn") && widget.is_ancestor(&ui.rail_box))
+        .map(|widget| widget.widget_name().to_string());
+    let mut refocus = None;
     while let Some(child) = ui.rail_box.first_child() {
         ui.rail_box.remove(&child);
     }
@@ -334,13 +345,24 @@ fn draw_rail(ui: &Rc<Ui>, snap: &Value) {
         let name = space["name"].as_str().unwrap_or_default();
         let selected = current.as_deref() == Some(id.as_str());
         let button = gtk4::Button::with_label(space["icon"].as_str().unwrap_or("?"));
+        button.set_widget_name(&id);
+        if focused.as_deref() == Some(id.as_str()) {
+            refocus = Some(button.clone());
+        }
         button.add_css_class("space-btn");
         button.add_css_class(&format!(
             "space-{}",
             space["color"].as_str().unwrap_or("gray")
         ));
+        let muted = space["muted"] == true;
+        if muted {
+            button.add_css_class("muted");
+        }
         let mark = mark_text(space);
         let mut tip = name.to_owned();
+        if muted {
+            tip = format!("{tip} · muted");
+        }
         if !mark.is_empty() {
             tip = format!("{tip} · {mark}");
         }
@@ -349,14 +371,43 @@ fn draw_rail(ui: &Rc<Ui>, snap: &Value) {
         }
         button.set_tooltip_text(Some(&tip));
         button.update_property(&[gtk4::accessible::Property::Label(&format!(
-            "{name}{}{}",
+            "{name}{}{}{}",
             if selected { ", shown" } else { "" },
+            if muted { ", muted" } else { "" },
             if mark.is_empty() {
                 String::new()
             } else {
                 format!(", {mark}")
             }
         ))]);
+        let secondary = gtk4::GestureClick::new();
+        secondary.set_button(3);
+        let ui2 = Rc::clone(ui);
+        let id2 = id.clone();
+        secondary.connect_pressed(move |gesture, _, _, _| {
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+            if let Some(button) = gesture.widget() {
+                show_rail_menu(&ui2, &button, &id2);
+            }
+        });
+        button.add_controller(secondary);
+        // The same menu from the keyboard, as GTK opens context menus.
+        let keys = gtk4::EventControllerKey::new();
+        let ui2 = Rc::clone(ui);
+        let id2 = id.clone();
+        keys.connect_key_pressed(move |keys, key, _, modifiers| {
+            let modifiers = modifiers & gtk4::accelerator_get_default_mod_mask();
+            let menu_key = (key == gtk4::gdk::Key::Menu && modifiers.is_empty())
+                || (key == gtk4::gdk::Key::F10 && modifiers == gtk4::gdk::ModifierType::SHIFT_MASK);
+            if !menu_key {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(button) = keys.widget() {
+                show_rail_menu(&ui2, &button, &id2);
+            }
+            glib::Propagation::Stop
+        });
+        button.add_controller(keys);
         let ui2 = Rc::clone(ui);
         button.connect_clicked(move |_| switch_space(&ui2, &id));
         let (item, square) = rail_item(&button, selected);
@@ -386,8 +437,11 @@ fn draw_rail(ui: &Rc<Ui>, snap: &Value) {
     add.set_tooltip_text(Some("Add a space"));
     add.update_property(&[gtk4::accessible::Property::Label("Add a space")]);
     let ui2 = Rc::clone(ui);
-    add.connect_clicked(move |_| open_add_space(&ui2));
+    add.connect_clicked(move |_| open_space_dialog(&ui2, None));
     ui.rail_box.append(&rail_item(&add, false).0);
+    if let Some(button) = refocus {
+        button.grab_focus();
+    }
 }
 
 /// A rail row: the selection bar, then the 36px button in a 40px square
@@ -681,9 +735,432 @@ fn show_space_menu(ui: &Rc<Ui>, anchor: &gtk4::Button) {
     let popover2 = popover.clone();
     add.connect_clicked(move |_| {
         popover2.popdown();
-        open_add_space(&ui2);
+        open_space_dialog(&ui2, None);
     });
+    // The shown space as the operator picked it; the snapshot may still
+    // be the one of the space left.
+    let shown = {
+        let st = ui.state.borrow();
+        st.space.as_deref().and_then(|id| {
+            st.snapshot["spaces"]
+                .as_array()?
+                .iter()
+                .find(|space| space["space_id"] == id)
+                .cloned()
+        })
+    };
+    if let Some(shown) = shown {
+        content.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+        append_space_actions(ui, &content, &popover, &shown, None);
+    }
     popover.popup();
+}
+
+/// The rail's right-click menu for the space `id`, as the latest snapshot
+/// has it. It hangs from the rail rather than the button, which a redraw
+/// replaces.
+fn show_rail_menu(ui: &Rc<Ui>, button: &gtk4::Widget, id: &str) {
+    let spaces = spaces_of(ui);
+    let Some((index, space)) = spaces
+        .iter()
+        .enumerate()
+        .find(|(_, space)| space["space_id"] == id)
+    else {
+        return;
+    };
+    let (popover, content) = popover_box(&ui.rail);
+    if let Some(bounds) = button.compute_bounds(&ui.rail) {
+        // Whole pixels; the rail lays its buttons out on them.
+        #[allow(clippy::cast_possible_truncation)]
+        popover.set_pointing_to(Some(&gtk4::gdk::Rectangle::new(
+            bounds.x() as i32,
+            bounds.y() as i32,
+            bounds.width() as i32,
+            bounds.height() as i32,
+        )));
+    }
+    popover.set_position(gtk4::PositionType::Right);
+    append_space_actions(ui, &content, &popover, space, Some((index, spaces.len())));
+    popover.popup();
+}
+
+/// What can be done to `space` from a menu. `place` is where it stands in
+/// the rail, for moving it up or down; MANAGER's title menu, which acts on
+/// the shown space, leaves the order to the rail.
+fn append_space_actions(
+    ui: &Rc<Ui>,
+    content: &gtk4::Box,
+    popover: &gtk4::Popover,
+    space: &Value,
+    place: Option<(usize, usize)>,
+) {
+    let Some(id) = space["space_id"].as_str().map(str::to_owned) else {
+        return;
+    };
+    let this = if place.is_some() { "" } else { " this space" };
+    let item = |label: &str, action: Box<dyn Fn()>| {
+        let button = menu_button(label);
+        content.append(&button);
+        let popover = popover.clone();
+        button.connect_clicked(move |_| {
+            popover.popdown();
+            action();
+        });
+        button
+    };
+    let ui2 = Rc::clone(ui);
+    let space2 = space.clone();
+    item(
+        &format!("Edit{this}…"),
+        Box::new(move || open_space_dialog(&ui2, Some(&space2))),
+    );
+    if let Some((index, count)) = place {
+        for (label, to) in [
+            ("Move up", index.checked_sub(1)),
+            ("Move down", Some(index + 1).filter(|n| *n < count)),
+        ] {
+            let ui2 = Rc::clone(ui);
+            let id2 = id.clone();
+            let button = item(
+                label,
+                Box::new(move || {
+                    if let Some(to) = to {
+                        space_call(
+                            &ui2,
+                            "update_space",
+                            json!({"space": id2, "position": to}),
+                            "Could not move the space",
+                        );
+                    }
+                }),
+            );
+            button.set_sensitive(to.is_some());
+        }
+    }
+    let muted = space["muted"] == true;
+    let ui2 = Rc::clone(ui);
+    let id2 = id.clone();
+    let mute = item(
+        &if muted {
+            format!("Unmute{this}")
+        } else {
+            format!("Mute{this}")
+        },
+        Box::new(move || {
+            space_call(
+                &ui2,
+                "update_space",
+                json!({"space": id2, "muted": !muted}),
+                if muted {
+                    "Could not unmute the space"
+                } else {
+                    "Could not mute the space"
+                },
+            );
+        }),
+    );
+    mute.set_tooltip_text(Some(
+        "A muted space shows no blue dot and sends no notice when work is \
+         done. Failures still send a notice, and what needs you still shows \
+         its number and sends one.",
+    ));
+    let ui2 = Rc::clone(ui);
+    let id2 = id.clone();
+    item(
+        "Mark all as read",
+        Box::new(move || {
+            space_call(
+                &ui2,
+                "mark_space_all_seen",
+                json!({"space": id2}),
+                "Could not mark the space as read",
+            );
+        }),
+    );
+    if id != DEFAULT_SPACE {
+        content.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+        let ui2 = Rc::clone(ui);
+        let space2 = space.clone();
+        item(
+            &format!("Archive{this}…"),
+            Box::new(move || confirm_archive(&ui2, &space2)),
+        );
+    }
+}
+
+/// A request from a space menu; the next snapshot shows what it changed.
+fn space_call(ui: &Rc<Ui>, method: &'static str, params: Value, failure: &'static str) {
+    let ui2 = Rc::clone(ui);
+    call_async(
+        ui,
+        method,
+        params,
+        MUTATION_TIMEOUT,
+        move |result| match result {
+            Ok(_) => force_refresh(&ui2),
+            Err(error) => {
+                mark_request_error(&ui2, &error);
+                set_status(&ui2, &format!("{failure}: {error}"));
+                if error.is_transport() {
+                    force_refresh(&ui2);
+                }
+            }
+        },
+    );
+}
+
+/// A small modal window in the dialogs' style, with its content box.
+fn dialog_window(ui: &Ui, title: &str, width: i32) -> (gtk4::Window, gtk4::Box) {
+    let dialog = gtk4::Window::builder()
+        .title(title)
+        .transient_for(&ui.window)
+        .modal(true)
+        .default_width(width)
+        .build();
+    let content = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    content.set_margin_start(16);
+    content.set_margin_end(16);
+    content.set_margin_top(16);
+    content.set_margin_bottom(16);
+    dialog.set_child(Some(&content));
+    let key = gtk4::EventControllerKey::new();
+    let dialog2 = dialog.clone();
+    key.connect_key_pressed(move |_, keyval, _, _| {
+        if keyval == gtk4::gdk::Key::Escape {
+            dialog2.close();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    dialog.add_controller(key);
+    (dialog, content)
+}
+
+/// The error line under a dialog's fields.
+fn error_label() -> gtk4::Label {
+    let error = gtk4::Label::new(None);
+    error.add_css_class("error-text");
+    error.set_xalign(0.0);
+    error.set_wrap(true);
+    error.set_visible(false);
+    error
+}
+
+/// Cancel and the dialog's action, right-aligned.
+fn dialog_actions(dialog: &gtk4::Window, action: &str, style: &str) -> (gtk4::Box, gtk4::Button) {
+    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    actions.set_halign(gtk4::Align::End);
+    let cancel = gtk4::Button::with_label("Cancel");
+    cancel.set_height_request(28);
+    cancel.set_width_request(80);
+    let dialog2 = dialog.clone();
+    cancel.connect_clicked(move |_| dialog2.close());
+    let ok = gtk4::Button::with_label(action);
+    ok.add_css_class(style);
+    ok.set_height_request(28);
+    ok.set_width_request(80);
+    actions.append(&cancel);
+    actions.append(&ok);
+    (actions, ok)
+}
+
+/// Shows why a dialog's request failed under its fields. A request whose
+/// result is unknown also refreshes the spaces, so the operator can check.
+fn show_dialog_error(ui: &Rc<Ui>, error_label: &gtk4::Label, err: &ClientError) {
+    mark_request_error(ui, err);
+    let text = if matches!(err, ClientError::Disconnected | ClientError::QueueFull) {
+        format!("Not sent: {err}")
+    } else if err.is_transport() {
+        force_refresh(ui);
+        "The result is unknown; check the spaces before trying again.".to_owned()
+    } else {
+        err.to_string()
+    };
+    error_label.set_text(&text);
+    error_label.set_visible(true);
+}
+
+/// The command that brings an archived space back. It names the space by
+/// id, which stays unique and needs no quoting, unlike a name.
+fn unarchive_command(profile: &ConnectionProfile, space_id: &str) -> String {
+    let profile = if profile.kind == ConnectionKind::Remote {
+        format!("--profile {} ", shell_quote(&profile.name))
+    } else {
+        String::new()
+    };
+    format!("ryugu-cli {profile}space-unarchive --space {space_id}")
+}
+
+fn shell_quote(word: &str) -> String {
+    if !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+    {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// Asks before archiving `space`. The daemon refuses while the space has
+/// work under way, and says so in the dialog.
+fn confirm_archive(ui: &Rc<Ui>, space: &Value) {
+    let Some(id) = space["space_id"].as_str().map(str::to_owned) else {
+        return;
+    };
+    let name = space["name"].as_str().unwrap_or_default();
+    let (dialog, content) = dialog_window(ui, "Archive space", 420);
+    let text = gtk4::Label::new(Some(&format!(
+        "{name} leaves the rail and its schedules wait. Its workers, tasks \
+         and chat are kept; this command brings it back:"
+    )));
+    text.set_xalign(0.0);
+    text.set_wrap(true);
+    text.set_max_width_chars(52);
+    content.append(&text);
+    let command = gtk4::Label::new(Some(&unarchive_command(&ui.profile.borrow(), &id)));
+    command.set_xalign(0.0);
+    command.set_selectable(true);
+    command.set_wrap(true);
+    command.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    command.add_css_class("command-text");
+    content.append(&command);
+    let error = error_label();
+    content.append(&error);
+    let (actions, archive) = dialog_actions(&dialog, "Archive", "destructive-action");
+    content.append(&actions);
+    let ui2 = Rc::clone(ui);
+    let dialog2 = dialog.clone();
+    archive.connect_clicked(move |archive| {
+        archive.set_sensitive(false);
+        error.set_visible(false);
+        let ui3 = Rc::clone(&ui2);
+        let dialog3 = dialog2.clone();
+        let error2 = error.clone();
+        let archive2 = archive.clone();
+        let id2 = id.clone();
+        call_async(
+            &ui2,
+            "archive_space",
+            json!({"space": id}),
+            MUTATION_TIMEOUT,
+            move |result| match result {
+                Ok(_) => {
+                    dialog3.close();
+                    if ui3.state.borrow().space.as_deref() == Some(id2.as_str()) {
+                        switch_space(&ui3, DEFAULT_SPACE);
+                    } else {
+                        force_refresh(&ui3);
+                    }
+                }
+                Err(err) => {
+                    archive2.set_sensitive(true);
+                    show_dialog_error(&ui3, &error2, &err);
+                }
+            },
+        );
+    });
+    dialog.present();
+}
+
+/// The spaces a worker can move to, opened from its ⋮ menu. Its tasks and
+/// what it asked the operator go with it.
+pub fn show_move_worker(ui: &Rc<Ui>, anchor: &gtk4::Button, worker_id: &str, title: &str) {
+    let popover = gtk4::Popover::new();
+    popover.set_parent(anchor);
+    track_worker_popover(ui, &popover);
+    let content = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    content.set_margin_start(4);
+    content.set_margin_end(4);
+    content.set_margin_top(4);
+    content.set_margin_bottom(4);
+    content.set_width_request(220);
+    let heading = gtk4::Label::new(Some("MOVE TO SPACE"));
+    heading.set_xalign(0.0);
+    heading.add_css_class("pane-title");
+    heading.set_margin_start(8);
+    heading.set_margin_top(4);
+    heading.set_margin_bottom(4);
+    content.append(&heading);
+    let current = ui.state.borrow().space.clone();
+    for space in spaces_of(ui) {
+        let Some(id) = space["space_id"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        if current.as_deref() == Some(id.as_str()) {
+            continue;
+        }
+        let name = space["name"].as_str().unwrap_or_default().to_owned();
+        let button = menu_button(&name);
+        content.append(&button);
+        let ui2 = Rc::clone(ui);
+        let popover2 = popover.clone();
+        let worker_id = worker_id.to_owned();
+        let title = title.to_owned();
+        button.connect_clicked(move |_| {
+            popover2.popdown();
+            move_worker(&ui2, &worker_id, &title, &id, &name);
+        });
+    }
+    popover.set_child(Some(&content));
+    popover.popup();
+}
+
+fn move_worker(ui: &Rc<Ui>, worker_id: &str, title: &str, space: &str, name: &str) {
+    let ui2 = Rc::clone(ui);
+    let worker = worker_id.to_owned();
+    let done = format!("Moved {title} to {name}");
+    call_async(
+        ui,
+        "move_worker",
+        json!({"worker_id": worker_id, "space": space}),
+        MUTATION_TIMEOUT,
+        move |result| match result {
+            Ok(_) => {
+                // The worker leaves this space's lists, and with it what
+                // was selected of it.
+                {
+                    let mut st = ui2.state.borrow_mut();
+                    let tasks = st.snapshot["tasks"].as_array().cloned().unwrap_or_default();
+                    let of_worker = |task_id: &str| {
+                        tasks
+                            .iter()
+                            .any(|t| t["task_id"] == task_id && t["worker_id"] == worker.as_str())
+                    };
+                    let request_of_worker = st.selected_request.as_deref().is_some_and(|id| {
+                        st.snapshot["inbox"].as_array().is_some_and(|items| {
+                            items.iter().any(|item| {
+                                item["request_id"] == id
+                                    && item["task_id"].as_str().is_some_and(of_worker)
+                            })
+                        })
+                    });
+                    if request_of_worker {
+                        st.selected_request = None;
+                    }
+                    if st.selected_task.as_deref().is_some_and(of_worker) {
+                        st.selected_task = None;
+                    }
+                    if st.selected_worker.as_deref() == Some(worker.as_str()) {
+                        st.selected_worker = None;
+                        st.selected_task = None;
+                    }
+                }
+                update_detail(&ui2);
+                set_status(&ui2, &done);
+                force_refresh(&ui2);
+            }
+            Err(error) => {
+                mark_request_error(&ui2, &error);
+                set_status(&ui2, &format!("Could not move the worker: {error}"));
+                if error.is_transport() {
+                    force_refresh(&ui2);
+                }
+            }
+        },
+    );
 }
 
 /// Sends the newest manager reply of the shown space as read, once the
@@ -768,43 +1245,74 @@ fn field(label: &str, child: &impl IsA<gtk4::Widget>, hint: Option<&str>) -> gtk
     b
 }
 
-/// The dialog behind the rail's +: a name, a color, instructions for this
-/// space's manager, and where its new work goes by default.
-fn open_add_space(ui: &Rc<Ui>) {
-    let dialog = gtk4::Window::builder()
-        .title("Add space")
-        .transient_for(&ui.window)
-        .modal(true)
-        .default_width(520)
-        .build();
-    let content = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-    content.set_margin_start(16);
-    content.set_margin_end(16);
-    content.set_margin_top(16);
-    content.set_margin_bottom(16);
+fn text_of(space: &Value, key: &str) -> String {
+    space[key].as_str().unwrap_or_default().to_owned()
+}
+
+/// The dialog behind the rail's + and a space's Edit…: a name, an icon
+/// and a color, instructions for this space's manager, where its new work
+/// goes by default, and how many of its tasks run at once. Editing sends
+/// only what changed.
+#[allow(clippy::too_many_lines)]
+fn open_space_dialog(ui: &Rc<Ui>, editing: Option<&Value>) {
+    let editing = editing.cloned();
+    let (dialog, content) = dialog_window(
+        ui,
+        if editing.is_some() {
+            "Edit space"
+        } else {
+            "Add space"
+        },
+        520,
+    );
+    let old = editing.clone().unwrap_or(Value::Null);
 
     let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
     let name = gtk4::Entry::new();
     let name_enter = name.clone();
     name.set_placeholder_text(Some("ryugu, infra, blog…"));
+    name.set_text(&text_of(&old, "name"));
     name.set_hexpand(true);
     name.set_height_request(28);
     let name_field = field("Name", &name, None);
     name_field.set_hexpand(true);
     top.append(&name_field);
-    // The first color no space has yet, so a new space stands apart.
+    let icon = gtk4::Entry::new();
+    icon.set_max_length(2);
+    icon.set_width_chars(3);
+    icon.set_height_request(28);
+    icon.set_text(&text_of(&old, "icon"));
+    icon.set_placeholder_text(Some("Aa"));
+    icon.set_tooltip_text(Some(if editing.is_some() {
+        "One or two characters; empty keeps the icon it has."
+    } else {
+        "One or two characters; empty takes the name's first letter."
+    }));
+    let icon_field = field("Icon", &icon, None);
+    icon_field.set_valign(gtk4::Align::End);
+    top.append(&icon_field);
+    // A new space takes the first color no space has yet, so it stands
+    // apart; gray, the default space's, is offered only to a gray space.
     let taken: Vec<String> = spaces_of(ui)
         .iter()
         .filter_map(|space| space["color"].as_str().map(str::to_owned))
         .collect();
-    let fresh = COLORS
-        .iter()
-        .find(|color| !taken.iter().any(|t| t == *color))
-        .unwrap_or(&COLORS[0]);
+    let chosen = match old["color"].as_str() {
+        Some(color) => color.to_owned(),
+        None => (*COLORS
+            .iter()
+            .find(|color| !taken.iter().any(|t| t == *color))
+            .unwrap_or(&COLORS[0]))
+        .to_owned(),
+    };
+    let mut colors: Vec<&str> = COLORS.to_vec();
+    if chosen == "gray" {
+        colors.insert(0, "gray");
+    }
     let swatches = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     let mut group: Option<gtk4::ToggleButton> = None;
     let mut buttons = Vec::new();
-    for color in COLORS {
+    for color in colors {
         let swatch = gtk4::ToggleButton::new();
         swatch.add_css_class("space-swatch");
         swatch.add_css_class(&format!("space-{color}"));
@@ -813,16 +1321,16 @@ fn open_add_space(ui: &Rc<Ui>) {
         swatch.set_tooltip_text(Some(color));
         swatch.update_property(&[gtk4::accessible::Property::Label(color)]);
         swatch.set_group(group.as_ref());
-        swatch.set_active(color == fresh);
+        swatch.set_active(color == chosen);
         if group.is_none() {
             group = Some(swatch.clone());
         }
         swatches.append(&swatch);
-        buttons.push(((*color).to_owned(), swatch));
+        buttons.push((color.to_owned(), swatch));
     }
-    let colors = field("Color", &swatches, None);
-    colors.set_valign(gtk4::Align::End);
-    top.append(&colors);
+    let color_field = field("Color", &swatches, None);
+    color_field.set_valign(gtk4::Align::End);
+    top.append(&color_field);
     content.append(&top);
 
     let instructions = gtk4::TextView::new();
@@ -831,6 +1339,9 @@ fn open_add_space(ui: &Rc<Ui>) {
     instructions.set_bottom_margin(6);
     instructions.set_left_margin(8);
     instructions.set_right_margin(8);
+    instructions
+        .buffer()
+        .set_text(&text_of(&old, "instructions"));
     let instructions_scroll = gtk4::ScrolledWindow::new();
     instructions_scroll.set_child(Some(&instructions));
     instructions_scroll.set_height_request(64);
@@ -851,39 +1362,55 @@ fn open_add_space(ui: &Rc<Ui>) {
                     .filter_map(|r| r.as_str().map(str::to_owned))
                     .collect()
             });
-        let hosts = if st.placement_hosts.is_empty() {
+        let mut hosts = if st.placement_hosts.is_empty() {
             vec!["local".to_owned()]
         } else {
             st.placement_hosts.clone()
         };
+        // A host the space keeps stays offered, so saving keeps it.
+        if let Some(host) = old["default_host"].as_str()
+            && !hosts.iter().any(|h| h == host)
+        {
+            hosts.push(host.to_owned());
+        }
         (hosts, roots)
     };
+    let old_host = old["default_host"].as_str().unwrap_or("local").to_owned();
     let lower = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
     lower.set_homogeneous(true);
     let repo = gtk4::Entry::new();
     repo.set_placeholder_text(Some("Optional"));
+    repo.set_text(&text_of(&old, "default_repo_path"));
     repo.set_height_request(28);
     let roots_hint = if roots.is_empty() {
         "Any directory on the daemon's machine.".to_owned()
     } else {
         format!("Inside {}", roots.join(", "))
     };
-    let repo_field = field("Default repository", &repo, Some(&roots_hint));
+    let host_hint = move |host: Option<&str>| match host {
+        Some("local") | None => roots_hint.clone(),
+        Some(name) => format!("A path on {name}, inside the roots that host allows."),
+    };
+    let repo_field = field(
+        "Default repository",
+        &repo,
+        Some(&host_hint(Some(old_host.as_str()))),
+    );
     let repo_hint = repo_field.last_child().and_downcast::<gtk4::Label>();
     lower.append(&repo_field);
     let labels: Vec<String> = hosts.iter().map(|h| placement_label(h)).collect();
     let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     let host = gtk4::DropDown::from_strings(&label_refs);
     host.set_height_request(28);
+    if let Some(index) = hosts.iter().position(|h| *h == old_host) {
+        host.set_selected(u32::try_from(index).unwrap_or(0));
+    }
     if let Some(repo_hint) = repo_hint {
         let hosts = hosts.clone();
         host.connect_selected_notify(move |host| {
-            match hosts.get(host.selected() as usize).map(String::as_str) {
-                Some("local") | None => repo_hint.set_text(&roots_hint),
-                Some(name) => repo_hint.set_text(&format!(
-                    "A path on {name}, inside the roots that host allows."
-                )),
-            }
+            repo_hint.set_text(&host_hint(
+                hosts.get(host.selected() as usize).map(String::as_str),
+            ));
         });
     }
     let host_field = field("Default placement", &host, None);
@@ -891,32 +1418,30 @@ fn open_add_space(ui: &Rc<Ui>) {
     lower.append(&host_field);
     content.append(&lower);
 
-    let error = gtk4::Label::new(None);
-    error.add_css_class("error-text");
-    error.set_xalign(0.0);
-    error.set_wrap(true);
-    error.set_visible(false);
+    let old_cap = old["worker_cap"].as_i64().unwrap_or(0);
+    let cap = gtk4::SpinButton::with_range(0.0, 64.0, 1.0);
+    #[allow(clippy::cast_precision_loss)]
+    cap.set_value(old_cap as f64);
+    cap.set_height_request(28);
+    cap.set_halign(gtk4::Align::Start);
+    content.append(&field(
+        "Tasks at once",
+        &cap,
+        Some("How many of this space's tasks run together; 0 sets no limit of its own."),
+    ));
+
+    let error = error_label();
     content.append(&error);
-
-    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    actions.set_halign(gtk4::Align::End);
-    let cancel = gtk4::Button::with_label("Cancel");
-    cancel.set_height_request(28);
-    cancel.set_width_request(80);
-    let create = gtk4::Button::with_label("Create");
-    create.add_css_class("suggested-action");
-    create.set_height_request(28);
-    create.set_width_request(80);
-    actions.append(&cancel);
-    actions.append(&create);
+    let (actions, ok) = dialog_actions(
+        &dialog,
+        if editing.is_some() { "Save" } else { "Create" },
+        "suggested-action",
+    );
     content.append(&actions);
-    dialog.set_child(Some(&content));
 
-    let dialog2 = dialog.clone();
-    cancel.connect_clicked(move |_| dialog2.close());
     let ui2 = Rc::clone(ui);
     let dialog2 = dialog.clone();
-    let submit = move |create: &gtk4::Button| {
+    let submit = move |ok: &gtk4::Button| {
         let space_name = name.text().trim().to_owned();
         if space_name.is_empty() {
             error.set_text("A space needs a name.");
@@ -928,75 +1453,138 @@ fn open_add_space(ui: &Rc<Ui>) {
             .text(&buffer.start_iter(), &buffer.end_iter(), false)
             .trim()
             .to_owned();
-        let mut params = json!({
-            "name": space_name,
-            "instructions": text,
-            "default_host": hosts
-                .get(host.selected() as usize)
-                .map_or("local", String::as_str),
-        });
+        let host_name = hosts
+            .get(host.selected() as usize)
+            .map_or("local", String::as_str);
         let repo_path = repo.text().trim().to_owned();
-        if !repo_path.is_empty() {
-            params["default_repo_path"] = json!(repo_path);
+        let icon_text = icon.text().trim().to_owned();
+        let color = buttons
+            .iter()
+            .find(|(_, b)| b.is_active())
+            .map(|(color, _)| color.clone());
+        // Takes a number still being typed.
+        cap.update();
+        let cap_value = i64::from(cap.value_as_int());
+        let mut params = json!({});
+        let mut put = |key: &str, value: Value| params[key] = value;
+        // The fields are trimmed, so the saved values are too before they
+        // are compared; a value saved with spaces is otherwise sent back on
+        // every save.
+        let changed = |key: &str, now: &str| editing.is_none() || text_of(&old, key).trim() != now;
+        if changed("name", &space_name) {
+            put("name", json!(space_name));
         }
-        if let Some((color, _)) = buttons.iter().find(|(_, b)| b.is_active()) {
-            params["color"] = json!(color);
+        // An empty icon takes the name's first letter when the space is
+        // made, and keeps the one it has when it is edited.
+        if !icon_text.is_empty() && changed("icon", &icon_text) {
+            put("icon", json!(icon_text));
         }
-        create.set_sensitive(false);
+        if let Some(color) = color
+            && changed("color", &color)
+        {
+            put("color", json!(color));
+        }
+        if changed("instructions", &text) {
+            put("instructions", json!(text));
+        }
+        if editing.is_none() || host_name != old_host {
+            put("default_host", json!(host_name));
+        }
+        // An empty repository clears the space's one; a new space without
+        // one names none.
+        if (editing.is_none() && !repo_path.is_empty())
+            || (editing.is_some() && changed("default_repo_path", &repo_path))
+        {
+            put("default_repo_path", json!(repo_path));
+        }
+        // 0 is no limit of its own, which the daemon takes as null.
+        if (editing.is_none() && cap_value > 0) || (editing.is_some() && cap_value != old_cap) {
+            put(
+                "worker_cap",
+                if cap_value > 0 {
+                    json!(cap_value)
+                } else {
+                    Value::Null
+                },
+            );
+        }
+        let method = if let Some(space) = &editing {
+            if params.as_object().is_some_and(serde_json::Map::is_empty) {
+                dialog2.close();
+                return;
+            }
+            params["space"] = space["space_id"].clone();
+            "update_space"
+        } else {
+            "create_space"
+        };
+        ok.set_sensitive(false);
         error.set_visible(false);
         let ui3 = Rc::clone(&ui2);
         let dialog3 = dialog2.clone();
         let error2 = error.clone();
-        let create2 = create.clone();
+        let ok2 = ok.clone();
+        let created = editing.is_none();
         call_async(
             &ui2,
-            "create_space",
+            method,
             params,
             SPACE_SAVE_TIMEOUT,
             move |result| match result {
                 Ok(space) => {
                     dialog3.close();
-                    if let Some(id) = space["space_id"].as_str() {
-                        switch_space(&ui3, id);
+                    match space["space_id"].as_str() {
+                        Some(id) if created => switch_space(&ui3, id),
+                        _ => force_refresh(&ui3),
                     }
                 }
                 Err(err) => {
-                    mark_request_error(&ui3, &err);
-                    create2.set_sensitive(true);
-                    let text = if matches!(err, ClientError::Disconnected | ClientError::QueueFull)
-                    {
-                        format!("Not sent: {err}")
-                    } else if err.is_transport() {
-                        force_refresh(&ui3);
-                        "The result is unknown; check the spaces before trying again.".to_owned()
-                    } else {
-                        err.to_string()
-                    };
-                    error2.set_text(&text);
-                    error2.set_visible(true);
+                    ok2.set_sensitive(true);
+                    show_dialog_error(&ui3, &error2, &err);
                 }
             },
         );
     };
     let submit = Rc::new(submit);
     let submit2 = Rc::clone(&submit);
-    create.connect_clicked(move |button| submit2(button));
-    let create2 = create.clone();
+    ok.connect_clicked(move |button| submit2(button));
+    let ok2 = ok.clone();
     name_enter.connect_activate(move |_| {
-        if create2.is_sensitive() {
-            submit(&create2);
+        if ok2.is_sensitive() {
+            submit(&ok2);
         }
     });
-    let key = gtk4::EventControllerKey::new();
-    let dialog2 = dialog.clone();
-    key.connect_key_pressed(move |_, keyval, _, _| {
-        if keyval == gtk4::gdk::Key::Escape {
-            dialog2.close();
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
-        }
-    });
-    dialog.add_controller(key);
     dialog.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(name: &str, kind: ConnectionKind) -> ConnectionProfile {
+        ConnectionProfile {
+            name: name.to_owned(),
+            display_name: name.to_owned(),
+            kind,
+            ssh_host: None,
+            remote_socket: None,
+            token_file: None,
+            expected_daemon_id: None,
+        }
+    }
+
+    #[test]
+    fn the_unarchive_command_names_the_space_and_a_remote_profile() {
+        assert_eq!(
+            unarchive_command(&profile("local", ConnectionKind::Local), "space_ab12"),
+            "ryugu-cli space-unarchive --space space_ab12"
+        );
+        assert_eq!(
+            unarchive_command(
+                &profile("it's $(home)", ConnectionKind::Remote),
+                "space_ab12"
+            ),
+            "ryugu-cli --profile 'it'\\''s $(home)' space-unarchive --space space_ab12"
+        );
+    }
 }

@@ -71,12 +71,31 @@ pub fn needs_you_total(snap: &Value) -> usize {
     )
 }
 
-/// Unseen results in every space, counted like `needs_you_total`.
+/// Unseen results in every space but the muted ones, counted like
+/// `needs_you_total`.
 pub fn unseen_total(snap: &Value) -> usize {
     snap["spaces"].as_array().map_or_else(
         || unseen_count(snap),
-        |spaces| spaces.iter().map(|s| space_count(s, "unseen")).sum(),
+        |spaces| {
+            spaces
+                .iter()
+                .filter(|s| s["muted"] != true)
+                .map(|s| space_count(s, "unseen"))
+                .sum()
+        },
     )
+}
+
+/// Whether the space `space_id` is muted: it keeps what needs the operator
+/// and its notices of failures, and drops its dot and its notices of work
+/// that is done.
+fn space_muted(snap: &Value, space_id: Option<&str>) -> bool {
+    space_id.is_some_and(|id| {
+        snap["spaces"]
+            .as_array()
+            .and_then(|spaces| spaces.iter().find(|s| s["space_id"] == id))
+            .is_some_and(|s| s["muted"] == true)
+    })
 }
 
 /// What waits on the operator in the spaces other than the one shown.
@@ -113,6 +132,7 @@ pub enum RailMark {
 
 pub fn rail_mark(space: &Value) -> RailMark {
     match space_count(space, "needs_you") {
+        0 if space["muted"] == true => RailMark::None,
         0 if space_count(space, "unseen") > 0 || space["unread"] == true => RailMark::Unseen,
         0 => RailMark::None,
         n => RailMark::NeedsYou(n),
@@ -371,6 +391,9 @@ impl Watch {
             }
             let prefix = space_prefix(snap, task.space_id.as_deref());
             let label = task.label;
+            if task.status == "done" && space_muted(snap, task.space_id.as_deref()) {
+                continue;
+            }
             match task.status.as_str() {
                 "done" => notices.push(Notice::Done {
                     label: format!("{prefix}{label}"),
@@ -679,6 +702,56 @@ mod tests {
         // One space is nothing to tell apart.
         let one = json!({"spaces": [{"space_id": "s_home", "name": "default"}]});
         assert_eq!(space_prefix(&one, Some("s_home")), "");
+    }
+
+    #[test]
+    fn a_muted_space_keeps_only_what_needs_you() {
+        assert_eq!(
+            rail_mark(&json!({"needs_you": 0, "unseen": 1, "unread": true, "muted": true})),
+            RailMark::None
+        );
+        assert_eq!(
+            rail_mark(&json!({"needs_you": 2, "muted": true})),
+            RailMark::NeedsYou(2)
+        );
+        let mut muted = spaces_snap(&json!({"requests": [], "tasks": []}));
+        muted["spaces"][1]["muted"] = json!(true);
+        assert_eq!(unseen_total(&muted), 0);
+        assert_eq!(needs_you_total(&muted), 3);
+
+        let mut watch = Watch::default();
+        watch.update(&muted);
+        muted["attention"] = json!({
+            "requests": [
+                {"request_id": "r1", "task_id": "t1", "kind": "permission",
+                 "summary": "Write a file", "space_id": "s_work", "worker": "csv-import"},
+            ],
+            "tasks": [
+                {"task_id": "t2", "status": "failed", "space_id": "s_work",
+                 "label": "auth-tests", "summary": "2 tests failed"},
+                {"task_id": "t3", "status": "done", "space_id": "s_work",
+                 "label": "docs", "summary": "ok"},
+                {"task_id": "t4", "status": "needs_attention", "space_id": "s_work",
+                 "label": "deploy", "summary": "stuck"},
+            ],
+        });
+        let titles: Vec<String> = watch
+            .update(&muted)
+            .0
+            .into_iter()
+            .map(|notice| match notice {
+                Notice::Request { title, .. } | Notice::Attention { title, .. } => title,
+                Notice::Done { label } => label,
+            })
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                "[work] 🔐 Permission: csv-import",
+                "[work] ❌ Failed: auth-tests",
+                "[work] ⚠️ Needs attention: deploy"
+            ]
+        );
     }
 
     #[test]

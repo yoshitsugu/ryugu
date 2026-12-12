@@ -673,11 +673,13 @@ fn call_async(
         return;
     };
     let generation = *ui.generation.borrow();
-    match ui
+    // Bound first, so the client is no longer borrowed when the callback
+    // runs; a callback that refreshes would borrow it again.
+    let submitted = ui
         .client
         .borrow_mut()
-        .submit(endpoint, generation, method, params, timeout)
-    {
+        .submit(endpoint, generation, method, params, timeout);
+    match submitted {
         Ok(id) => {
             ui.callbacks.borrow_mut().insert(id, Box::new(callback));
         }

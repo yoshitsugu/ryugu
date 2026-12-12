@@ -3021,15 +3021,22 @@ impl Store {
 
     /// Archive finished tasks beyond the most recent `keep`.
     /// Archived tasks stay in the DB (history) but leave the UI list.
+    /// Keeps the newest `keep` finished tasks of each space, so that a busy
+    /// space does not archive another space's results before they are seen.
     pub fn archive_finished(&mut self, keep: i64) -> StoreResult<Value> {
         let n = self.conn.execute(
             "UPDATE tasks SET archived=1
-             WHERE archived=0 AND status IN ('done','failed','cancelled')
-               AND id NOT IN (
-                 SELECT id FROM tasks
-                 WHERE archived=0 AND status IN ('done','failed','cancelled')
-                 ORDER BY updated_at DESC LIMIT ?1
-               )",
+             WHERE id IN (
+               SELECT id FROM (
+                 SELECT t.id, ROW_NUMBER() OVER (
+                   PARTITION BY COALESCE(w.space_id, 'space_default')
+                   ORDER BY t.updated_at DESC, t.rowid DESC
+                 ) AS n
+                 FROM tasks t LEFT JOIN workers w ON w.id = t.worker_id
+                 WHERE t.archived=0 AND t.status IN ('done','failed','cancelled')
+               )
+               WHERE n > ?1
+             )",
             params![keep],
         )?;
         Ok(json!({"ok": true, "archived": n}))
@@ -4767,6 +4774,39 @@ mod tests {
             s.assignment_host(Some("worker_missing"), None).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn finished_tasks_are_archived_per_space() {
+        let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
+        let old_work = enqueue_in(&mut s, &work, "old work")["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let older = enqueue(&mut s, "older");
+        let newer = enqueue(&mut s, "newer");
+        for (task, at) in [(&old_work, 100), (&older, 200), (&newer, 300)] {
+            s.cancel_task(task).unwrap();
+            s.conn
+                .execute(
+                    "UPDATE tasks SET updated_at=?2 WHERE id=?1",
+                    params![task, at],
+                )
+                .unwrap();
+        }
+        s.archive_finished(1).unwrap();
+        let archived = |s: &Store, task: &str| -> bool {
+            s.conn
+                .query_row("SELECT archived FROM tasks WHERE id=?1", [task], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        assert!(archived(&s, &older));
+        assert!(!archived(&s, &newer));
+        // The oldest of all, but the only one in its space.
+        assert!(!archived(&s, &old_work));
     }
 
     #[test]

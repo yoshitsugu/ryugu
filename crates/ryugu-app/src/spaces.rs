@@ -11,6 +11,10 @@ use super::{
 };
 use gtk4::prelude::*;
 
+/// Saving a space can check a remote repository over SSH, which the daemon
+/// gives 30 seconds; the CLI waits as long.
+const SPACE_SAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
+
 /// What a space showed when the operator left it, put back when they
 /// return.
 #[derive(Default)]
@@ -948,7 +952,7 @@ fn open_add_space(ui: &Rc<Ui>) {
             &ui2,
             "create_space",
             params,
-            MUTATION_TIMEOUT,
+            SPACE_SAVE_TIMEOUT,
             move |result| match result {
                 Ok(space) => {
                     dialog3.close();

@@ -52,6 +52,10 @@ Spaces:
 - Worker slots, the worker limit and pause are shared by all spaces.
   `input.capacity` says how many slots are used, not by what.
 - Alerts go to the space of the task's worker and are paced per space.
+- The boundary holds only for the manager's actions. Calls made with the
+  reception token are not bound to a space. The daemon does not pass
+  that token to the manager, and the manager must not read it from the
+  state directory.
 
 Operating lessons:
 - Delegate with a self-contained brief; workers cannot see the chat.

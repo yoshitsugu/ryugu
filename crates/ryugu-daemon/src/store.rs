@@ -11,7 +11,6 @@
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
-use std::collections::HashSet;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -617,10 +616,17 @@ pub struct SpaceChanges<'a> {
     pub icon: Option<&'a str>,
     pub color: Option<&'a str>,
     pub instructions: Option<&'a str>,
-    pub default_repo_path: Option<&'a str>,
-    /// Clears the default repository; wins over `default_repo_path`.
-    pub clear_default_repo_path: bool,
+    pub default_repo_path: RepoChange<'a>,
     pub default_host: Option<&'a str>,
+}
+
+/// What to do with a space's default repository.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum RepoChange<'a> {
+    #[default]
+    Keep,
+    Clear,
+    Set(&'a str),
 }
 
 /// Columns of a space row, then its counts, as `space_json` reads them.
@@ -632,7 +638,7 @@ const SPACE_SELECT: &str = "
               LEFT JOIN tasks t ON t.id=i.task_id
               LEFT JOIN workers w ON w.id=t.worker_id
             WHERE i.status='open'
-              AND COALESCE(w.space_id, i.space_id, 'space_default')=s.id)
+              AND COALESCE(w.space_id, i.space_id)=s.id)
          + (SELECT COUNT(*) FROM tasks t JOIN workers w ON w.id=t.worker_id
             WHERE t.archived=0 AND t.status='needs_attention' AND w.space_id=s.id),
            (SELECT COUNT(*) FROM workers w
@@ -668,7 +674,7 @@ fn space_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "needs_you": r.get::<_, i64>(11)?,
         "unseen": r.get::<_, i64>(12)?,
         "unread": last_reply > last_read,
-        "last_message_id": last_reply,
+        "last_reply_id": last_reply,
         "running": r.get::<_, i64>(14)?,
     }))
 }
@@ -963,6 +969,12 @@ impl Store {
                     "UPDATE settings SET key=?1 WHERE key='pending_alerts'",
                     [pending_alerts_key(&SpaceId::default_space())],
                 )?;
+                // The manager's own questions keep their space on the row;
+                // a worker's question takes its worker's.
+                conn.execute(
+                    "UPDATE inbox_items SET space_id=?1 WHERE task_id IS NULL AND space_id IS NULL",
+                    [SpaceId::DEFAULT],
+                )?;
             }
             // A dedupe key is scoped to one attempt, so two workers may use
             // the same key at once, and to one space for the manager's own
@@ -1198,11 +1210,12 @@ impl Store {
             );
         }
         let (sort_order, count): (i64, i64) = tx.query_row(
-            "SELECT COALESCE(MAX(sort_order), 0) + 1, COUNT(*) FROM spaces",
+            "SELECT COALESCE(MAX(sort_order), 0) + 1, COUNT(*) - 1 FROM spaces",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        // Gray is the default space's; new spaces take the others in turn.
+        // Gray is the default space's; new spaces take the others in turn,
+        // starting from the first.
         let color = new.color.map_or_else(
             || {
                 let palette = &SPACE_COLORS[..SPACE_COLORS.len() - 1];
@@ -1257,14 +1270,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM spaces WHERE id=?1 AND archived=0)",
-            [space.as_str()],
-            |r| r.get(0),
-        )?;
-        if !exists {
-            return rejected("not_found", "space not found");
-        }
+        Self::require_space(&tx, space)?;
         if let Some(name) = &changes.name
             && Self::space_name_taken(&tx, name, Some(space))?
         {
@@ -1280,7 +1286,7 @@ impl Store {
                  icon=COALESCE(?3, icon),
                  color=COALESCE(?4, color),
                  instructions=COALESCE(?5, instructions),
-                 default_repo_path=CASE WHEN ?6 THEN NULL ELSE COALESCE(?7, default_repo_path) END,
+                 default_repo_path=CASE WHEN ?6 THEN ?7 ELSE default_repo_path END,
                  default_host=COALESCE(?8, default_host),
                  updated_at=?9
              WHERE id=?1",
@@ -1290,8 +1296,11 @@ impl Store {
                 changes.icon,
                 changes.color,
                 changes.instructions,
-                changes.clear_default_repo_path,
-                changes.default_repo_path,
+                changes.default_repo_path != RepoChange::Keep,
+                match changes.default_repo_path {
+                    RepoChange::Set(path) => Some(path),
+                    RepoChange::Keep | RepoChange::Clear => None,
+                },
                 changes.default_host,
                 now
             ],
@@ -1346,7 +1355,9 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT w.space_id FROM tasks t JOIN workers w ON w.id=t.worker_id WHERE t.id=?1",
+                // Same rule as the snapshot's task list.
+                "SELECT COALESCE(w.space_id, 'space_default') FROM tasks t
+                 LEFT JOIN workers w ON w.id=t.worker_id WHERE t.id=?1",
                 [task_id],
                 |r| r.get::<_, String>(0),
             )
@@ -1380,8 +1391,8 @@ impl Store {
             .map(SpaceId::from_generated))
     }
 
-    fn require_space(tx: &rusqlite::Transaction, space: &SpaceId) -> StoreResult<()> {
-        let exists: bool = tx.query_row(
+    fn require_space(conn: &Connection, space: &SpaceId) -> StoreResult<()> {
+        let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM spaces WHERE id=?1 AND archived=0)",
             [space.as_str()],
             |r| r.get(0),
@@ -1452,24 +1463,17 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(key) = &idempotency_key {
-            let existing: Option<(String, Option<String>, Option<String>)> = tx
+            type Existing = (String, Option<String>, Option<String>, Option<String>);
+            let existing: Option<Existing> = tx
                 .query_row(
-                    "SELECT t.id, t.worker_id, w.title FROM tasks t
+                    "SELECT t.id, t.worker_id, w.title, w.space_id FROM tasks t
                      LEFT JOIN workers w ON w.id=t.worker_id
                      WHERE t.idempotency_key = ?1",
                     [key],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
-            if let Some((id, existing_worker_id, existing_worker_name)) = existing {
-                let existing_space: Option<String> = match &existing_worker_id {
-                    Some(wid) => tx
-                        .query_row("SELECT space_id FROM workers WHERE id=?1", [wid], |r| {
-                            r.get(0)
-                        })
-                        .optional()?,
-                    None => None,
-                };
+            if let Some((id, existing_worker_id, existing_worker_name, existing_space)) = existing {
                 return Ok(json!({
                     "task_id": id,
                     "worker_id": existing_worker_id,
@@ -2841,14 +2845,7 @@ impl Store {
                 }));
             }
         }
-        let exists: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM spaces WHERE id=?1 AND archived=0)",
-            [space.as_str()],
-            |r| r.get(0),
-        )?;
-        if !exists {
-            return rejected("not_found", "space not found");
-        }
+        Self::require_space(&self.conn, space)?;
         let now = now_secs();
         let next = match spec.timing {
             ScheduleTiming::Interval(interval) => now + interval.get(),
@@ -3862,15 +3859,13 @@ impl Store {
         drop(stmt);
         // Pacing, per space: if an alert is already unread (no user
         // message since), queue further alerts instead of flooding the chat.
-        // Spaces whose latest alert is still unread.
-        let mut unread: HashSet<String> = HashSet::new();
         for (id, title, status, space) in rows {
             self.conn.execute(
                 "INSERT OR IGNORE INTO manager_alerts(task_id, created_at) VALUES (?1, ?2)",
                 params![id, now_secs()],
             )?;
             let space = SpaceId::from_generated(space);
-            let space_unread = unread.contains(space.as_str()) || {
+            let space_unread = {
                 let (last_user, last_alert): (i64, i64) = self.conn.query_row(
                     "SELECT
                        (SELECT COALESCE(MAX(id),0) FROM reception_messages
@@ -3896,7 +3891,6 @@ impl Store {
                     None,
                 )?;
             }
-            unread.insert(space.as_str().to_owned());
         }
         Ok(())
     }
@@ -3932,14 +3926,7 @@ impl Store {
             }
             return Ok(json!({"worker_id": existing, "adopted": true, "existing": true}));
         }
-        let space_exists: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM spaces WHERE id=?1 AND archived=0)",
-            [space.as_str()],
-            |r| r.get(0),
-        )?;
-        if !space_exists {
-            return rejected("not_found", "space not found");
-        }
+        Self::require_space(&self.conn, space)?;
         let worker_id = new_id("worker");
         let now = now_secs();
         self.conn.execute(
@@ -4058,7 +4045,16 @@ impl Store {
     /// workers. The worker limit, pause and slot counts are daemon-wide, and
     /// `spaces` lists every space with what waits in it.
     pub fn snapshot(&self, space: &SpaceId) -> StoreResult<Value> {
-        let current = self.space(space)?;
+        // The list already holds this space's row and counts; an archived
+        // space is not in it.
+        let spaces = self.list_spaces()?;
+        let current = match spaces.as_array().and_then(|all| {
+            all.iter()
+                .find(|row| row["space_id"].as_str() == Some(space.as_str()))
+        }) {
+            Some(row) => row.clone(),
+            None => self.space(space)?,
+        };
         let mut stmt = self.conn.prepare(
             "SELECT t.id, t.title, t.brief, t.repo_path, t.priority, t.enqueue_seq,
                     t.status, t.revision, t.result_json, t.created_at, t.updated_at,
@@ -4115,7 +4111,7 @@ impl Store {
              LEFT JOIN tasks t ON t.id = i.task_id
              LEFT JOIN workers w ON w.id = t.worker_id
              WHERE i.status='open'
-               AND COALESCE(w.space_id, i.space_id, 'space_default') = ?1
+               AND COALESCE(w.space_id, i.space_id) = ?1
              ORDER BY i.created_at ASC",
         )?;
         let inbox = stmt
@@ -4139,7 +4135,7 @@ impl Store {
                 .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
         Ok(json!({
             "space": current,
-            "spaces": self.list_spaces()?,
+            "spaces": spaces,
             "tasks": tasks,
             "inbox": inbox,
             "worker_limit": self.worker_limit().get(),
@@ -5079,8 +5075,14 @@ mod tests {
             .unwrap();
         s.add_reception_message(&d(), "reception", "hi", None)
             .unwrap();
-        s.ask_human(None, None, "reception_question", &reception_payload(), None)
-            .unwrap();
+        s.ask_human(
+            None,
+            None,
+            "reception_question",
+            &reception_payload(),
+            Some("asked-before"),
+        )
+        .unwrap();
         s.create_schedule(
             &d(),
             &ScheduleSpec::parse(UnvalidatedScheduleSpec {
@@ -5123,9 +5125,35 @@ mod tests {
             .unwrap();
         assert_eq!(old_index, 0);
 
-        // Opening again changes nothing.
+        // The same question asked again is the one from before the upgrade.
+        let mut s = s;
+        let again = s
+            .ask_human(
+                None,
+                None,
+                "reception_question",
+                &reception_payload(),
+                Some("asked-before"),
+            )
+            .unwrap();
+        assert_eq!(again["deduplicated"], true);
+
+        // Opening again keeps what changed since the upgrade.
+        s.update_space(
+            &d(),
+            &SpaceChanges {
+                name: Some(SpaceName::parse("Home").unwrap()),
+                ..SpaceChanges::default()
+            },
+        )
+        .unwrap();
+        s.add_reception_message(&d(), "reception", "new reply", None)
+            .unwrap();
         let s = reopen(s, TEST_AUTO_LIMIT);
-        assert_eq!(s.list_spaces().unwrap().as_array().unwrap().len(), 1);
+        let spaces = s.list_spaces().unwrap();
+        assert_eq!(spaces.as_array().unwrap().len(), 1);
+        assert_eq!(spaces[0]["name"], "Home");
+        assert_eq!(spaces[0]["unread"], true);
     }
 
     #[test]
@@ -5204,6 +5232,39 @@ mod tests {
             .reception_history_until(&d(), turn.message_id, 50)
             .unwrap();
         assert_eq!(history.len(), 1);
+
+        // Both tasks run; each space counts only its own.
+        let running = |s: &Store, space: &SpaceId| s.space(space).unwrap()["running"].clone();
+        let first = s.claim_next().unwrap().unwrap();
+        let second = s.claim_next().unwrap().unwrap();
+        assert_eq!(running(&s, &work), 1);
+        assert_eq!(running(&s, &d()), 1);
+        // A worker's question waits in its worker's space.
+        let in_work = if first.task_id == away["task_id"] {
+            &first
+        } else {
+            &second
+        };
+        s.ask_human(
+            Some(&in_work.attempt_id),
+            Some(&in_work.capability),
+            "permission",
+            &reception_payload(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            s.snapshot(&work).unwrap()["inbox"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            s.snapshot(&d()).unwrap()["inbox"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(s.space(&work).unwrap()["needs_you"], 2);
     }
 
     #[test]
@@ -5252,6 +5313,9 @@ mod tests {
                 .unwrap();
             s.worker_exited(&claim.attempt_id, 1).unwrap();
         }
+        // Both failed results are unseen in their own space only.
+        assert_eq!(s.space(&work).unwrap()["unseen"], 2);
+        assert_eq!(s.space(&d()).unwrap()["unseen"], 0);
         s.manager_alerts().unwrap();
         let alerts = |s: &Store, space: &SpaceId| {
             s.reception_history(space, 50)
@@ -5336,7 +5400,7 @@ mod tests {
                 &SpaceChanges {
                     name: Some(SpaceName::parse("Office").unwrap()),
                     instructions: Some("Be brief."),
-                    default_repo_path: Some("/repo"),
+                    default_repo_path: RepoChange::Set("/repo"),
                     ..SpaceChanges::default()
                 },
             )
@@ -5348,7 +5412,7 @@ mod tests {
             .update_space(
                 &work,
                 &SpaceChanges {
-                    clear_default_repo_path: true,
+                    default_repo_path: RepoChange::Clear,
                     ..SpaceChanges::default()
                 },
             )

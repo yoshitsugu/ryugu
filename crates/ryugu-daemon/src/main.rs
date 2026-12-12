@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use ryugu_core::{DetailConfig, Priority, SpaceId, SpaceName, WorkerLimit, ct_eq, sha256_hex};
 use store::{
-    AdoptedSession, AutoLimitBasis, Claim, EnqueueRequest, ManagerTurn, NewSpace, ScheduleSpec,
-    SidecarRecord, SpaceChanges, Store, StoreError, UnvalidatedEnqueueRequest,
+    AdoptedSession, AutoLimitBasis, Claim, EnqueueRequest, ManagerTurn, NewSpace, RepoChange,
+    ScheduleSpec, SidecarRecord, SpaceChanges, Store, StoreError, UnvalidatedEnqueueRequest,
     UnvalidatedScheduleSpec, WorkerLimitSetting, random_hex,
 };
 
@@ -1406,6 +1406,19 @@ fn param_space_name(params: &Value) -> Result<Option<SpaceName>, (&'static str, 
     }
 }
 
+/// An optional string parameter; any other type is an error rather than
+/// being ignored.
+fn param_opt_str<'a>(
+    params: &'a Value,
+    key: &str,
+) -> Result<Option<&'a str>, (&'static str, String)> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(_) => Err(("invalid_argument", format!("params.{key} must be a string"))),
+    }
+}
+
 fn param_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, (&'static str, String)> {
     params.get(key).and_then(|v| v.as_str()).ok_or((
         "invalid_argument",
@@ -1587,16 +1600,16 @@ fn handle_method(
                 "invalid_argument",
                 "params.name (string) is required".into(),
             ))?;
-            let text = |key: &str| params.get(key).and_then(Value::as_str);
-            let host = text("default_host").unwrap_or("local");
-            let repo_path = validate_space_target(daemon, host, text("default_repo_path"))?;
+            let host = param_opt_str(params, "default_host")?.unwrap_or("local");
+            let repo_path =
+                validate_space_target(daemon, host, param_opt_str(params, "default_repo_path")?)?;
             daemon
                 .lock_store()
                 .create_space(&NewSpace {
                     name,
-                    icon: text("icon"),
-                    color: text("color"),
-                    instructions: text("instructions").unwrap_or(""),
+                    icon: param_opt_str(params, "icon")?,
+                    color: param_opt_str(params, "color")?,
+                    instructions: param_opt_str(params, "instructions")?.unwrap_or(""),
                     default_repo_path: repo_path.as_deref(),
                     default_host: host,
                 })
@@ -1608,18 +1621,13 @@ fn handle_method(
                 .lock_store()
                 .resolve_space(param_str(params, "space")?)
                 .map_err(store_err)?;
-            let text = |key: &str| params.get(key).and_then(Value::as_str);
-            let current = daemon.lock_store().space(&space).map_err(store_err)?;
-            let host = text("default_host")
-                .or_else(|| current["default_host"].as_str())
-                .unwrap_or("local")
-                .to_owned();
+            let new_host = param_opt_str(params, "default_host")?;
             // An empty or null default_repo_path clears it.
-            let (new_repo, clear_repo) = match params.get("default_repo_path") {
-                None => (None, false),
-                Some(Value::Null) => (None, true),
-                Some(Value::String(p)) if p.is_empty() => (None, true),
-                Some(Value::String(p)) => (Some(p.as_str()), false),
+            let repo = match params.get("default_repo_path") {
+                None => RepoChange::Keep,
+                Some(Value::Null) => RepoChange::Clear,
+                Some(Value::String(p)) if p.is_empty() => RepoChange::Clear,
+                Some(Value::String(p)) => RepoChange::Set(p),
                 Some(_) => {
                     return Err((
                         "invalid_argument",
@@ -1627,27 +1635,39 @@ fn handle_method(
                     ));
                 }
             };
-            // A new host must still reach the repository the space keeps.
-            let repo_to_check = match (new_repo, clear_repo) {
-                (Some(repo), _) => Some(repo),
-                (None, false) if text("default_host").is_some() => {
-                    current["default_repo_path"].as_str()
-                }
-                _ => None,
+            // Host and repository are checked only when one of them
+            // changes; a new host must still reach the repository the
+            // space keeps.
+            let mut checked_repo = None;
+            if new_host.is_some() || matches!(repo, RepoChange::Set(_)) {
+                let current = daemon.lock_store().space(&space).map_err(store_err)?;
+                let host = new_host
+                    .or_else(|| current["default_host"].as_str())
+                    .unwrap_or("local");
+                let repo_to_check = match repo {
+                    RepoChange::Set(path) => Some(path),
+                    RepoChange::Keep => current["default_repo_path"].as_str(),
+                    RepoChange::Clear => None,
+                };
+                checked_repo = validate_space_target(daemon, host, repo_to_check)?;
+            }
+            let repo = match repo {
+                RepoChange::Set(_) => checked_repo
+                    .as_deref()
+                    .map_or(RepoChange::Keep, RepoChange::Set),
+                other => other,
             };
-            let checked_repo = validate_space_target(daemon, &host, repo_to_check)?;
             daemon
                 .lock_store()
                 .update_space(
                     &space,
                     &SpaceChanges {
                         name: param_space_name(params)?,
-                        icon: text("icon"),
-                        color: text("color"),
-                        instructions: text("instructions"),
-                        default_repo_path: new_repo.and(checked_repo.as_deref()),
-                        clear_default_repo_path: clear_repo,
-                        default_host: text("default_host"),
+                        icon: param_opt_str(params, "icon")?,
+                        color: param_opt_str(params, "color")?,
+                        instructions: param_opt_str(params, "instructions")?,
+                        default_repo_path: repo,
+                        default_host: new_host,
                     },
                 )
                 .map_err(store_err)
@@ -2139,20 +2159,18 @@ fn handle_method(
             let kind = param_str(params, "kind")?;
             let payload = params.get("payload").cloned().unwrap_or(Value::Null);
             let dedupe = params.get("dedupe_key").and_then(|v| v.as_str());
-            let space = if *role == Role::Worker {
-                None
-            } else {
-                Some(param_space(daemon, params)?)
-            };
-            let mut store = daemon.lock_store();
             if *role == Role::Worker {
                 let attempt_id = param_str(params, "attempt_id")?;
-                store
+                daemon
+                    .lock_store()
                     .ask_human(Some(attempt_id), Some(worker_token), kind, &payload, dedupe)
                     .map_err(store_err)
             } else {
-                store
-                    .ask_human_in(space.as_ref(), None, None, kind, &payload, dedupe)
+                // Resolved before taking the store lock, which it takes too.
+                let space = param_space(daemon, params)?;
+                daemon
+                    .lock_store()
+                    .ask_human_in(Some(&space), None, None, kind, &payload, dedupe)
                     .map_err(store_err)
             }
         }
@@ -2338,16 +2356,14 @@ struct EnqueueFields<'a> {
 fn enqueue_task(daemon: &Daemon, f: &EnqueueFields) -> MethodResult {
     let worker_cmd = resolve_worker_cmd(&daemon.cfg.worker_cmds, f.worker_cmd)?;
     if let Some(space) = f.space {
-        // Checked before the host so a worker in another space reads as
-        // that, not as a host mismatch.
+        // Checked before the host, whose name would otherwise show in
+        // the error. A worker of another space reads as missing, as in
+        // the manager's other actions.
         let store = daemon.lock_store();
-        let owner = match (f.worker_id, f.continuation_of_task_id) {
-            (Some(worker_id), _) => store.worker_space(worker_id).map_err(store_err)?,
-            (None, Some(task_id)) => store.task_space(task_id).map_err(store_err)?,
-            (None, None) => None,
-        };
-        if owner.is_some_and(|owner| &owner != space) {
-            return Err(("invalid_argument", "worker belongs to another space".into()));
+        match (f.worker_id, f.continuation_of_task_id) {
+            (Some(worker_id), _) => owned_by(store.worker_space(worker_id), space, "worker")?,
+            (None, Some(task_id)) => owned_by(store.task_space(task_id), space, "task")?,
+            (None, None) => {}
         }
     }
     let assigned = daemon
@@ -2628,16 +2644,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                 let task_id = action["task_id"].as_str().unwrap_or("");
                 let result: Result<String, String> = (|| {
                     let mut store = daemon.lock_store();
-                    // A task in another space reads as missing: this
-                    // manager cannot see it.
-                    if store
-                        .task_space(task_id)
-                        .map_err(|e| e.to_string())?
-                        .as_ref()
-                        != Some(space)
-                    {
-                        return Err("task not found".into());
-                    }
+                    owned_by(store.task_space(task_id), space, "task").map_err(|(_, e)| e)?;
                     let inner: Result<String, String> = match op {
                         "hold" => store
                             .hold_task(task_id)
@@ -2777,17 +2784,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
             }
             Some("sidecar_op") => {
                 let block_id = action["block_id"].as_str().unwrap_or("");
-                let owned = daemon
-                    .lock_store()
-                    .block_space(block_id)
-                    .map_err(store_err)
-                    .and_then(|owner| {
-                        if owner.as_ref() == Some(space) {
-                            Ok(())
-                        } else {
-                            Err(("not_found", "sidecar not found".to_string()))
-                        }
-                    });
+                let owned = owned_by(daemon.lock_store().block_space(block_id), space, "sidecar");
                 let body = match owned.and_then(|()| close_sidecar(daemon, block_id)) {
                     Ok(()) => "Sidecar closed.".to_string(),
                     Err((_, e)) => format!("Could not close sidecar: {e}"),
@@ -2868,13 +2865,12 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                 let op = action["op"].as_str().unwrap_or("");
                 let id = action["schedule_id"].as_str().unwrap_or("");
                 let mut store = daemon.lock_store();
-                let owned = store
-                    .schedule_space(id)
-                    .map(|owner| owner.as_ref() == Some(space));
                 let body = match op {
-                    _ if !matches!(owned, Ok(true)) => Err(owned.err().unwrap_or_else(|| {
-                        store::StoreError::Rejected("not_found", "schedule not found".into())
-                    })),
+                    _ if let Err((_, e)) =
+                        owned_by(store.schedule_space(id), space, "schedule") =>
+                    {
+                        Err(store::StoreError::Rejected("not_found", e))
+                    }
                     "disable" => store
                         .set_schedule_enabled(id, false)
                         .map(|_| "Schedule disabled.".to_string()),
@@ -2920,22 +2916,26 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
     Ok(())
 }
 
-/// A manager may act only on workers of its own space; others read as
-/// missing.
+/// A manager may act only on what belongs to its own space. Anything
+/// else reads as missing, so the manager cannot tell that it exists.
+fn owned_by(
+    owner: store::StoreResult<Option<SpaceId>>,
+    space: &SpaceId,
+    what: &str,
+) -> Result<(), (&'static str, String)> {
+    if owner.map_err(store_err)?.as_ref() == Some(space) {
+        Ok(())
+    } else {
+        Err(("not_found", format!("{what} not found")))
+    }
+}
+
 fn worker_in_space(
     daemon: &Daemon,
     worker_id: &str,
     space: &SpaceId,
 ) -> Result<(), (&'static str, String)> {
-    let owner = daemon
-        .lock_store()
-        .worker_space(worker_id)
-        .map_err(store_err)?;
-    if owner.as_ref() == Some(space) {
-        Ok(())
-    } else {
-        Err(("not_found", "worker not found".into()))
-    }
+    owned_by(daemon.lock_store().worker_space(worker_id), space, "worker")
 }
 
 /// Reads a requested worker limit: a number in 1..=64, or "auto".

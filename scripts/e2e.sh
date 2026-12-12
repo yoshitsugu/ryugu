@@ -67,7 +67,29 @@ must_lack "$DEFAULT_STATUS" "task four"
 must_have "$DEFAULT_STATUS" "need you in other spaces"
 # A follow-up cannot be sent to a worker of another space.
 W4=$(grep -oE 'worker_[0-9a-f]+' <<<"$WORK_STATUS" | head -1)
-if $CLI enqueue --space default --title "x" --brief "y" --worker "$W4"; then
+if ERR=$($CLI enqueue --space default --title "x" --brief "y" --worker "$W4" 2>&1); then
   echo "cross-space follow-up was accepted"; exit 1
 fi
+must_have "$ERR" "worker not found"
+
+# A manager cannot act on another space. A stand-in manager runs whatever
+# action the user's last message spells out.
+kill "$DAEMON_PID"; wait "$DAEMON_PID" 2>/dev/null || true
+RYUGU_RECEPTION_CMD_JSON='["python3","-I","-c","import json,sys\nd=json.load(sys.stdin)\nu=[m[\"body\"] for m in d[\"messages\"] if m[\"role\"]==\"user\"]\nprint(u[-1])"]' \
+  "$BIN/ryugu-daemon" --state-dir "$STATE" --socket "$RYUGU_SOCKET" 2>>"$STATE/daemon.log" &
+DAEMON_PID=$!
+for _ in $(seq 1 50); do $CLI status >/dev/null 2>&1 && break; sleep 0.1; done
+SCHED=$($CLI schedules --space work | grep -oE 'sched_[0-9a-f]+' | head -1)
+act() { $CLI chat --space "$1" --text "$2"; }
+must_have "$(act default "{\"type\":\"task_op\",\"op\":\"hold\",\"task_id\":\"$T4\"}")" \
+  "Could not hold task: task not found"
+must_have "$(act default "{\"type\":\"enqueue\",\"title\":\"x\",\"brief\":\"y\",\"worker_id\":\"$W4\"}")" \
+  "Could not enqueue: worker not found"
+must_have "$(act default "{\"type\":\"handoff\",\"worker_id\":\"$W4\"}")" \
+  "Could not prepare handoff: worker not found"
+must_have "$(act default "{\"type\":\"schedule_op\",\"op\":\"disable\",\"schedule_id\":\"$SCHED\"}")" \
+  "schedule not found"
+# The same action works in the schedule's own space.
+must_have "$(act work "{\"type\":\"schedule_op\",\"op\":\"disable\",\"schedule_id\":\"$SCHED\"}")" \
+  "Schedule disabled."
 echo "E2E OK (state: $STATE)"

@@ -77,7 +77,8 @@ fn main() {
 fn usage() {
     eprintln!(
         "usage: ryugu-cli <command> [options]\n\
-         operator: [--profile NAME] [--space NAME] (or RYUGU_SPACE) picks the space; default: default\n\
+         operator: [--profile NAME]; after the command, --space NAME (or RYUGU_SPACE) picks the space,\n\
+         \x20         or the default space when none is given\n\
          \x20         chat --text TEXT [--host HOST] [--operation-id ID] | chat-log\n\
          \x20         enqueue --title T --brief B [--repo PATH] [--host H] [--priority N] [--worker ID] [--worker-name NAME] [--continuation-of TASK] [--idempotency-key K]\n\
          \x20         spaces | space-add --name N [--icon I] [--color C] [--repo PATH] [--host H] [--instructions TEXT]\n\
@@ -141,8 +142,8 @@ fn op(method: &str, params: &Value) -> Result<Value, String> {
     let timeout = match method {
         "worker_diff" | "list_rex_sessions" | "start_sidecar" => Duration::from_secs(20),
         // A remote repo_path is resolved over SSH (up to 30s) before the
-        // daemon talks to Rex.
-        "enqueue" => Duration::from_secs(40),
+        // daemon answers.
+        "enqueue" | "create_space" | "update_space" => Duration::from_secs(40),
         "adopt_rex_session" => Duration::from_secs(60),
         _ => Duration::from_secs(10),
     };
@@ -432,6 +433,7 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
         }
         "inbox" => {
             let snap = op("snapshot", &in_space(opts, json!({})))?;
+            print_space_line(&snap);
             print_inbox(&snap);
             Ok(())
         }
@@ -690,14 +692,14 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
                         .collect()
                 });
                 if snap["reception_busy"] != true && !new.is_empty() {
-                    for m in new {
+                    for m in &new {
                         println!(
                             "{}: {}",
                             m["role"].as_str().unwrap_or(""),
                             m["body"].as_str().unwrap_or("")
                         );
                     }
-                    return Ok(());
+                    return mark_read(opts, &snap, new.into_iter());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
@@ -705,18 +707,17 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
         }
         "chat-log" => {
             let snap = op("snapshot", &in_space(opts, json!({})))?;
-            for m in snap["reception_messages"]
+            let messages = snap["reception_messages"]
                 .as_array()
-                .cloned()
-                .unwrap_or_default()
-            {
+                .map_or_default(|a| a.iter().collect::<Vec<_>>());
+            for m in &messages {
                 println!(
                     "{}: {}",
                     m["role"].as_str().unwrap_or(""),
                     m["body"].as_str().unwrap_or("")
                 );
             }
-            Ok(())
+            mark_read(opts, &snap, messages.into_iter())
         }
         "simulated-worker" => simulated_worker(),
         "simulated-reception" => simulated_reception(),
@@ -756,7 +757,33 @@ fn auto_limit_note(snap: &Value) -> String {
     }
 }
 
+/// Marks the space's conversation as read up to the newest message that
+/// was printed, so `spaces` stops showing an unread reply.
+fn mark_read<'a>(
+    opts: &HashMap<String, String>,
+    snap: &Value,
+    printed: impl Iterator<Item = &'a Value>,
+) -> Result<(), String> {
+    // A daemon from before spaces has no read mark.
+    if snap["space"].is_null() {
+        return Ok(());
+    }
+    if let Some(newest) = printed.filter_map(|m| m["id"].as_i64()).max() {
+        op(
+            "mark_space_read",
+            &in_space(opts, json!({"message_id": newest})),
+        )?;
+    }
+    Ok(())
+}
+
 fn print_snapshot(snap: &Value, with_tasks: bool) {
+    print_space_line(snap);
+    print_snapshot_body(snap, with_tasks);
+}
+
+/// The space being shown, and how many items wait in the others.
+fn print_space_line(snap: &Value) {
     // A daemon from before spaces sends neither field.
     if let Some(name) = snap["space"]["name"].as_str() {
         let elsewhere: u64 = snap["spaces"]
@@ -772,6 +799,9 @@ fn print_snapshot(snap: &Value, with_tasks: bool) {
             println!("space: {name}");
         }
     }
+}
+
+fn print_snapshot_body(snap: &Value, with_tasks: bool) {
     println!(
         "workers: {}/{} reserved{}{}",
         snap["reserved_slots"],

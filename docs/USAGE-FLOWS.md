@@ -193,11 +193,13 @@ spaces.
    space's defaults for new workers; the instructions go to its manager
    on every turn.
 2. Work in it with `--space work` on `chat`, `chat-log`, `status`,
-   `inbox`, `enqueue`, `schedule` and `schedules`, or set
+   `inbox`, `enqueue`, `adopt`, `schedule` and `schedules`, or set
    `RYUGU_SPACE=work` for a shell. Without either, commands use
    `default`.
 3. `ryugu-cli spaces` lists the spaces with what waits in each.
-   `status` names the space and how many items need you elsewhere.
+   `status` and `inbox` name the space and how many items need you
+   elsewhere. `chat` and `chat-log` mark the replies they print as
+   read.
 4. Change a space with `ryugu-cli space-set --space work [--name N]
    [--repo PATH | --repo ""] [--host H] [--instructions TEXT]`.
 

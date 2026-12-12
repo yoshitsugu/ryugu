@@ -957,25 +957,25 @@ impl Store {
             }
             let now = now_secs();
             // Messages that existed before spaces count as read.
-            let inserted = conn.execute(
+            conn.execute(
                 "INSERT OR IGNORE INTO spaces(id, name, icon, color, sort_order,
                                               last_read_message_id, created_at, updated_at)
                  VALUES (?1, 'default', 'D', 'gray', 0,
                          (SELECT COALESCE(MAX(id), 0) FROM reception_messages), ?2, ?2)",
                 params![SpaceId::DEFAULT, now],
             )?;
-            if inserted > 0 {
-                conn.execute(
-                    "UPDATE settings SET key=?1 WHERE key='pending_alerts'",
-                    [pending_alerts_key(&SpaceId::default_space())],
-                )?;
-                // The manager's own questions keep their space on the row;
-                // a worker's question takes its worker's.
-                conn.execute(
-                    "UPDATE inbox_items SET space_id=?1 WHERE task_id IS NULL AND space_id IS NULL",
-                    [SpaceId::DEFAULT],
-                )?;
-            }
+            // Run on every open, so rows an older build wrote after the
+            // upgrade (a downgrade and back) land in the default space too.
+            conn.execute(
+                "UPDATE OR IGNORE settings SET key=?1 WHERE key='pending_alerts'",
+                [pending_alerts_key(&SpaceId::default_space())],
+            )?;
+            // The manager's own questions keep their space on the row; a
+            // worker's question takes its worker's.
+            conn.execute(
+                "UPDATE inbox_items SET space_id=?1 WHERE task_id IS NULL AND space_id IS NULL",
+                [SpaceId::DEFAULT],
+            )?;
             // A dedupe key is scoped to one attempt, so two workers may use
             // the same key at once, and to one space for the manager's own
             // questions. Replaces inbox_open_dedupe_per_attempt.
@@ -1525,7 +1525,8 @@ impl Store {
             if let Some(space) = space
                 && space.as_str() != worker_space
             {
-                return rejected("invalid_argument", "worker belongs to another space");
+                // Reads as missing, as the daemon's own check says.
+                return rejected("not_found", "worker not found");
             }
             tx.execute(
                 "UPDATE workers SET updated_at=?2 WHERE id=?1",
@@ -3919,10 +3920,7 @@ impl Store {
             .optional()?
         {
             if existing_space != space.as_str() {
-                return rejected(
-                    "conflict",
-                    "that session is already a worker in another space",
-                );
+                return rejected("conflict", "that session is already adopted");
             }
             return Ok(json!({"worker_id": existing, "adopted": true, "existing": true}));
         }
@@ -5283,7 +5281,7 @@ mod tests {
             s.enqueue_request_with_cmd(req, None, space)
         };
         let err = follow_up(Some(&d()), &mut s).unwrap_err();
-        assert!(matches!(err, StoreError::Rejected("invalid_argument", _)));
+        assert!(matches!(err, StoreError::Rejected("not_found", _)));
         // Without a space it stays where its worker is.
         let again = follow_up(None, &mut s).unwrap();
         assert_eq!(again["space_id"], work.as_str());

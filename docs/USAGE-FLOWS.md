@@ -188,10 +188,11 @@ workers, INBOX and schedules. Everything from before spaces is in the
 `default` space. Worker slots and the worker limit are shared by all
 spaces.
 
-1. Add a space: `ryugu-cli space-add --name work [--repo PATH]
-   [--host H] [--instructions TEXT]`. The repository and host are the
-   space's defaults for new workers; the instructions go to its manager
-   on every turn.
+1. Add a space: `ryugu-cli space-add --name work [--icon I] [--color C]
+   [--repo PATH] [--host H] [--instructions TEXT]`. New workers that
+   the space's manager starts run on its host, and the manager uses its
+   repository when a request is about it. `enqueue` and schedules do not
+   use them. The instructions go to its manager on every turn.
 2. Work in it with `--space work` on `chat`, `chat-log`, `status`,
    `inbox`, `enqueue`, `adopt`, `schedule` and `schedules`, or set
    `RYUGU_SPACE=work` for a shell. Without either, commands use
@@ -201,7 +202,11 @@ spaces.
    elsewhere. `chat` and `chat-log` mark the replies they print as
    read.
 4. Change a space with `ryugu-cli space-set --space work [--name N]
-   [--repo PATH | --repo ""] [--host H] [--instructions TEXT]`.
+   [--icon I] [--color C] [--repo PATH | --repo ""] [--host H]
+   [--instructions TEXT]`.
+5. The GUI does not show spaces yet: it shows only `default`, and asks
+   for nothing in the other spaces. Check those with `ryugu-cli spaces`
+   and `ryugu-cli inbox --space NAME`.
 
 ## Flow 11: Move the control device from desktop to laptop
 

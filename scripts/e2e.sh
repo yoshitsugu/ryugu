@@ -49,7 +49,7 @@ must_lack() { ! has "$1" "$2" || { echo "unexpected: $2"; exit 1; }; }
 $CLI space-add --name work --instructions "Work only."
 SPACES=$($CLI spaces)
 echo "$SPACES"
-[ "$(wc -l <<<"$SPACES")" = "2" ]
+[ "$(grep -c . <<<"$SPACES")" = "2" ]
 $CLI chat --space work --text "list scheduled tasks"
 must_have "$($CLI chat-log --space work)" "list scheduled tasks"
 must_lack "$($CLI chat-log)" "list scheduled tasks"

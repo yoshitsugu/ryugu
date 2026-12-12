@@ -50,7 +50,8 @@ Spaces:
   the space. `input.space.default_repo_path` is the repository to use
   when a request is about it and names no other.
 - Worker slots, the worker limit and pause are shared by all spaces.
-  `input.capacity` says how many slots are used, not by what.
+  `input.capacity` says how many slots are used, not by what. The
+  `pause`, `limit` and `detail_config` actions change every space.
 - Alerts go to the space of the task's worker and are paced per space.
 - The boundary holds only for the manager's actions. Calls made with the
   reception token are not bound to a space. The daemon does not pass

@@ -1601,8 +1601,9 @@ fn handle_method(
                 "params.name (string) is required".into(),
             ))?;
             let host = param_opt_str(params, "default_host")?.unwrap_or("local");
-            let repo_path =
-                validate_space_target(daemon, host, param_opt_str(params, "default_repo_path")?)?;
+            // An empty repository means none, as in update_space.
+            let repo = param_opt_str(params, "default_repo_path")?.filter(|p| !p.is_empty());
+            let repo_path = validate_space_target(daemon, host, repo)?;
             daemon
                 .lock_store()
                 .create_space(&NewSpace {
@@ -2865,25 +2866,23 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                 let op = action["op"].as_str().unwrap_or("");
                 let id = action["schedule_id"].as_str().unwrap_or("");
                 let mut store = daemon.lock_store();
-                let body = match op {
-                    _ if let Err((_, e)) =
-                        owned_by(store.schedule_space(id), space, "schedule") =>
-                    {
-                        Err(store::StoreError::Rejected("not_found", e))
-                    }
-                    "disable" => store
-                        .set_schedule_enabled(id, false)
-                        .map(|_| "Schedule disabled.".to_string()),
-                    "enable" => store
-                        .set_schedule_enabled(id, true)
-                        .map(|_| "Schedule enabled.".to_string()),
-                    "delete" => store
-                        .delete_schedule(id)
-                        .map(|_| "Schedule deleted.".to_string()),
-                    _ => Err(store::StoreError::Rejected(
-                        "invalid_argument",
-                        format!("unknown schedule_op {op}"),
-                    )),
+                let body = match owned_by(store.schedule_space(id), space, "schedule") {
+                    Err((_, e)) => Err(store::StoreError::Rejected("not_found", e)),
+                    Ok(()) => match op {
+                        "disable" => store
+                            .set_schedule_enabled(id, false)
+                            .map(|_| "Schedule disabled.".to_string()),
+                        "enable" => store
+                            .set_schedule_enabled(id, true)
+                            .map(|_| "Schedule enabled.".to_string()),
+                        "delete" => store
+                            .delete_schedule(id)
+                            .map(|_| "Schedule deleted.".to_string()),
+                        _ => Err(store::StoreError::Rejected(
+                            "invalid_argument",
+                            format!("unknown schedule_op {op}"),
+                        )),
+                    },
                 };
                 let body = body.unwrap_or_else(|e| format!("Could not {op} schedule: {e}"));
                 let _ = store.add_reception_message(&turn.space_id, "reception", &body, None);

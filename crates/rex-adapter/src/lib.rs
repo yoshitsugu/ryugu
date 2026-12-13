@@ -14,13 +14,38 @@ use std::fmt::Write as _;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const REX_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 const REX_SPAWN_TIMEOUT: Duration = Duration::from_secs(30);
 const SSH_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_COMMAND_OUTPUT: usize = 4 * 1024 * 1024;
+
+/// Lock a backend mutex, recovering from poisoning instead of
+/// cascading the panic into every later spawn/monitor call.
+///
+/// Recovery is safe for each mutex in this crate: `ensure_lock`
+/// guards `()`; `exit_cache` is a one-second cache whose worst case
+/// is one stale remote-exit answer; `children` and the fake
+/// backend's state are only mutated by map insert/remove and counter
+/// updates, which leave the map consistent if they panic, and the
+/// `Child` handles in `children` must be kept so exited workers can
+/// still be reaped. Session creation under `ensure_lock` re-inspects
+/// for an existing session first, so retrying after a panic does not
+/// create a duplicate. This mirrors `lock_unpoisoned` in
+/// ryugu-daemon; the crates share no dependency that could hold it.
+fn lock_unpoisoned<'a, T>(mutex: &'a Mutex<T>, what: &str) -> MutexGuard<'a, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            eprintln!("rex-adapter: {what} lock was poisoned by a panicked thread; recovering");
+            let guard = poisoned.into_inner();
+            mutex.clear_poison();
+            guard
+        }
+    }
+}
 
 fn read_bounded<R: Read + Send + 'static>(
     pipe: Option<R>,
@@ -252,7 +277,7 @@ impl WorkerBackend for ProcessBackend {
         }
         let child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
         let handle = child.id().to_string();
-        self.children.lock().unwrap().insert(handle.clone(), child);
+        lock_unpoisoned(&self.children, "children").insert(handle.clone(), child);
         Ok(SpawnedWorker {
             handle,
             rex_session_id: None,
@@ -296,7 +321,7 @@ impl WorkerBackend for ProcessBackend {
     }
 
     fn try_wait(&self, handle: &str) -> Option<Option<i32>> {
-        let mut map = self.children.lock().unwrap();
+        let mut map = lock_unpoisoned(&self.children, "children");
         let child = map.get_mut(handle)?;
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -333,15 +358,13 @@ impl FakeBackend {
         }
     }
     pub fn set_fail_spawn(&self, v: bool) {
-        self.inner.lock().unwrap().fail_spawn = v;
+        lock_unpoisoned(&self.inner, "fake backend").fail_spawn = v;
     }
     pub fn spawn_count(&self) -> u64 {
-        self.inner.lock().unwrap().spawn_count
+        lock_unpoisoned(&self.inner, "fake backend").spawn_count
     }
     pub fn mark_exited(&self, handle: &str) {
-        self.inner
-            .lock()
-            .unwrap()
+        lock_unpoisoned(&self.inner, "fake backend")
             .alive
             .insert(handle.into(), false);
     }
@@ -355,7 +378,7 @@ impl Default for FakeBackend {
 
 impl WorkerBackend for FakeBackend {
     fn spawn(&self, _spec: &SpawnSpec) -> Result<SpawnedWorker, String> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock_unpoisoned(&self.inner, "fake backend");
         if g.fail_spawn {
             return Err("injected spawn failure".into());
         }
@@ -370,15 +393,16 @@ impl WorkerBackend for FakeBackend {
         })
     }
     fn terminate(&self, handle: &str) -> Result<(), String> {
-        self.inner
-            .lock()
-            .unwrap()
+        lock_unpoisoned(&self.inner, "fake backend")
             .alive
             .insert(handle.into(), false);
         Ok(())
     }
     fn is_alive(&self, handle: &str) -> Option<bool> {
-        self.inner.lock().unwrap().alive.get(handle).copied()
+        lock_unpoisoned(&self.inner, "fake backend")
+            .alive
+            .get(handle)
+            .copied()
     }
     fn try_wait(&self, handle: &str) -> Option<Option<i32>> {
         match self.is_alive(handle) {
@@ -447,7 +471,7 @@ impl RexBackend {
             return RemoteExit::Unknown;
         };
         {
-            let cache = self.exit_cache.lock().unwrap();
+            let cache = lock_unpoisoned(&self.exit_cache, "exit cache");
             if let Some((at, code)) = cache.get(&target.correlation_id)
                 && at.elapsed() < Duration::from_secs(1)
             {
@@ -480,7 +504,7 @@ impl RexBackend {
         } else {
             None
         };
-        self.exit_cache.lock().unwrap().insert(
+        lock_unpoisoned(&self.exit_cache, "exit cache").insert(
             target.correlation_id.clone(),
             (std::time::Instant::now(), code),
         );
@@ -521,7 +545,7 @@ impl RexBackend {
         label: &str,
         cwd: &str,
     ) -> Result<Option<String>, String> {
-        let _guard = self.ensure_lock.lock().unwrap();
+        let _guard = lock_unpoisoned(&self.ensure_lock, "session ensure");
         let inspect = self.run_rex_on(server, &["session", "inspect", label, "--json"])?;
         if inspect.status.success() {
             return Ok(extract_id(
@@ -804,10 +828,7 @@ impl WorkerBackend for RexBackend {
                 ),
                 Err(e) => eprintln!("rex-adapter: writing remote exit marker {path} failed: {e}"),
             }
-            self.exit_cache
-                .lock()
-                .unwrap()
-                .remove(&target.correlation_id);
+            lock_unpoisoned(&self.exit_cache, "exit cache").remove(&target.correlation_id);
         }
         result
     }
@@ -1073,6 +1094,42 @@ impl WorkerBackend for RexBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poisoned_lock_is_recovered_once() {
+        let mutex = std::sync::Arc::new(Mutex::new(41));
+        let holder = std::sync::Arc::clone(&mutex);
+        let panicked = std::thread::spawn(move || {
+            let _guard = holder.lock().unwrap();
+            panic!("simulated panic while holding the lock");
+        });
+        assert!(panicked.join().is_err());
+        assert!(mutex.is_poisoned());
+
+        // Recovery returns the guarded value and clears the poison, so
+        // the next acquisition is an ordinary lock again.
+        assert_eq!(*lock_unpoisoned(&mutex, "test"), 41);
+        assert!(!mutex.is_poisoned());
+        *lock_unpoisoned(&mutex, "test") += 1;
+        assert_eq!(*mutex.lock().unwrap(), 42);
+    }
+
+    #[test]
+    fn poisoned_children_lock_does_not_break_process_backend() {
+        let backend = std::sync::Arc::new(ProcessBackend::new());
+        let holder = std::sync::Arc::clone(&backend);
+        let panicked = std::thread::spawn(move || {
+            let _guard = holder.children.lock().unwrap();
+            panic!("simulated panic while holding the lock");
+        });
+        assert!(panicked.join().is_err());
+        assert!(backend.children.is_poisoned());
+
+        // The monitor path recovers instead of panicking on every
+        // later try_wait call.
+        assert_eq!(backend.try_wait("no-such-handle"), None);
+        assert!(!backend.children.is_poisoned());
+    }
 
     #[test]
     fn rex_handle_roundtrip() {

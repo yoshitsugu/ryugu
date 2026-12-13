@@ -21,6 +21,24 @@ const REX_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 const REX_SPAWN_TIMEOUT: Duration = Duration::from_secs(30);
 const SSH_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_COMMAND_OUTPUT: usize = 4 * 1024 * 1024;
+/// How long a remote exit-check result may be reused. Entries older
+/// than this are never returned, so they are evicted on insert to
+/// keep the cache bounded by the checks made within one TTL window
+/// instead of growing by one entry per remote attempt for the
+/// daemon's lifetime.
+const EXIT_CACHE_TTL: Duration = Duration::from_secs(1);
+
+/// Insert a remote exit-check result, first evicting entries that
+/// have outlived [`EXIT_CACHE_TTL`] and can no longer be returned.
+fn insert_exit_cache(
+    cache: &mut HashMap<String, (Instant, Option<i32>)>,
+    correlation_id: String,
+    now: Instant,
+    code: Option<i32>,
+) {
+    cache.retain(|_, (at, _)| now.saturating_duration_since(*at) < EXIT_CACHE_TTL);
+    cache.insert(correlation_id, (now, code));
+}
 
 /// Lock a backend mutex, recovering from poisoning instead of
 /// cascading the panic into every later spawn/monitor call.
@@ -440,7 +458,7 @@ pub struct RexBackend {
     /// server selector -> (ssh target, remote state dir), for exit
     /// markers of remote workers.
     remote_hosts: HashMap<String, (String, String)>,
-    exit_cache: Mutex<HashMap<String, (std::time::Instant, Option<i32>)>>,
+    exit_cache: Mutex<HashMap<String, (Instant, Option<i32>)>>,
     /// Serializes session creation so concurrent attempt/sidecar
     /// starts cannot create duplicate sessions with the same label.
     ensure_lock: Mutex<()>,
@@ -473,7 +491,7 @@ impl RexBackend {
         {
             let cache = lock_unpoisoned(&self.exit_cache, "exit cache");
             if let Some((at, code)) = cache.get(&target.correlation_id)
-                && at.elapsed() < Duration::from_secs(1)
+                && at.elapsed() < EXIT_CACHE_TTL
             {
                 return match code {
                     Some(code) => RemoteExit::Exited(*code),
@@ -504,9 +522,11 @@ impl RexBackend {
         } else {
             None
         };
-        lock_unpoisoned(&self.exit_cache, "exit cache").insert(
+        insert_exit_cache(
+            &mut lock_unpoisoned(&self.exit_cache, "exit cache"),
             target.correlation_id.clone(),
-            (std::time::Instant::now(), code),
+            Instant::now(),
+            code,
         );
         match code {
             Some(code) => RemoteExit::Exited(code),
@@ -1096,42 +1116,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn poisoned_lock_is_recovered_once() {
-        let mutex = std::sync::Arc::new(Mutex::new(41));
-        let holder = std::sync::Arc::clone(&mutex);
-        let panicked = std::thread::spawn(move || {
-            let _guard = holder.lock().unwrap();
-            panic!("simulated panic while holding the lock");
-        });
-        assert!(panicked.join().is_err());
-        assert!(mutex.is_poisoned());
-
-        // Recovery returns the guarded value and clears the poison, so
-        // the next acquisition is an ordinary lock again.
-        assert_eq!(*lock_unpoisoned(&mutex, "test"), 41);
-        assert!(!mutex.is_poisoned());
-        *lock_unpoisoned(&mutex, "test") += 1;
-        assert_eq!(*mutex.lock().unwrap(), 42);
-    }
-
-    #[test]
-    fn poisoned_children_lock_does_not_break_process_backend() {
-        let backend = std::sync::Arc::new(ProcessBackend::new());
-        let holder = std::sync::Arc::clone(&backend);
-        let panicked = std::thread::spawn(move || {
-            let _guard = holder.children.lock().unwrap();
-            panic!("simulated panic while holding the lock");
-        });
-        assert!(panicked.join().is_err());
-        assert!(backend.children.is_poisoned());
-
-        // The monitor path recovers instead of panicking on every
-        // later try_wait call.
-        assert_eq!(backend.try_wait("no-such-handle"), None);
-        assert!(!backend.children.is_poisoned());
-    }
-
-    #[test]
     fn rex_handle_roundtrip() {
         let h = RexBackend::handle(
             Some("ssh://alice@build:2222"),
@@ -1168,5 +1152,78 @@ mod tests {
         command.args(["-c", "printf 123456789"]);
         let error = run_bounded_command(command, Duration::from_secs(2), 4).unwrap_err();
         assert!(error.contains("output exceeded"));
+    }
+
+    #[test]
+    fn poisoned_lock_is_recovered_once() {
+        let mutex = std::sync::Arc::new(Mutex::new(41));
+        let holder = std::sync::Arc::clone(&mutex);
+        let panicked = std::thread::spawn(move || {
+            let _guard = holder.lock().unwrap();
+            panic!("simulated panic while holding the lock");
+        });
+        assert!(panicked.join().is_err());
+        assert!(mutex.is_poisoned());
+
+        // Recovery returns the guarded value and clears the poison, so
+        // the next acquisition is an ordinary lock again.
+        assert_eq!(*lock_unpoisoned(&mutex, "test"), 41);
+        assert!(!mutex.is_poisoned());
+        *lock_unpoisoned(&mutex, "test") += 1;
+        assert_eq!(*mutex.lock().unwrap(), 42);
+    }
+
+    #[test]
+    fn poisoned_children_lock_does_not_break_process_backend() {
+        let backend = std::sync::Arc::new(ProcessBackend::new());
+        let holder = std::sync::Arc::clone(&backend);
+        let panicked = std::thread::spawn(move || {
+            let _guard = holder.children.lock().unwrap();
+            panic!("simulated panic while holding the lock");
+        });
+        assert!(panicked.join().is_err());
+        assert!(backend.children.is_poisoned());
+
+        // The monitor path recovers instead of panicking on every
+        // later try_wait call.
+        assert_eq!(backend.try_wait("no-such-handle"), None);
+        assert!(!backend.children.is_poisoned());
+    }
+
+    #[test]
+    fn exit_cache_insert_evicts_expired_entries() {
+        let now = Instant::now();
+        let mut cache = HashMap::from([
+            // Expired: older than the TTL, so it could never be
+            // returned again and must not accumulate.
+            (
+                "expired".to_string(),
+                (now.checked_sub(EXIT_CACHE_TTL * 2).unwrap(), Some(0)),
+            ),
+            // Exactly at the TTL boundary the read path also treats
+            // the entry as stale (`elapsed() < EXIT_CACHE_TTL`).
+            (
+                "boundary".to_string(),
+                (now.checked_sub(EXIT_CACHE_TTL).unwrap(), None),
+            ),
+            (
+                "fresh".to_string(),
+                (now.checked_sub(EXIT_CACHE_TTL / 2).unwrap(), None),
+            ),
+        ]);
+
+        insert_exit_cache(&mut cache, "new".to_string(), now, Some(3));
+
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.contains_key("expired"));
+        assert!(!cache.contains_key("boundary"));
+        assert_eq!(cache["fresh"].1, None);
+        assert_eq!(cache["new"], (now, Some(3)));
+
+        // Re-inserting the same attempt replaces its entry instead
+        // of adding another one.
+        insert_exit_cache(&mut cache, "new".to_string(), now, Some(4));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache["new"].1, Some(4));
     }
 }

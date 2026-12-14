@@ -1,10 +1,13 @@
 //! The daily view reads the same space snapshot as the operator console.
 //! Buttons bind the revision that was displayed, even while polling.
+mod briefing;
+mod card;
 use super::{
     MUTATION_TIMEOUT, Rc, RefCell, Ui, Value, adw, attention, call_async, force_refresh, glib,
     json, mark_request_error, mark_selected_seen, now_unix, select_row, select_task, set_status,
     spaces, update_detail,
 };
+use adw::prelude::BreakpointBinExt;
 use gtk4::prelude::*;
 use gtk4::{Box as Panel, Orientation::Vertical};
 
@@ -12,20 +15,24 @@ const PAGES: [&str; 4] = ["今日", "作業状況", "レビュー", "引き継�
 pub(super) struct Daily {
     pub stack: gtk4::Stack,
     pub toggle: gtk4::ToggleButton,
+    split: adw::OverlaySplitView,
+    console: gtk4::Paned,
+    chat: Panel,
+    manager: gtk4::ToggleButton,
     nav: Panel,
     list: Panel,
     detail: Panel,
     page: std::cell::Cell<usize>,
-    selected: RefCell<String>,
+    selections: [RefCell<String>; 4],
     rendered: RefCell<Value>,
     detail_key: RefCell<Value>,
     pending: std::cell::Cell<bool>,
     drafts: RefCell<std::collections::HashMap<String, String>>,
 }
 fn panel(parent: &Panel, width: i32) -> Panel {
-    let content = Panel::new(Vertical, 8);
+    let content = Panel::new(Vertical, 6);
     for edge in ["margin-top", "margin-bottom", "margin-start", "margin-end"] {
-        content.set_property(edge, 14i32);
+        content.set_property(edge, 10i32);
     }
     let scroll = gtk4::ScrolledWindow::builder()
         .child(&content)
@@ -43,7 +50,7 @@ fn empty(p: &Panel) {
     }
 }
 impl Daily {
-    pub fn new(console: &gtk4::Paned, header: &adw::HeaderBar) -> Self {
+    pub fn new(console: &gtk4::Paned, header: &adw::HeaderBar, chat: &Panel) -> Self {
         let toggle = gtk4::ToggleButton::with_label("今日");
         header.pack_start(&toggle);
         let stack = gtk4::Stack::new();
@@ -51,34 +58,74 @@ impl Daily {
         stack.set_vexpand(true);
         stack.add_named(console, Some("console"));
         let row = Panel::new(gtk4::Orientation::Horizontal, 0);
-        stack.add_named(&row, Some("daily"));
-        let nav = panel(&row, 185);
+        row.add_css_class("daily");
+        let split = adw::OverlaySplitView::builder()
+            .content(&row)
+            .sidebar_position(gtk4::PackType::End)
+            .min_sidebar_width(313.)
+            .max_sidebar_width(410.)
+            .sidebar_width_fraction(0.27)
+            .build();
+        let responsive = adw::BreakpointBin::new();
+        responsive.set_size_request(620, 320);
+        responsive.set_child(Some(&split));
+        let narrow = adw::Breakpoint::new(
+            adw::BreakpointCondition::parse("max-width: 1080px").expect("width breakpoint"),
+        );
+        narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
+        responsive.add_breakpoint(narrow);
+        stack.add_named(&responsive, Some("daily"));
+        let manager = gtk4::ToggleButton::with_label("Manager");
+        manager.set_tooltip_text(Some("チャットの表示を切り替える  Alt+M"));
+        split
+            .bind_property("show-sidebar", &manager, "active")
+            .bidirectional()
+            .sync_create()
+            .build();
+        manager.set_visible(false);
+        header.pack_end(&manager);
+        let nav = panel(&row, 146);
         row.append(&gtk4::Separator::new(Vertical));
-        let list = panel(&row, 300);
+        let list = panel(&row, 258);
         row.append(&gtk4::Separator::new(Vertical));
         let detail = panel(&row, 0);
         Self {
             stack,
+            split,
+            console: console.clone(),
+            chat: chat.clone(),
+            manager,
             toggle,
             nav,
             list,
             detail,
             page: std::cell::Cell::default(),
-            selected: RefCell::default(),
+            selections: std::array::from_fn(|_| RefCell::default()),
             rendered: RefCell::default(),
             detail_key: RefCell::default(),
             pending: std::cell::Cell::new(false),
             drafts: RefCell::default(),
         }
     }
+    fn selected(&self) -> &RefCell<String> {
+        &self.selections[self.page.get()]
+    }
     pub fn visible(&self) -> bool {
         self.toggle.is_active()
+    }
+    pub fn chat_shown(&self) -> bool {
+        !self.visible() || self.split.shows_sidebar()
+    }
+    fn show_chat(&self) {
+        self.split.set_show_sidebar(true);
     }
     pub fn clear(&self) {
         for p in [&self.nav, &self.list, &self.detail] {
             empty(p);
         }
-        self.selected.borrow_mut().clear();
+        for selected in &self.selections {
+            selected.borrow_mut().clear();
+        }
         self.rendered.replace(Value::Null);
         self.detail_key.replace(Value::Null);
         self.pending.set(false);
@@ -86,11 +133,35 @@ impl Daily {
         self.drafts.borrow_mut().clear();
     }
 }
-pub fn connect(ui: &Rc<Ui>) {
+pub fn connect(ui: &Rc<Ui>, app: &adw::Application) {
+    for (index, key) in ["1", "2", "3", "4", "m"].iter().enumerate() {
+        let name = format!("daily-{key}");
+        let action = gtk4::gio::SimpleAction::new(&name, None);
+        let weak = Rc::downgrade(ui);
+        action.connect_activate(move |_, _| {
+            let Some(ui) = weak.upgrade() else { return };
+            let d = &ui.daily;
+            d.toggle.set_active(true);
+            if index < PAGES.len() {
+                d.page.set(index);
+
+                refresh(&ui);
+            } else {
+                d.show_chat();
+                ui.chat_entry.grab_focus();
+            }
+        });
+        ui.window.add_action(&action);
+        app.set_accels_for_action(&format!("win.{name}"), &[&format!("<Alt>{key}")]);
+    }
     let weak = Rc::downgrade(ui);
     ui.daily.toggle.connect_toggled(move |btn| {
         let Some(ui) = weak.upgrade() else { return };
+        let d = &ui.daily;
+        d.manager.set_visible(btn.is_active());
         if btn.is_active() {
+            d.console.set_start_child(None::<&gtk4::Widget>);
+            d.split.set_sidebar(Some(&d.chat));
             ui.daily.stack.set_visible_child_name("daily");
             let st = ui.state.borrow();
             if let Some(item) =
@@ -98,12 +169,16 @@ pub fn connect(ui: &Rc<Ui>) {
                 && item["kind"] == "decision"
             {
                 ui.daily.page.set(0);
-                ui.daily.selected.replace(field(item, "request_id").into());
+                ui.daily
+                    .selected()
+                    .replace(field(item, "request_id").into());
             }
             drop(st);
             refresh(&ui);
             force_refresh(&ui);
         } else {
+            d.split.set_sidebar(None::<&gtk4::Widget>);
+            d.console.set_start_child(Some(&d.chat));
             ui.daily.stack.set_visible_child_name("console");
             mark_selected_seen(&ui);
             spaces::mark_read_if_shown(&ui);
@@ -162,9 +237,12 @@ fn button(ui: &Rc<Ui>, p: &Panel, text: &str, active: bool, action: impl Fn(&Rc<
     });
     p.append(&b);
 }
-fn action(ui: &Rc<Ui>, text: &str, method: &'static str, mut args: Value) {
+fn action(ui: &Rc<Ui>, text: &str, method: &'static str, args: Value) {
+    action_in(ui, &ui.daily.detail, text, method, args);
+}
+fn action_in(ui: &Rc<Ui>, parent: &Panel, text: &str, method: &'static str, mut args: Value) {
     args["space"] = ui.state.borrow().snapshot["space"]["space_id"].clone();
-    button(ui, &ui.daily.detail, text, false, move |ui| {
+    button(ui, parent, text, false, move |ui| {
         let mut params = args.clone();
         if method == "set_reminder" && params["until"].is_null() {
             params["until"] = json!(now_unix() + 1800);
@@ -247,11 +325,16 @@ pub fn refresh(ui: &Rc<Ui>) {
     }
     let st = ui.state.borrow();
     let s = &st.snapshot;
+    if !s["inbox"].is_array() {
+        empty(&d.list);
+        label(&d.list, "接続先の情報を待っています…", "brief-note");
+        return;
+    }
     let w = &s["workflow"];
     let page = d.page.get();
     let key = json!([
         page,
-        *d.selected.borrow(),
+        *d.selected().borrow(),
         s["space"]["name"],
         s["space"]["space_id"],
         s["worker_limit"],
@@ -273,14 +356,7 @@ pub fn refresh(ui: &Rc<Ui>) {
     for p in [&d.nav, &d.list] {
         empty(p);
     }
-    let mut inbox = items(&s["inbox"]).iter().collect::<Vec<_>>();
-    inbox.sort_by_key(|i| {
-        (
-            i["remind_at"].is_number(),
-            i["kind"] == "todo",
-            i["kind"] != "permission",
-        )
-    });
+    let inbox = briefing::ordered(s);
     let mut reviews = items(&w["reviews"]).iter().collect::<Vec<_>>();
     reviews.sort_by_key(|r| !r["outcome"].is_null());
     let tasks = items(&s["tasks"]);
@@ -321,6 +397,51 @@ pub fn refresh(ui: &Rc<Ui>) {
         return;
     }
     if page == 0 {
+        let (headline, reason) = briefing::summary(s, &inbox);
+        label(&d.list, &headline, "brief-head");
+        label(&d.list, &reason, "brief-note");
+        if let Some(next) = inbox.first()
+            && next["kind"] != "todo"
+            && next["remind_at"].is_null()
+            && !d.selected().borrow().is_empty()
+            && field(next, "request_id") != *d.selected().borrow()
+        {
+            let id = field(next, "request_id").to_owned();
+            button(
+                ui,
+                &d.list,
+                "先頭の依頼を開く →",
+                false,
+                move |ui| {
+                    ui.daily.selected().replace(id.clone());
+                    refresh(ui);
+                },
+            );
+        }
+        let running = tasks
+            .iter()
+            .filter(|t| {
+                t["status"] == "active"
+                    && t["attempt"]["agent_state"] == "busy"
+                    && !inbox.iter().any(|q| q["task_id"] == t["task_id"])
+            })
+            .count();
+        if running > 0 && counts[0] > 0 {
+            label(
+                &d.list,
+                &format!("ほかに{running}件が作業中です。"),
+                "brief-note",
+            );
+        }
+        if counts[0] == 0 && counts[2] > 0 {
+            button(ui, &d.list, "完了報告を見る →", false, |ui| {
+                ui.daily.page.set(2);
+
+                refresh(ui);
+            });
+        }
+        d.list
+            .append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
         for task in tasks.iter().filter(|t| t["status"] == "needs_attention") {
             let id = field(task, "task_id").to_owned();
             button(
@@ -330,7 +451,7 @@ pub fn refresh(ui: &Rc<Ui>) {
                 false,
                 move |ui| {
                     ui.daily.page.set(1);
-                    ui.daily.selected.replace(id.clone());
+                    ui.daily.selected().replace(id.clone());
                     refresh(ui);
                 },
             );
@@ -351,15 +472,33 @@ pub fn refresh(ui: &Rc<Ui>) {
         _ => reviews,
     };
     let id_key = if page == 0 { "request_id" } else { "task_id" };
-    if d.selected.borrow().is_empty()
-        && let Some(first) = rows.first()
+    if let Some(first) = rows.first()
+        && (d.selected().borrow().is_empty()
+            || (page != 0
+                && !rows
+                    .iter()
+                    .any(|r| field(r, id_key) == *d.selected().borrow())))
     {
-        d.selected.replace(field(first, id_key).to_owned());
+        d.selected().replace(field(first, id_key).to_owned());
     }
     let current = rows
         .iter()
-        .find(|r| field(r, id_key) == *d.selected.borrow());
+        .find(|r| field(r, id_key) == *d.selected().borrow());
+    let mut previous = "";
     for row in &rows {
+        if page == 0 {
+            let group = if row["remind_at"].is_number() {
+                "保留中"
+            } else if row["kind"] == "todo" {
+                "手作業"
+            } else {
+                "回答待ち"
+            };
+            if group != previous {
+                label(&d.list, group, "pane-title");
+                previous = group;
+            }
+        }
         let id = field(row, id_key).to_owned();
         let title = if page == 0 {
             field(&row["payload"], "summary")
@@ -368,6 +507,10 @@ pub fn refresh(ui: &Rc<Ui>) {
         };
         let tag = match page {
             0 if row["remind_at"].is_number() => format!("保留　{}", time(&row["remind_at"])),
+            0 if briefing::waiting(s, row) && row["kind"] == "question" => "作業待ち".into(),
+            0 if row["kind"] == "decision" => {
+                format!("判断 · {}件", items(&row["payload"]["work"]).len())
+            }
             0 => match field(row, "kind") {
                 "decision" => "判断",
                 "permission" => "権限の確認",
@@ -389,14 +532,14 @@ pub fn refresh(ui: &Rc<Ui>) {
             &format!("{tag}　{}", title.lines().next().unwrap_or("")),
             current.is_some_and(|r| field(r, id_key) == id),
             move |ui| {
-                ui.daily.selected.replace(id.clone());
+                ui.daily.selected().replace(id.clone());
                 refresh(ui);
             },
         );
     }
     if page == 0
         && let Some(a) = items(&w["answers"]).first()
-        && field(a, "request_id") != *d.selected.borrow()
+        && field(a, "request_id") != *d.selected().borrow()
     {
         label(&d.list, &receipt(a), "heading");
         label(&d.list, field(a, "summary"), "dim-label");
@@ -408,7 +551,12 @@ pub fn refresh(ui: &Rc<Ui>) {
             .any(|i| field(i, "request_id") == id)
     });
     let detail_key = if page == 0 && current.is_some() {
-        json!([page, current, s["workflow_supported"]])
+        json!([
+            page,
+            current,
+            s["workflow_supported"],
+            current.is_some_and(|r| briefing::waiting(s, r))
+        ])
     } else {
         Value::Null
     };
@@ -424,7 +572,7 @@ pub fn refresh(ui: &Rc<Ui>) {
         if page == 0
             && let Some(answer) = items(&w["answers"])
                 .iter()
-                .find(|a| field(a, "request_id") == *d.selected.borrow())
+                .find(|a| field(a, "request_id") == *d.selected().borrow())
         {
             label(p, &receipt(answer), "title-3");
             label(p, field(answer, "summary"), "heading");
@@ -441,7 +589,7 @@ pub fn refresh(ui: &Rc<Ui>) {
                     false,
                     move |ui| {
                         ui.daily.page.set(1);
-                        ui.daily.selected.replace(id.clone());
+                        ui.daily.selected().replace(id.clone());
                         refresh(ui);
                     },
                 );
@@ -455,19 +603,56 @@ pub fn refresh(ui: &Rc<Ui>) {
             label(p, "左の一覧から項目を選んでください。", "heading");
             return;
         }
+        if page == 0 {
+            let (headline, _) = briefing::summary(s, &[]);
+            label(p, &headline, "title-3");
+            if counts[0] > 0 || counts[2] > 0 {
+                let destination = if counts[0] > 0 { 1 } else { 2 };
+                button(
+                    ui,
+                    p,
+                    if destination == 1 {
+                        "作業状況を見る"
+                    } else {
+                        "完了報告を確認する"
+                    },
+                    true,
+                    move |ui| {
+                        ui.daily.page.set(destination);
+
+                        refresh(ui);
+                    },
+                );
+            }
+            for task in tasks
+                .iter()
+                .filter(|t| matches!(field(t, "status"), "active" | "needs_attention" | "queued"))
+                .take(8)
+            {
+                let id = field(task, "task_id").to_owned();
+                button(
+                    ui,
+                    p,
+                    &format!("{}　{}", status(task), field(task, "title")),
+                    false,
+                    move |ui| {
+                        ui.daily.page.set(1);
+                        ui.daily.selected().replace(id.clone());
+                        refresh(ui);
+                    },
+                );
+            }
+            return;
+        }
         label(
             p,
-            [
-                "新しい質問や TODO はありません",
-                "仕事はありません",
-                "レビュー対象はありません",
-            ][page],
+            ["", "仕事はありません", "レビュー対象はありません"][page],
             "title-3",
         );
         return;
     };
     if page == 0 {
-        question(ui, row);
+        card::question(ui, row);
         return;
     }
     task_detail(ui, s, row, page);
@@ -484,7 +669,7 @@ fn navigation(ui: &Rc<Ui>, s: &Value, page: usize, counts: [usize; 4]) {
             page == n,
             move |ui| {
                 ui.daily.page.set(n);
-                ui.daily.selected.borrow_mut().clear();
+
                 refresh(ui);
             },
         );
@@ -497,10 +682,10 @@ fn navigation(ui: &Rc<Ui>, s: &Value, page: usize, counts: [usize; 4]) {
     if s["paused"] == true {
         label(&d.nav, "キュー停止中", "warning");
     }
-    button(ui, &d.nav, "Manager を開く", false, |ui| {
+    button(ui, &d.nav, "従来画面へ", false, |ui| {
         ui.daily.toggle.set_active(false);
-        ui.notebook.set_current_page(Some(0));
     });
+    label(&d.nav, "Alt + 1–4　移動\nAlt + M　相談", "brief-note");
 }
 
 fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
@@ -568,7 +753,7 @@ fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
             false,
             move |ui| {
                 ui.daily.page.set(0);
-                ui.daily.selected.replace(id.clone());
+                ui.daily.selected().replace(id.clone());
                 refresh(ui);
             },
         );
@@ -621,7 +806,7 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
                 true,
                 move |ui| {
                     ui.daily.page.set(0);
-                    ui.daily.selected.replace(id.clone());
+                    ui.daily.selected().replace(id.clone());
                     refresh(ui);
                 },
             );
@@ -692,144 +877,6 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
         });
     }
 }
-fn question(ui: &Rc<Ui>, row: &Value) {
-    let p = &ui.daily.detail;
-    let q = &row["payload"];
-    label(p, field(q, "summary"), "title-3");
-    if row["remind_at"].is_number() {
-        label(
-            p,
-            &format!("保留中　{} に再通知", time(&row["remind_at"])),
-            "dim-label",
-        );
-    }
-    for (name, key) in [
-        ("決めること", "decision_needed"),
-        ("提案", "recommendation"),
-        ("影響", "impact"),
-        ("背景", "background"),
-    ] {
-        section(p, name, &q[key]);
-    }
-    let base = json!({"request_id":row["request_id"],"expected_revision":row["revision"]});
-    if row["kind"] == "decision" {
-        let n = items(&q["work"]).len();
-        label(
-            p,
-            &format!(
-                "選択すると {n} 件を登録　{}　{}",
-                field(q, "host"),
-                q["repo_path"].as_str().unwrap_or("リポジトリなし")
-            ),
-            "heading",
-        );
-        for task in items(&q["work"]) {
-            label(p, field(task, "title"), "heading");
-            label(p, field(task, "brief"), "");
-        }
-        for (index, c) in items(&q["choices"]).iter().enumerate() {
-            let mut args = base.clone();
-            args["choice"] = json!(index);
-            label(p, field(c, "expected"), "dim-label");
-            action(
-                ui,
-                &format!("「{}」で {n} 件を登録", field(c, "label")),
-                "decide_plan",
-                args,
-            );
-        }
-        let mut args = base.clone();
-        args["dismiss"] = json!(true);
-        action(ui, "仕事を登録せず取り下げる", "decide_plan", args);
-    } else if matches!(field(row, "kind"), "question" | "reception_question") {
-        for c in items(&q["choices"]) {
-            let mut params = base.clone();
-            params["answer"] = json!({"text":c["label"]});
-            label(p, field(c, "expected"), "dim-label");
-            action(
-                ui,
-                &format!("「{}」と回答", field(c, "label")),
-                "answer_inbox",
-                params,
-            );
-        }
-        let entry = gtk4::Entry::new();
-        entry.set_placeholder_text(Some("自由に回答…"));
-        let id = field(row, "request_id").to_owned();
-        if let Some(draft) = ui.daily.drafts.borrow().get(&id) {
-            entry.set_text(draft);
-        }
-        let weak = Rc::downgrade(ui);
-        entry.connect_changed(move |e| {
-            if let Some(ui) = weak.upgrade() {
-                ui.daily
-                    .drafts
-                    .borrow_mut()
-                    .insert(id.clone(), e.text().to_string());
-            }
-        });
-        p.append(&entry);
-        let args = base.clone();
-        button(ui, p, "回答を送る", true, move |ui| {
-            let text = entry.text();
-            if text.trim().is_empty() {
-                entry.grab_focus();
-                return;
-            }
-            let mut params = args.clone();
-            params["answer"] = json!({"text":text.as_str()});
-            params["space"] = ui.state.borrow().snapshot["space"]["space_id"].clone();
-            submit(ui, "answer_inbox", params);
-        });
-    } else if row["kind"] == "todo" {
-        let mut args = base.clone();
-        args["answer"] = json!({"done":true});
-        action(ui, "完了にする", "answer_inbox", args);
-    } else {
-        let id = field(row, "request_id").to_owned();
-        button(ui, p, "INBOX で開く", true, move |ui| {
-            ui.daily.toggle.set_active(false);
-            ui.notebook.set_current_page(Some(0));
-            ui.state.borrow_mut().selected_request = Some(id.clone());
-            select_row(&ui.inbox_list, Some(&id));
-            update_detail(ui);
-        });
-    }
-    if matches!(
-        field(row, "kind"),
-        "question" | "decision" | "reception_question"
-    ) {
-        if row["kind"] == "question" {
-            label(p, "保留中もワーカーは実行枠を使います。", "dim-label");
-        }
-        let draft = format!(
-            "「{}」について、判断に必要な違いと影響を短く説明して。まだ作業は開始しないでください。",
-            field(q, "summary")
-        );
-        button(ui, p, "Manager に聞く（下書き）", false, move |ui| {
-            ui.daily.toggle.set_active(false);
-            ui.notebook.set_current_page(Some(0));
-            if ui.chat_entry.text().is_empty() {
-                ui.chat_entry.set_text(&draft);
-            } else {
-                set_status(ui, "入力中の下書きを残しました");
-            }
-            ui.chat_entry.grab_focus();
-        });
-        if ui.state.borrow().snapshot["workflow_supported"] != true {
-            return;
-        }
-        let mut args = base;
-        let text = if row["remind_at"].is_number() {
-            args["until"] = json!(0);
-            "保留を解除"
-        } else {
-            "30分後に再通知"
-        };
-        action(ui, text, "set_reminder", args);
-    }
-}
-
 // A reload replaces the entire bar. A late reply only changes the old
 // button, never the button belonging to a newer diff.
 pub fn diff_review_bar(ui: &Rc<Ui>, bar: &Panel, worker: &str, diff: &Value) {

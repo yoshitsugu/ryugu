@@ -1178,7 +1178,7 @@ fn move_worker(ui: &Rc<Ui>, worker_id: &str, title: &str, space: &str, name: &st
 /// Sends the newest manager reply of the shown space as read, once the
 /// operator can see the bottom of its chat in the focused window.
 pub fn mark_read_if_shown(ui: &Rc<Ui>) {
-    if ui.daily.visible() {
+    if !ui.daily.chat_shown() || !ui.chat_scroll.is_mapped() {
         return;
     }
     if !ui.window.is_active() || !can_mutate(ui) {

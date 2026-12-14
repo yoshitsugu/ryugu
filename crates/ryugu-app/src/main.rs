@@ -189,6 +189,18 @@ headerbar button:hover { background-color: @ryugu_hover; color: @ryugu_strong; }
     color: @ryugu_secondary; font-family: sans-serif; font-size: 13px; font-weight: 600;
 }
 .pane { background-color: @ryugu_panel; }
+.daily label { color: @ryugu_text; font-size: FONT_SIZEpx; line-height: LINE_HEIGHTpx; }
+.daily label.title-3 { font-size: 16px; color: @ryugu_strong; margin-bottom: 4px; }
+.daily label.brief-head { color: @ryugu_accent; font-weight: bold; }
+.daily label.brief-note, .daily label.dim-label { color: @ryugu_secondary; opacity: 1; }
+.daily label.brief-note { font-size: 12px; }
+.daily label.pane-title { font-size: 11px; margin-top: 4px; color: @ryugu_muted; }
+.daily button.flat { background: transparent; border: 1px solid @ryugu_border; }
+.daily button.flat:hover { background: @ryugu_hover; }
+.daily button.suggested-action { background: alpha(@ryugu_accent,0.14); border-color: alpha(@ryugu_accent,0.55); }
+.daily button.suggested-action label { color: @ryugu_strong; }
+.daily .comparison { background: @ryugu_panel; border-radius: 6px; padding: 8px; }
+.daily separator { background: @ryugu_rule; }
 .pane-detail { background-color: @ryugu_surface; }
 .pane-title {
     color: @ryugu_muted; font-size: 10px; font-weight: 600;
@@ -433,6 +445,7 @@ struct AppSettings {
     line_height: f64,
     /// Whether the space rail is shown.
     show_spaces: bool,
+    start_daily: bool,
     /// The space last shown on each connection profile, by profile name.
     last_spaces: HashMap<String, String>,
 }
@@ -445,6 +458,7 @@ impl Default for AppSettings {
             font_size: 13,
             line_height: 1.30,
             show_spaces: true,
+            start_daily: false,
             last_spaces: HashMap::new(),
         }
     }
@@ -473,6 +487,7 @@ fn load_settings() -> AppSettings {
         if let Some(show) = v["show_spaces"].as_bool() {
             st.show_spaces = show;
         }
+        st.start_daily = v["start_daily"].as_bool().unwrap_or(false);
         if let Some(last) = v["last_spaces"].as_object() {
             st.last_spaces = last
                 .iter()
@@ -496,6 +511,7 @@ fn save_settings(st: &AppSettings) {
             "font_size": st.font_size,
             "line_height": st.line_height,
             "show_spaces": st.show_spaces,
+            "start_daily":st.start_daily,
             "last_spaces": st.last_spaces,
         })
         .to_string(),
@@ -1249,7 +1265,7 @@ fn build_ui(app: &adw::Application) {
     let body = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     body.append(&rail);
     root_paned.set_hexpand(true);
-    let daily = daily::Daily::new(&root_paned, &header);
+    let daily = daily::Daily::new(&root_paned, &header, &chat_pane);
     body.append(&daily.stack);
 
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -1312,7 +1328,7 @@ fn build_ui(app: &adw::Application) {
         chat_title,
         chat_meta,
     });
-    daily::connect(&ui);
+    daily::connect(&ui, app);
     spaces::connect(&ui, app, &settings_btn);
     let weak = Rc::downgrade(&ui);
     adw::StyleManager::default().connect_dark_notify(move |_| {
@@ -1706,6 +1722,7 @@ fn build_ui(app: &adw::Application) {
             glib::ControlFlow::Continue
         });
     }
+    ui.daily.toggle.set_active(current_settings().start_daily);
     window.present();
 }
 
@@ -4682,7 +4699,13 @@ Run tests · 12 passed
     add_setting(1, "Font", font_dropdown.upcast_ref());
     add_setting(2, "Size", size_spin.upcast_ref());
     add_setting(3, "Line height (×)", height_spin.upcast_ref());
+    let home = gtk4::CheckButton::with_label("起動時に「今日」を開く");
+    home.set_active(st.start_daily);
+    home.connect_toggled(|check| {
+        update_settings(|s| s.start_daily = check.is_active());
+    });
     grid.attach(&preview, 0, 4, 2, 1);
+    grid.attach(&home, 0, 5, 2, 1);
     dialog.set_child(Some(&grid));
     let key = gtk4::EventControllerKey::new();
     let dialog2 = dialog.clone();

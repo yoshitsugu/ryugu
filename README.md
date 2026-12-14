@@ -25,6 +25,17 @@ questions in one inbox.
 - Can place workers on remote hosts and connect a laptop GUI to a desktop
   daemon over SSH
 
+## Today view
+
+Open **今日** to see which request needs attention first. The view uses
+the current space snapshot and saved explanations. Opening cards and
+comparing alternatives do not send requests to the model. The manager
+sidebar shares the conversation and draft with the main console.
+
+Use **Alt+1** through **Alt+4** for Today, work status, reviews and handoff.
+**Alt+M** focuses the manager. Enable **起動時に「今日」を開く** in Settings
+to start here. See the [daily workflow guide](docs/DAILY-WORKFLOW-PLAN.md).
+
 ## Quick start
 
 Requirements: Rust 1.100.1 or later, GTK 4.12 or later, and libadwaita 1.5 or

@@ -7,6 +7,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 BIN="$PWD/target/debug"
 STATE="$(mktemp -d /tmp/ryugu-rex-e2e.XXXXXX)"
+export HOME="$STATE/home"
+mkdir -p "$HOME"
 export RYUGU_STATE_DIR="$STATE" RYUGU_SOCKET="$STATE/ryugu.sock"
 export FAKE_REX_STATE="$STATE/fake-rex" FAKE_REX_LOG="$STATE/fake-rex.log"
 "$BIN/ryugu-daemon" --state-dir "$STATE" --socket "$RYUGU_SOCKET" \
@@ -51,8 +53,10 @@ $CLI sidecar-send --block "$BLOCK" --text 'echo hello' >/dev/null
 $CLI status | grep -q 'sidecar:tests'
 # OSC 7501 blocked event for the sidecar reaches Ryugu state + manager.
 mkdir -p "$FAKE_REX_STATE"
-cat >>"$FAKE_REX_STATE/events.jsonl" <<'JSON'
-{"type":"session_event","payload":{"session_id":"session:fake-x","event":{"type":"block_event","payload":{"block_id":"block:unknown","name":"program_status_changed","payload":{"label":"sidecar-tests","record":{"state":"blocked","kind":"question","app":"cargo","msg":"waiting for test input"}}}}}}
+short="${WORKER#worker_}"
+session="ryugu-worker-${short:0:16}"
+cat >>"$FAKE_REX_STATE/events.jsonl" <<JSON
+{"type":"session_event","payload":{"session_id":"session:fake-$session","event":{"type":"block_event","payload":{"block_id":"block:fake-$session-sidecar-tests","name":"program_status_changed","payload":{"label":"sidecar-tests","record":{"state":"blocked","kind":"question","app":"cargo","msg":"waiting for test input"}}}}}}
 JSON
 for _ in $(seq 1 50); do
   $CLI status | grep -q 'sidecar:tests\[blocked\]' && break

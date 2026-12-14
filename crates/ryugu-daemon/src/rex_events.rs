@@ -2,8 +2,8 @@
 //!
 //! Rex wraps session events in `session_event` and terminal events in
 //! `block_event`. Older/newer servers may add fields, so parsing is
-//! deliberately tolerant: unknown events are ignored, and label-based
-//! identification is accepted as a fallback for `block_id`.
+//! deliberately tolerant. Labels are descriptive. Only the host and
+//! immutable IDs can identify the target of a state change.
 
 use serde_json::{Value, json};
 
@@ -115,12 +115,24 @@ fn base64_decode(value: &str) -> Option<Vec<u8>> {
 }
 
 pub fn normalize_program_record(raw: &Value) -> Value {
+    // A parent may be idle while a child record is awaiting input.
+    let records = raw.as_array().or_else(|| raw["records"].as_array());
+    if let Some(records) = records {
+        return records
+            .iter()
+            .map(normalize_program_record)
+            .max_by_key(|record| match record["state"].as_str() {
+                Some("blocked") => 5,
+                Some("error") => 4,
+                Some("working") => 3,
+                Some("done" | "idle") => 2,
+                Some("clear") => 1,
+                _ => 0,
+            })
+            .unwrap_or_default();
+    }
     let record = if raw["record"].is_object() {
         &raw["record"]
-    } else if raw["state"].is_string() {
-        raw
-    } else if let Some(first) = raw.as_array().and_then(|items| items.first()) {
-        return normalize_program_record(first);
     } else {
         raw
     };
@@ -294,6 +306,14 @@ pub fn parse_event(raw: &Value) -> Option<RexEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn blocked_record_takes_precedence_over_idle_parent() {
+        let state = normalize_program_record(&json!({"records":[
+            {"state":"idle"},{"record":{"state":"blocked","kind":"auth"}},{"state":"working"}
+        ]}));
+        assert_eq!(state["state"], "blocked");
+        assert_eq!(state["kind"], "auth");
+    }
 
     #[test]
     fn parses_wrapped_program_status() {

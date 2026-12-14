@@ -41,18 +41,6 @@ type DueSchedule = (
     String,
 );
 
-// Open block row scanned for Rex-event matching: (block_id, worker_id,
-// attempt_id, program_state, rex_block_id, label, rex_session_id).
-type BlockMatchRow = (
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    String,
-    Option<String>,
-);
-
 // Matched block: (block_id, worker_id, attempt_id, previous program_state).
 type BlockMatch = (String, String, Option<String>, Option<String>);
 
@@ -3949,13 +3937,13 @@ impl Store {
         Ok(rows)
     }
 
-    pub fn open_block_handles(&self) -> StoreResult<Vec<(String, String)>> {
+    pub fn open_block_handles(&self, host: &str) -> StoreResult<Vec<(String, String)>> {
         let mut stmt = self.conn.prepare(
             "SELECT b.id, b.handle FROM worker_blocks b JOIN workers w ON w.id=b.worker_id
-             WHERE b.state='open' AND w.rex_state != 'missing' ORDER BY b.updated_at DESC",
+             WHERE b.state='open' AND w.rex_state != 'missing' AND w.host=?1 ORDER BY b.updated_at DESC",
         )?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([host], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -4209,72 +4197,33 @@ impl Store {
     fn find_block_for_rex_event(
         &self,
         rex_block_id: Option<&str>,
-        label: Option<&str>,
+        host: &str,
         session_id: Option<&str>,
     ) -> StoreResult<Option<BlockMatch>> {
-        // (block_id, worker_id, attempt_id, previous program_state)
-        // Prefer the immutable Rex block ID; fall back to label within
-        // the session, then to a unique label. This tolerates events
-        // arriving before creation IDs were recorded.
         let mut stmt = self.conn.prepare(
-            "SELECT b.id, b.worker_id, b.attempt_id, b.program_state,
-                    b.rex_block_id, b.label, w.rex_session_id
-             FROM worker_blocks b JOIN workers w ON w.id=b.worker_id
-             WHERE b.state='open'
-             ORDER BY b.updated_at DESC",
+            "SELECT b.id,b.worker_id,b.attempt_id,b.program_state
+            FROM worker_blocks b JOIN workers w ON w.id=b.worker_id
+            WHERE b.state='open' AND w.host=?1 AND b.rex_block_id=?2 AND b.rex_block_id<>''
+            AND (?3 IS NULL OR w.rex_session_id=?3) LIMIT 2",
         )?;
-        let rows: Vec<BlockMatchRow> = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
-            })?
-            .collect::<Result<_, _>>()?;
-        let pick = |row: &BlockMatchRow| {
-            Some((row.0.clone(), row.1.clone(), row.2.clone(), row.3.clone()))
+        let mut rows = stmt.query(params![host, rex_block_id, session_id])?;
+        let Some(r) = rows.next()? else {
+            return Ok(None);
         };
-        if let Some(id) = rex_block_id
-            && let Some(row) = rows.iter().find(|row| row.4.as_deref() == Some(id))
-        {
-            return Ok(pick(row));
-        }
-        if let Some(label) = label {
-            let labelled: Vec<_> = rows.iter().filter(|row| row.5 == label).collect();
-            if let Some(session_id) = session_id
-                && let Some(row) = labelled
-                    .iter()
-                    .find(|row| row.6.as_deref() == Some(session_id))
-            {
-                return Ok(pick(row));
-            }
-            if labelled.len() == 1 {
-                return Ok(pick(labelled[0]));
-            }
-        }
-        Ok(None)
+        let candidate = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+        Ok(rows.next()?.is_none().then_some(candidate))
     }
 
     pub fn rex_program_status_by_handle(
         &mut self,
+        host: &str,
         handle: &str,
         record: &Value,
     ) -> StoreResult<()> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT rex_block_id, label FROM worker_blocks WHERE handle=?1 AND state='open'",
-                [handle],
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?;
-        if let Some((rex_block_id, label)) = row {
-            self.rex_program_status(rex_block_id.as_deref(), Some(&label), None, record)?;
+        let row=self.conn.query_row("SELECT b.rex_block_id,w.rex_session_id FROM worker_blocks b JOIN workers w ON w.id=b.worker_id WHERE b.handle=?1 AND b.state='open' AND w.host=?2",
+            params![handle,host],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,Option<String>>(1)?))).optional()?;
+        if let Some((block, session)) = row {
+            self.rex_program_status(block.as_deref(), host, session.as_deref(), record)?;
         }
         Ok(())
     }
@@ -4354,50 +4303,30 @@ impl Store {
             .collect::<Result<_, _>>()?;
         drop(stmt);
         for (block_id, rex_block_id, label, attempt_id) in rows {
-            let present = existing.iter().any(|(id, existing_label)| {
-                (rex_block_id.is_some() && id == &rex_block_id)
-                    || existing_label.as_deref() == Some(label.as_str())
-            });
-            if present {
-                if let Some((id, _)) = existing
-                    .iter()
-                    .find(|(_, existing_label)| existing_label.as_deref() == Some(label.as_str()))
-                {
-                    self.conn.execute(
-                        "UPDATE worker_blocks SET rex_block_id=COALESCE(?2, rex_block_id),
-                         last_event_at=?3 WHERE id=?1",
-                        params![block_id, id, now_secs()],
-                    )?;
-                }
-            } else {
+            // A reused label is ambiguous. Never replace an immutable ID.
+            if !existing.iter().any(|(id, l)| {
+                (rex_block_id.is_some() && id == &rex_block_id) || l.as_deref() == Some(&label)
+            }) {
                 self.agent_block_gone(&block_id, attempt_id.as_deref())?;
             }
         }
         Ok(())
     }
 
-    /// Resolve unknown attempts when Rex evidence is decisive:
-    /// agent block gone, or program reported done/error. Working or
-    /// blocked attempts stay unknown (dispatch remains paused) because
-    /// Ryugu cannot prove the original worker is still the owner.
-    pub fn auto_resolve_unknown_from_rex(&mut self) -> StoreResult<u32> {
+    /// Program status describes the application, not process lifetime.
+    pub fn auto_resolve_unknown_from_rex(&mut self, host: &str) -> StoreResult<u32> {
         let mut stmt = self.conn.prepare(
-            "SELECT a.id, t.status, b.state, b.program_state
-             FROM attempts a JOIN tasks t ON t.id=a.task_id
-             LEFT JOIN worker_blocks b ON b.attempt_id=a.id AND b.kind='agent'
-             WHERE a.state='unknown' AND a.slot_released_at IS NULL",
+            "SELECT a.id,t.status FROM attempts a JOIN tasks t ON t.id=a.task_id
+             JOIN worker_blocks b ON b.attempt_id=a.id AND b.kind='agent'
+             JOIN workers w ON w.id=b.worker_id
+             WHERE a.state='unknown' AND a.slot_released_at IS NULL AND w.host=?1 AND b.state='closed'",
         )?;
-        let rows: Vec<(String, String, Option<String>, Option<String>)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        let rows: Vec<(String, String)> = stmt
+            .query_map([host], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
         drop(stmt);
         let mut resolved = 0;
-        for (attempt_id, task_status, block_state, program_state) in rows {
-            let decisive = block_state.as_deref() == Some("closed")
-                || matches!(program_state.as_deref(), Some("done" | "error"));
-            if !decisive {
-                continue;
-            }
+        for (attempt_id, task_status) in rows {
             if task_status == "done" {
                 self.worker_exited(&attempt_id, 0)?;
             } else {
@@ -4411,11 +4340,11 @@ impl Store {
     pub fn rex_block_created(
         &mut self,
         rex_block_id: Option<&str>,
-        label: Option<&str>,
+        host: &str,
         session_id: Option<&str>,
     ) -> StoreResult<()> {
         if let Some((block_id, worker_id, _, _)) =
-            self.find_block_for_rex_event(rex_block_id, label, session_id)?
+            self.find_block_for_rex_event(rex_block_id, host, session_id)?
         {
             let now = now_secs();
             self.conn.execute(
@@ -4435,12 +4364,12 @@ impl Store {
     pub fn rex_program_status(
         &mut self,
         rex_block_id: Option<&str>,
-        label: Option<&str>,
+        host: &str,
         session_id: Option<&str>,
         record: &Value,
     ) -> StoreResult<()> {
         let Some((block_id, worker_id, attempt_id, previous)) =
-            self.find_block_for_rex_event(rex_block_id, label, session_id)?
+            self.find_block_for_rex_event(rex_block_id, host, session_id)?
         else {
             return Ok(());
         };
@@ -4531,14 +4460,14 @@ impl Store {
     pub fn rex_block_metadata(
         &mut self,
         rex_block_id: Option<&str>,
-        label: Option<&str>,
+        host: &str,
         session_id: Option<&str>,
         pwd: Option<&str>,
         title: Option<&str>,
         resume: Option<&Value>,
     ) -> StoreResult<()> {
         if let Some((block_id, worker_id, _, _)) =
-            self.find_block_for_rex_event(rex_block_id, label, session_id)?
+            self.find_block_for_rex_event(rex_block_id, host, session_id)?
         {
             let now = now_secs();
             self.conn.execute(
@@ -4566,11 +4495,11 @@ impl Store {
     pub fn rex_block_closed(
         &mut self,
         rex_block_id: Option<&str>,
-        label: Option<&str>,
+        host: &str,
         session_id: Option<&str>,
     ) -> StoreResult<()> {
         if let Some((block_id, _, attempt_id, _)) =
-            self.find_block_for_rex_event(rex_block_id, label, session_id)?
+            self.find_block_for_rex_event(rex_block_id, host, session_id)?
         {
             self.agent_block_gone(&block_id, attempt_id.as_deref())?;
         }
@@ -4580,12 +4509,12 @@ impl Store {
     pub fn rex_child_exited(
         &mut self,
         rex_block_id: Option<&str>,
-        label: Option<&str>,
+        host: &str,
         session_id: Option<&str>,
         exit_code: i32,
     ) -> StoreResult<()> {
         if let Some((_, _, Some(attempt_id), _)) =
-            self.find_block_for_rex_event(rex_block_id, label, session_id)?
+            self.find_block_for_rex_event(rex_block_id, host, session_id)?
         {
             self.worker_exited(&attempt_id, exit_code)?;
         }
@@ -4595,7 +4524,7 @@ impl Store {
     pub fn rex_session_presence(
         &mut self,
         session_id: Option<&str>,
-        label: Option<&str>,
+        host: &str,
         state: &str,
         client_delta: i64,
     ) -> StoreResult<()> {
@@ -4604,9 +4533,8 @@ impl Store {
             "UPDATE workers SET rex_state=?3, last_seen_at=?4,
              client_count=MAX(0, client_count + ?5),
              restored_at=CASE WHEN rex_state='missing' AND ?3='online' THEN ?4 ELSE restored_at END
-             WHERE (?1 IS NOT NULL AND rex_session_id=?1)
-                OR (?1 IS NULL AND ?2 IS NOT NULL AND rex_session_label=?2)",
-            params![session_id, label, state, now, client_delta],
+             WHERE rex_session_id=?1 AND host=?2",
+            params![session_id, host, state, now, client_delta],
         )?;
         Ok(())
     }
@@ -7379,6 +7307,13 @@ mod tests {
             1
         );
         let unknown_worker = worker(&s, &unknown.task_id);
+        s.conn
+            .execute(
+                "UPDATE worker_blocks SET program_state='done' WHERE worker_id=?1",
+                [&unknown_worker],
+            )
+            .unwrap();
+        assert_eq!(s.auto_resolve_unknown_from_rex("local").unwrap(), 0);
         s.reconcile_worker_blocks(&unknown_worker, &[], now_secs() + 1)
             .unwrap();
         assert_eq!(
@@ -7463,7 +7398,26 @@ mod tests {
                 .filter(char::is_ascii_alphanumeric)
                 .collect();
             let label = format!("agent-{}", &tail[tail.len() - 10..]);
-            s.rex_block_closed(None, Some(&label), None).unwrap();
+            s.conn
+                .execute(
+                    "UPDATE worker_blocks SET rex_block_id=?1 WHERE label=?1",
+                    [&label],
+                )
+                .unwrap();
+            s.rex_block_closed(Some(&label), "other-host", None)
+                .unwrap();
+            s.rex_block_closed(None, "local", None).unwrap();
+            assert_eq!(
+                s.conn
+                    .query_row(
+                        "SELECT state FROM worker_blocks WHERE label=?1",
+                        [&label],
+                        |r| r.get::<_, String>(0)
+                    )
+                    .unwrap(),
+                "open"
+            );
+            s.rex_block_closed(Some(&label), "local", None).unwrap();
         }
         assert_eq!(s.reserved_slots().unwrap(), 0);
         let snap = s.snapshot(&d()).unwrap();

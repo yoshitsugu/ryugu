@@ -1280,7 +1280,7 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         for host in daemon.cfg.rex_hosts.clone() {
             let d = Arc::clone(&daemon);
             let server = host_server(&daemon, &host.name);
-            std::thread::spawn(move || rex_event_loop(&d, server.as_deref()));
+            std::thread::spawn(move || rex_event_loop(&d, &host.name, server.as_deref()));
         }
     }
 
@@ -3343,7 +3343,7 @@ fn scheduler_loop(daemon: &Daemon) {
     }
 }
 
-fn apply_rex_event(daemon: &Daemon, event: rex_events::RexEvent) {
+fn apply_rex_event(daemon: &Daemon, host: &str, event: rex_events::RexEvent) {
     use rex_events::RexEvent::{
         BlockClosed, BlockCreated, ChildExited, Metadata, ProgramStatus, ProgramStatusRemoved,
         SessionPresence,
@@ -3353,55 +3353,45 @@ fn apply_rex_event(daemon: &Daemon, event: rex_events::RexEvent) {
         BlockCreated {
             session_id,
             block_id,
-            label,
-        } => store.rex_block_created(block_id.as_deref(), label.as_deref(), session_id.as_deref()),
+            label: _,
+        } => store.rex_block_created(block_id.as_deref(), host, session_id.as_deref()),
         BlockClosed {
             session_id,
             block_id,
-            label,
-        } => store.rex_block_closed(block_id.as_deref(), label.as_deref(), session_id.as_deref()),
+            label: _,
+        } => store.rex_block_closed(block_id.as_deref(), host, session_id.as_deref()),
         ProgramStatus {
             session_id,
             block_id,
-            label,
+            label: _,
             record,
-        } => store.rex_program_status(
-            block_id.as_deref(),
-            label.as_deref(),
-            session_id.as_deref(),
-            &record,
-        ),
+        } => store.rex_program_status(block_id.as_deref(), host, session_id.as_deref(), &record),
         ProgramStatusRemoved {
             session_id,
             block_id,
-            label,
+            label: _,
         } => store.rex_program_status(
             block_id.as_deref(),
-            label.as_deref(),
+            host,
             session_id.as_deref(),
             &json!({"state": "clear"}),
         ),
         ChildExited {
             session_id,
             block_id,
-            label,
+            label: _,
             exit_code,
-        } => store.rex_child_exited(
-            block_id.as_deref(),
-            label.as_deref(),
-            session_id.as_deref(),
-            exit_code,
-        ),
+        } => store.rex_child_exited(block_id.as_deref(), host, session_id.as_deref(), exit_code),
         Metadata {
             session_id,
             block_id,
-            label,
+            label: _,
             pwd,
             title,
             resume,
         } => store.rex_block_metadata(
             block_id.as_deref(),
-            label.as_deref(),
+            host,
             session_id.as_deref(),
             pwd.as_deref(),
             title.as_deref(),
@@ -3409,22 +3399,20 @@ fn apply_rex_event(daemon: &Daemon, event: rex_events::RexEvent) {
         ),
         SessionPresence {
             session_id,
-            label,
+            label: _,
             state,
             client_delta,
-        } => {
-            store.rex_session_presence(session_id.as_deref(), label.as_deref(), state, client_delta)
-        }
+        } => store.rex_session_presence(session_id.as_deref(), host, state, client_delta),
     };
     if let Err(e) = result {
         eprintln!("ryugu-daemon: rex event apply failed: {e}");
     }
 }
 
-fn reconcile_program_status(daemon: &Daemon) {
+fn reconcile_program_status(daemon: &Daemon, host: &str) {
     let handles = {
         let store = daemon.lock_store();
-        store.open_block_handles().unwrap_or_default()
+        store.open_block_handles(host).unwrap_or_default()
     };
     for (_block_id, handle) in handles {
         if let Ok(raw) = daemon.backend.program_status(&handle)
@@ -3432,13 +3420,8 @@ fn reconcile_program_status(daemon: &Daemon) {
         {
             let record = rex_events::normalize_program_record(&value);
             if record["state"].is_string() {
-                // Identify by handle through a synthetic label lookup:
-                // program_status is queried per known block, so use
-                // the block's stored rex id when available via event
-                // application by label encoded in the handle is not
-                // available here; store lookup by handle instead.
                 let mut store = daemon.lock_store();
-                let _ = store.rex_program_status_by_handle(&handle, &record);
+                let _ = store.rex_program_status_by_handle(host, &handle, &record);
             }
         }
     }
@@ -3481,11 +3464,41 @@ fn parse_rex_items(raw: &str) -> Vec<(Option<String>, Option<String>)> {
     out
 }
 
-fn reconcile_rex_sessions(daemon: &Daemon, server: Option<&str>) {
+// Only a complete, typed list is evidence of absence. Nested arbitrary IDs
+// (including the session ID on a block) are never block identities.
+fn rex_inventory(raw: &str, kind: &str) -> Option<Vec<(Option<String>, Option<String>)>> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    if !v["error"].is_null()
+        || v["truncated"] == true
+        || v["has_more"] == true
+        || !v["next_cursor"].is_null()
+    {
+        return None;
+    }
+    let rows = v
+        .as_array()
+        .or_else(|| v.get(format!("{kind}s"))?.as_array())?;
+    rows.iter()
+        .map(|r| {
+            let id = r
+                .get(format!("{kind}_id"))
+                .or_else(|| r.get("id"))?
+                .as_str()?;
+            if id.is_empty() {
+                return None;
+            }
+            Some((Some(id.to_owned()), r["label"].as_str().map(str::to_owned)))
+        })
+        .collect()
+}
+
+fn reconcile_rex_sessions(daemon: &Daemon, source: &str, server: Option<&str>) {
     let Ok(raw) = daemon.backend.list_sessions(server) else {
         return;
     };
-    let sessions = parse_rex_items(&raw);
+    let Some(sessions) = rex_inventory(&raw, "session") else {
+        return;
+    };
     let workers = {
         let store = daemon.lock_store();
         store.workers_for_reconcile().unwrap_or_default()
@@ -3493,16 +3506,17 @@ fn reconcile_rex_sessions(daemon: &Daemon, server: Option<&str>) {
     for worker in workers {
         // Remote workers are reconciled by their own host's event loop.
         let host = worker["host"].as_str().unwrap_or("local");
-        let server_host = server.unwrap_or("local");
-        if host != server_host && !(host == "local" && server.is_none()) {
+        if host != source {
             continue;
         }
         let label = worker["rex_session_label"].as_str();
         let session_id = worker["rex_session_id"].as_str();
-        let found = sessions.iter().find(|(id, existing_label)| {
-            (session_id.is_some() && id.as_deref() == session_id)
-                || (label.is_some() && existing_label.as_deref() == label)
-        });
+        let Some(session_id) = session_id else {
+            continue;
+        };
+        let found = sessions
+            .iter()
+            .find(|(id, _)| id.as_deref() == Some(session_id));
         let worker_id = worker["worker_id"].as_str().unwrap_or("");
         {
             let mut store = daemon.lock_store();
@@ -3513,30 +3527,31 @@ fn reconcile_rex_sessions(daemon: &Daemon, server: Option<&str>) {
             );
         }
         let listed_at = store::now_secs();
-        if found.is_some()
+        if let Some((_, Some(current))) = found
             && let Some(label) = label
+            && label == current
+            && sessions.iter().filter(|(_, l)| l.as_deref() == Some(label)).count() == 1
             && let Ok(raw_blocks) = daemon.backend.list_blocks(server, label)
             // An unreadable list must not count as "every block is gone".
-            && serde_json::from_str::<Value>(&raw_blocks).is_ok()
+            && let Some(blocks) = rex_inventory(&raw_blocks, "block")
         {
-            let blocks = parse_rex_items(&raw_blocks);
             let mut store = daemon.lock_store();
             let _ = store.reconcile_worker_blocks(worker_id, &blocks, listed_at);
         }
     }
 }
 
-fn rex_event_loop(daemon: &Daemon, server: Option<&str>) {
+fn rex_event_loop(daemon: &Daemon, host: &str, server: Option<&str>) {
     let mut backoff = Duration::from_millis(500);
     loop {
         match daemon.backend.event_stream(server) {
             Ok(mut child) => {
                 backoff = Duration::from_millis(500);
-                reconcile_rex_sessions(daemon, server);
-                reconcile_program_status(daemon);
+                reconcile_rex_sessions(daemon, host, server);
+                reconcile_program_status(daemon, host);
                 {
                     let mut store = daemon.lock_store();
-                    let _ = store.auto_resolve_unknown_from_rex();
+                    let _ = store.auto_resolve_unknown_from_rex(host);
                 }
                 if let Some(stdout) = child.stdout.take() {
                     let reader = BufReader::new(stdout);
@@ -3545,7 +3560,7 @@ fn rex_event_loop(daemon: &Daemon, server: Option<&str>) {
                         if let Ok(value) = serde_json::from_str::<Value>(&line)
                             && let Some(event) = rex_events::parse_event(&value)
                         {
-                            apply_rex_event(daemon, event);
+                            apply_rex_event(daemon, host, event);
                         }
                     }
                 }
@@ -4120,6 +4135,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_bad_inventory_is_not_an_empty_session() {
+        for raw in [
+            "null",
+            "{}",
+            "[{}]",
+            r#"[{"session_id":"s","label":"agent"}]"#,
+            r#"{"error":"denied","blocks":[]}"#,
+        ] {
+            assert!(rex_inventory(raw, "block").is_none());
+        }
+        assert_eq!(rex_inventory("[]", "block"), Some(vec![]));
+        assert_eq!(
+            rex_inventory(r#"[{"session_id":"s","block_id":"b"}]"#, "block"),
+            Some(vec![(Some("b".into()), None)])
+        );
+    }
     #[test]
     fn rex_operands_cannot_look_like_options() {
         assert!(is_rex_operand("ryugu-worker-1"));

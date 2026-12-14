@@ -112,11 +112,32 @@ One process is never reused for a second request.
   command.
 - The slot is released once, when a `Stop` or `StopFailure` hook arrives
   for an attempt whose task has reported its result and whose spawn has
-  been confirmed. The daemon releases
-  the slot first and then closes only that agent block, so a failed close
-  cannot hold a slot; a block it could not close is reported in the
-  manager chat. The capability dies with the slot, so a late or duplicate
-  hook cannot act on a later attempt.
+  been confirmed. The capability dies with the slot, so a late or
+  duplicate hook cannot act on a later attempt.
+- After the slot is released, the scheduler closes only that agent block
+  within about five seconds, unless the worker waits in standby: its
+  latest task is done, kept for follow-up (`keep_worker`,
+  `ryugu-cli enqueue --keep-worker`) and not archived, and the turn did not
+  stop to wait for its own background work. Claude Code then stays at its
+  prompt in DETAIL without holding a slot. Ending the standby
+  (`ryugu-cli end-standby`), archiving the task (including the automatic
+  archive after 24 hours) or enqueueing a follow-up ends the wait, and the
+  block is closed on the next sweep. A follow-up still starts a new block
+  that resumes the session.
+- A standby process counts towards no worker, space or host limit, and
+  there is no cap on their number; each ends with its task's automatic
+  archive. Its attempt's environment file stays until then. Archiving the
+  worker's space hides it from WORKERS without ending it. A standby
+  indicator does not promise a live process: retrying an older task, a
+  closed block or an exited Claude Code leaves the indicator on, and the
+  follow-up resumes the session either way.
+- Typing in a standby terminal (through the block tab or a Rex client)
+  runs Claude Code outside Ryugu: its capability is already invalid, so
+  permission prompts fall back to the terminal.
+- Blocks of failed or cancelled interactive attempts stay open for
+  inspection until the worker's next attempt, as before. A block that
+  cannot be closed is reported once in the manager chat and left to the
+  operator.
 - A stop without a report keeps the slot and posts one warning to the
   manager chat, unless the turn ended to wait for its own background work.
   The task stays active until someone reads the terminal, or cancels it.

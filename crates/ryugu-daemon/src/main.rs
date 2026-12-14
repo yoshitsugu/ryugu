@@ -21,7 +21,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ryugu_core::{DetailConfig, Priority, SpaceId, SpaceName, WorkerLimit, ct_eq, sha256_hex};
 use store::{
@@ -2409,13 +2409,10 @@ fn handle_method(
             require(role, &[Role::Worker])?;
             let attempt_id = param_str(params, "attempt_id")?;
             let waiting_background = params["waiting_background"] == true;
-            let handle = daemon
+            daemon
                 .lock_store()
                 .worker_stopped(attempt_id, worker_token, waiting_background)
                 .map_err(store_err)?;
-            if let Some(handle) = handle {
-                close_agent_block(daemon, &handle);
-            }
             Ok(json!({"ok": true}))
         }
         "progress" => {
@@ -3226,19 +3223,36 @@ const INTERACTIVE_START_GRACE_SECS: i64 = 60;
 /// A reported turn normally ends within seconds of `report-result`.
 const INTERACTIVE_FINISH_GRACE_SECS: i64 = 600;
 
-/// Ends a finished interactive attempt: closes only its agent block, never
-/// the worker session or its sidecars. The slot is released first, so a
-/// failed close cannot hold it; the block is then reported and closed again
-/// before the worker's next attempt.
-fn close_agent_block(daemon: &Daemon, handle: &str) {
-    let result = daemon.backend.finish_block(handle);
-    let mut store = daemon.lock_store();
-    let recorded = match result {
-        Ok(()) => store.mark_agent_block_closed_by_handle(handle),
-        Err(e) => store.alert_agent_block_left_open(handle, &e),
+/// How often the scheduler closes the blocks of finished interactive
+/// attempts. Only the scheduler closes them, so the sweep never races
+/// `prepare_interactive`, and hooks and RPCs never wait for Rex.
+const FINISHED_BLOCK_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Closes the agent blocks of reported interactive attempts that are not
+/// in standby: only those blocks, never the worker session or its
+/// sidecars. Their slots are already released, so a failed close holds
+/// none; it is reported once and left to the operator.
+fn close_finished_interactive_blocks(daemon: &Daemon) {
+    if daemon.cfg.backend_kind != "rex" {
+        return;
+    }
+    let blocks = match daemon.lock_store().finished_interactive_blocks() {
+        Ok(blocks) => blocks,
+        Err(e) => {
+            eprintln!("ryugu-daemon: listing finished interactive blocks failed: {e}");
+            return;
+        }
     };
-    if let Err(e) = recorded {
-        eprintln!("ryugu-daemon: recording finished agent block failed: {e}");
+    for (block_id, handle) in blocks {
+        let result = daemon.backend.finish_block(&handle);
+        let mut store = daemon.lock_store();
+        let recorded = match result {
+            Ok(()) => store.mark_block_closed(&block_id),
+            Err(e) => store.alert_agent_block_left_open(&handle, &e),
+        };
+        if let Err(e) = recorded {
+            eprintln!("ryugu-daemon: recording finished agent block failed: {e}");
+        }
     }
 }
 
@@ -3280,7 +3294,12 @@ fn prepare_interactive(daemon: &Daemon, claim: &Claim, argv: &[String]) -> Resul
 }
 
 fn scheduler_loop(daemon: &Daemon) {
+    let mut last_sweep = Instant::now();
     loop {
+        if last_sweep.elapsed() >= FINISHED_BLOCK_SWEEP_INTERVAL {
+            last_sweep = Instant::now();
+            close_finished_interactive_blocks(daemon);
+        }
         {
             let mut store = daemon.lock_store();
             if let Err(e) = store.archive_expired(store::now_secs()) {

@@ -5,6 +5,8 @@
 # - the slot is released by the Stop hook after report-result, and only
 #   the agent block is closed
 # - a follow-up resumes the same Claude session in a new block
+# - a kept worker waits in standby without a slot, its block open until
+#   the standby ends
 # - a stop without a report keeps the slot and warns; cancel still ends it
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -84,6 +86,16 @@ wait_for '[ "$(closed_agent_blocks)" -eq 2 ]'
 FIRST_ID="$(awk '$1 == "--session-id" {print $2; exit}' "$FAKE_CLAUDE_LOG")"
 grep -qx -- "--resume $FIRST_ID" "$FAKE_CLAUDE_LOG" || fail "follow-up did not resume the first session"
 if grep -q '^-p$' "$FAKE_CLAUDE_LOG"; then fail "interactive worker ran with -p"; fi
+
+# Standby: the slot is released but the Claude Code block stays open until
+# the standby ends.
+KEPT="$($CLI enqueue --title "kept task" --brief "keep the session" --worker "$WORKER" --keep-worker)"
+wait_for 'has "^$KEPT done" "$(status)"'
+wait_for 'has "^workers: 0/" "$(status)"'
+sleep 6 # one finished-block sweep
+[ "$(closed_agent_blocks)" -eq 2 ] || fail "the standby block was closed"
+$CLI end-standby --task "$KEPT" >/dev/null
+wait_for '[ "$(closed_agent_blocks)" -eq 3 ]'
 
 SILENT="$($CLI enqueue --title "silent task" --brief "no-report" --worker "$WORKER")"
 wait_for 'has "stopped without reporting" "$($CLI chat-log)"'

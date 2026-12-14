@@ -17,7 +17,7 @@
 - 結果報告後に Claude が入力可能になったことを判別する方法を検証する。Stop フック、Rex のイベント、実プロセスの終了を記録する。画面の文言や一定時間の無出力だけで判定しない。
 - 同一プロセスで安全に次の依頼を区別できない場合は、依頼ごとにブロックを終了し、同じワークスペースと Claude セッションを再開する方式から導入する。
 
-実機確認の結果と第 1 段の実装は [Rex integration](REX-INTEGRATION.md#implemented-interactive-claude-code-workers) にまとめた。第 1 段は依頼ごとにブロックを起動して Claude セッションを再開する方式で、同一プロセスの再利用はしない。
+実機確認の結果と第 1 段の実装は [Rex integration](REX-INTEGRATION.md#implemented-interactive-claude-code-workers) にまとめた。第 1 段は依頼ごとにブロックを起動して Claude セッションを再開する方式で、同一プロセスの再利用はしない。第 2 段(keep_worker の待機中に枠を使わずプロセスを残す、24 時間の自動アーカイブで待機を終えてブロックを閉じる)も同じ節にまとめた。
 
 ## 2. セッションと実行枠を分離する
 

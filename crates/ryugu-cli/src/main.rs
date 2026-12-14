@@ -80,7 +80,7 @@ fn usage() {
          operator: [--profile NAME]; after the command, --space NAME (or RYUGU_SPACE) picks the space,\n\
          \x20         or the default space when none is given\n\
          \x20         chat --text TEXT [--host HOST] [--operation-id ID] | chat-log\n\
-         \x20         enqueue --title T --brief B [--repo PATH] [--host H] [--priority N] [--worker ID] [--worker-name NAME] [--continuation-of TASK] [--idempotency-key K]\n\
+         \x20         enqueue --title T --brief B [--repo PATH] [--host H] [--priority N] [--worker ID] [--worker-name NAME] [--continuation-of TASK] [--idempotency-key K] [--keep-worker]\n\
          \x20         spaces | space-add --name N [--icon I] [--color C] [--repo PATH] [--host H] [--instructions TEXT] [--cap N]\n\
          \x20         space-set --space N [--name N] [--icon I] [--color C] [--repo PATH|\"\"] [--host H] [--instructions TEXT]\n\
          \x20                   [--cap N|none] [--mute | --unmute] [--position N]\n\
@@ -89,7 +89,7 @@ fn usage() {
          \x20         status | inbox | events [--since N]\n\
          \x20         todo-add --title TEXT [--space NAME] | todo-done --request ID --revision N\n\
          \x20         answer --request ID --revision N (--decision allow|deny | --text TEXT)\n\
-         \x20         cancel|hold|resume|retry --task ID\n\
+         \x20         cancel|hold|resume|retry|end-standby --task ID\n\
          \x20         priority --task ID --priority N\n\
          \x20         limit --n (N|auto) | pause | resume-scheduler\n\
          \x20         resolve-unknown --attempt ID --action fail|requeue\n\
@@ -298,6 +298,9 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             }
             if let Some(k) = opts.get("idempotency-key") {
                 params["idempotency_key"] = json!(k);
+            }
+            if opts.contains_key("keep-worker") {
+                params["keep_worker"] = json!(true);
             }
             let r = op("enqueue", &in_space(opts, params))?;
             println!("{}", r["task_id"].as_str().unwrap_or("?"));
@@ -584,11 +587,12 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             );
             Ok(())
         }
-        "cancel" | "hold" | "resume" | "retry" => {
+        "cancel" | "hold" | "resume" | "retry" | "end-standby" => {
             let method = match cmd {
                 "cancel" => "cancel_task",
                 "hold" => "hold_task",
                 "resume" => "resume_task",
+                "end-standby" => "end_standby",
                 _ => "retry_task",
             };
             op(method, &json!({"task_id": need(opts, "task")?}))?;

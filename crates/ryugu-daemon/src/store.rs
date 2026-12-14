@@ -656,6 +656,27 @@ macro_rules! space_slots_sql {
     };
 }
 
+/// Task `t` keeps its worker in standby: the worker's latest task, done,
+/// kept for follow-up and not archived. Shared by the WORKERS view and by
+/// the choice of interactive blocks to keep open.
+macro_rules! standby_task_sql {
+    ($t:literal) => {
+        concat!(
+            "(",
+            $t,
+            ".keep_worker=1 AND ",
+            $t,
+            ".status='done' AND ",
+            $t,
+            ".archived=0 AND ",
+            $t,
+            ".id=(SELECT ts.id FROM tasks ts WHERE ts.worker_id=",
+            $t,
+            ".worker_id ORDER BY ts.enqueue_seq DESC LIMIT 1))"
+        )
+    };
+}
+
 /// Columns of a space row, then its counts, as `space_json` reads them.
 const SPACE_SELECT: &str = concat!(
     "
@@ -2594,36 +2615,41 @@ impl Store {
     /// stop from an older attempt can never release a newer one. A stop
     /// before the result report belongs to an earlier turn and releases
     /// nothing; `waiting_background` is a turn that ended to wait for its
-    /// own background work. Returns the backend handle to close once the
-    /// slot is released.
+    /// own background work. Returns whether the slot was released. A
+    /// reported attempt that stopped while its background work goes on is
+    /// not kept in standby, so that work ends with its block.
     pub fn worker_stopped(
         &mut self,
         attempt_id: &str,
         capability: &str,
         waiting_background: bool,
-    ) -> StoreResult<Option<String>> {
+    ) -> StoreResult<bool> {
         let task_id = self.verify_capability(attempt_id, capability)?;
-        let (interactive, status, handle): (bool, String, Option<String>) = self.conn.query_row(
-            "SELECT a.interactive, t.status, a.backend_handle
+        let (interactive, status, spawned): (bool, String, bool) = self.conn.query_row(
+            "SELECT a.interactive, t.status, a.backend_handle IS NOT NULL
              FROM attempts a JOIN tasks t ON t.id=a.task_id WHERE a.id=?1",
             [attempt_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         if !interactive {
-            return Ok(None);
+            return Ok(false);
         }
         if status == "done" {
-            // Before the spawn is confirmed there is no block to close, and
-            // confirming it would bring the attempt back; the stop is then
-            // left to the unfinished-attempt warning.
-            let Some(handle) = handle else {
-                return Ok(None);
+            // Before the spawn is confirmed, confirming it would bring the
+            // attempt back; the stop is then left to the unfinished-attempt
+            // warning.
+            if !spawned {
+                return Ok(false);
+            }
+            let reason = if waiting_background {
+                "reported_with_background_work"
+            } else {
+                "reported_and_stopped"
             };
-            let released = self.end_attempt(attempt_id, "reported_and_stopped", None)?;
-            return Ok(released.then_some(handle));
+            return self.end_attempt(attempt_id, reason, None);
         }
         if waiting_background {
-            return Ok(None);
+            return Ok(false);
         }
         let tx = self
             .conn
@@ -2645,7 +2671,32 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(None)
+        Ok(false)
+    }
+
+    /// Open blocks of reported interactive attempts that no longer wait in
+    /// standby. A standby worker keeps its block, so its session stays at
+    /// the prompt without a slot, until the standby ends, the task is
+    /// archived or a follow-up is enqueued. Blocks of failed or cancelled
+    /// attempts stay open for inspection until the worker's next attempt,
+    /// and a block that could not be closed is left to the operator once
+    /// reported.
+    pub fn finished_interactive_blocks(&self) -> StoreResult<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(concat!(
+            "SELECT b.id, b.handle FROM worker_blocks b
+             JOIN attempts a ON a.id=b.attempt_id
+             JOIN tasks t ON t.id=a.task_id
+             WHERE b.kind='agent' AND b.state='open' AND b.handle LIKE 'rex:%'
+               AND a.interactive=1 AND a.slot_released_at IS NOT NULL AND t.status='done'
+               AND NOT EXISTS (SELECT 1 FROM manager_alerts m WHERE m.task_id='left-open:' || b.handle)
+               AND NOT (a.exit_reason='reported_and_stopped' AND ",
+            standby_task_sql!("t"),
+            ")"
+        ))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Interactive attempts whose Claude Code session has not started
@@ -4005,15 +4056,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn mark_agent_block_closed_by_handle(&mut self, handle: &str) -> StoreResult<()> {
-        self.conn.execute(
-            "UPDATE worker_blocks SET state='closed', updated_at=?2
-             WHERE handle=?1 AND kind='agent' AND state='open'",
-            params![handle, now_secs()],
-        )?;
-        Ok(())
-    }
-
     pub fn mark_block_closed(&mut self, block_id: &str) -> StoreResult<()> {
         self.conn.execute(
             "UPDATE worker_blocks SET state='closed', updated_at=?2 WHERE id=?1",
@@ -4057,7 +4099,7 @@ impl Store {
     }
 
     pub fn list_workers(&self, space: &SpaceId) -> StoreResult<Value> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(concat!(
             "SELECT w.id, w.title, w.repo_path, w.updated_at, w.host, w.rex_session_label,
                     w.rex_session_id, w.rex_state, w.adopted, w.client_count, w.last_seen_at, w.restored_at,
                     latest.id, latest.title, latest.status,
@@ -4066,7 +4108,9 @@ impl Store {
                      WHERE t.worker_id=w.id ORDER BY a.slot_released_at IS NULL DESC, t.enqueue_seq DESC, a.attempt_no DESC LIMIT 1),
                     latest.seen_revision >= latest.revision OR latest.archived,
                     CASE WHEN live.id IS NULL THEN latest.worker_cmd_json ELSE live.worker_cmd_json END,
-                    live.id, latest.keep_worker AND latest.status='done' AND NOT latest.archived AND live.id IS NULL,
+                    live.id, ",
+            standby_task_sql!("latest"),
+            " AND live.id IS NULL,
                     live.title, live.status
              FROM workers w
              LEFT JOIN tasks latest ON latest.id=(SELECT t.id FROM tasks t WHERE t.worker_id=w.id
@@ -4074,7 +4118,7 @@ impl Store {
              LEFT JOIN tasks live ON live.id=(SELECT t.id FROM tasks t JOIN attempts a ON a.task_id=t.id
                  WHERE t.worker_id=w.id AND a.slot_released_at IS NULL LIMIT 1)
              WHERE w.archived=0 AND w.space_id=?1 ORDER BY w.updated_at DESC",
-        )?;
+        ))?;
         let rows = stmt
             .query_map([space.as_str()], |r| {
                 Ok(json!({
@@ -6890,10 +6934,9 @@ mod tests {
             .unwrap();
         let c = interactive_claim(&mut s, "first");
         let other = enqueue(&mut s, "second");
-        assert_eq!(
-            s.worker_stopped(&c.attempt_id, &c.capability, false)
-                .unwrap(),
-            None
+        assert!(
+            !s.worker_stopped(&c.attempt_id, &c.capability, false)
+                .unwrap()
         );
         assert_eq!(s.reserved_slots().unwrap(), 1);
         s.report_result(&c.attempt_id, &c.capability, &json!({"summary": "ok"}))
@@ -6903,11 +6946,15 @@ mod tests {
             1,
             "a report alone keeps the slot"
         );
-        let handle = s
-            .worker_stopped(&c.attempt_id, &c.capability, false)
-            .unwrap();
-        assert_eq!(handle, Some(format!("rex:v2::73:61:{}", c.attempt_id)));
+        assert!(
+            s.worker_stopped(&c.attempt_id, &c.capability, false)
+                .unwrap()
+        );
         assert_eq!(s.reserved_slots().unwrap(), 0);
+        assert_eq!(
+            s.finished_interactive_blocks().unwrap()[0].1,
+            format!("rex:v2::73:61:{}", c.attempt_id)
+        );
         assert!(
             s.worker_stopped(&c.attempt_id, &c.capability, false)
                 .is_err(),
@@ -6924,6 +6971,154 @@ mod tests {
         assert_eq!(first["status"], "done");
         let next = s.claim_next().unwrap().unwrap();
         assert_eq!(next.task_id, other);
+    }
+
+    fn kept_interactive_claim(s: &mut Store) -> Claim {
+        let req = EnqueueRequest::parse(UnvalidatedEnqueueRequest {
+            title: "draft",
+            brief: "write",
+            ..UnvalidatedEnqueueRequest::default()
+        })
+        .unwrap();
+        s.enqueue_request_with_cmd(req, None, None, true).unwrap();
+        let c = s.claim_next().unwrap().unwrap();
+        s.mark_attempt_interactive(&c.attempt_id).unwrap();
+        s.confirm_spawn(
+            &c.operation_id,
+            &c.attempt_id,
+            "rex:v2::73:61:k",
+            None,
+            None,
+        )
+        .unwrap();
+        c
+    }
+
+    fn standby(s: &mut Store) -> Claim {
+        let c = kept_interactive_claim(s);
+        s.report_result(&c.attempt_id, &c.capability, &json!({"summary": "ok"}))
+            .unwrap();
+        assert!(
+            s.worker_stopped(&c.attempt_id, &c.capability, false)
+                .unwrap()
+        );
+        c
+    }
+
+    #[test]
+    fn a_kept_interactive_worker_waits_without_a_slot_until_its_standby_ends() {
+        let mut s = Store::open_in_memory().unwrap();
+        let c = standby(&mut s);
+        let snap = s.snapshot(&d()).unwrap();
+        assert_eq!(snap["reserved_slots"], 0);
+        assert_eq!(snap["workers"][0]["standby"], true);
+        assert_eq!(
+            s.finished_interactive_blocks().unwrap(),
+            Vec::<(String, String)>::new(),
+            "the standby session keeps its block"
+        );
+        s.end_standby(&c.task_id).unwrap();
+        assert_eq!(s.finished_interactive_blocks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn archiving_or_following_up_a_standby_task_ends_its_wait() {
+        let mut s = Store::open_in_memory().unwrap();
+        standby(&mut s);
+        s.archive_expired(now_secs() + 86_401).unwrap();
+        assert_eq!(s.finished_interactive_blocks().unwrap().len(), 1);
+
+        let mut s = Store::open_in_memory().unwrap();
+        let c = standby(&mut s);
+        let follow = EnqueueRequest::parse(UnvalidatedEnqueueRequest {
+            title: "revise",
+            brief: "edit",
+            continuation_of_task_id: Some(&c.task_id),
+            ..UnvalidatedEnqueueRequest::default()
+        })
+        .unwrap();
+        s.enqueue_request_with_cmd(follow, None, None, true)
+            .unwrap();
+        assert_eq!(s.finished_interactive_blocks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn only_reported_interactive_blocks_are_closed_after_their_slot() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.set_worker_limit(WorkerLimitSetting::Manual(WorkerLimit::new(3).unwrap()))
+            .unwrap();
+        let working = kept_interactive_claim(&mut s);
+        s.report_result(
+            &working.attempt_id,
+            &working.capability,
+            &json!({"summary": "ok"}),
+        )
+        .unwrap();
+        assert_eq!(
+            s.finished_interactive_blocks().unwrap().len(),
+            0,
+            "a block whose slot is still held is never closed"
+        );
+        s.worker_exited(&working.attempt_id, 1).unwrap();
+
+        enqueue(&mut s, "print mode");
+        let print = s.claim_next().unwrap().unwrap();
+        s.confirm_spawn(
+            &print.operation_id,
+            &print.attempt_id,
+            "rex:v2::73:61:p",
+            None,
+            None,
+        )
+        .unwrap();
+        s.report_result(
+            &print.attempt_id,
+            &print.capability,
+            &json!({"summary": "ok"}),
+        )
+        .unwrap();
+        s.worker_exited(&print.attempt_id, 0).unwrap();
+
+        let failed = kept_interactive_claim(&mut s);
+        s.worker_exited(&failed.attempt_id, 1).unwrap();
+        assert_eq!(
+            s.finished_interactive_blocks().unwrap(),
+            vec![(
+                s.conn
+                    .query_row(
+                        "SELECT id FROM worker_blocks WHERE attempt_id=?1",
+                        [&working.attempt_id],
+                        |r| r.get(0)
+                    )
+                    .unwrap(),
+                "rex:v2::73:61:k".to_owned()
+            )],
+            "a reported block closes even after its own exit; print-mode and failed blocks stay"
+        );
+    }
+
+    #[test]
+    fn a_reported_stop_with_background_work_is_not_kept_in_standby() {
+        let mut s = Store::open_in_memory().unwrap();
+        let c = kept_interactive_claim(&mut s);
+        s.report_result(&c.attempt_id, &c.capability, &json!({"summary": "ok"}))
+            .unwrap();
+        assert!(
+            s.worker_stopped(&c.attempt_id, &c.capability, true)
+                .unwrap()
+        );
+        assert_eq!(s.finished_interactive_blocks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_block_that_could_not_be_closed_is_left_to_the_operator() {
+        let mut s = Store::open_in_memory().unwrap();
+        let c = standby(&mut s);
+        s.end_standby(&c.task_id).unwrap();
+        s.alert_agent_block_left_open("rex:v2::73:61:k", "timed out")
+            .unwrap();
+        assert_eq!(warnings(&s).len(), 1);
+        assert_eq!(s.finished_interactive_blocks().unwrap().len(), 0);
     }
 
     #[test]
@@ -6948,10 +7143,9 @@ mod tests {
         let c = s.claim_next().unwrap().unwrap();
         s.report_result(&c.attempt_id, &c.capability, &json!({"summary": "ok"}))
             .unwrap();
-        assert_eq!(
-            s.worker_stopped(&c.attempt_id, &c.capability, false)
-                .unwrap(),
-            None
+        assert!(
+            !s.worker_stopped(&c.attempt_id, &c.capability, false)
+                .unwrap()
         );
         assert_eq!(s.reserved_slots().unwrap(), 1);
         assert_eq!(warnings(&s), Vec::<String>::new());
@@ -6985,8 +7179,7 @@ mod tests {
             .unwrap();
         assert!(
             s.worker_stopped(&c.attempt_id, &c.capability, true)
-                .unwrap()
-                .is_some(),
+                .unwrap(),
             "a reported turn ends the attempt even with background work"
         );
         assert_eq!(s.reserved_slots().unwrap(), 0);
@@ -7012,7 +7205,6 @@ mod tests {
         assert!(
             s.worker_stopped(&c.attempt_id, &c.capability, false)
                 .unwrap()
-                .is_some()
         );
         assert_eq!(s.reserved_slots().unwrap(), 0);
     }
@@ -7050,10 +7242,9 @@ mod tests {
         s.mark_attempt_interactive(&c.attempt_id).unwrap();
         s.report_result(&c.attempt_id, &c.capability, &json!({"summary": "ok"}))
             .unwrap();
-        assert_eq!(
-            s.worker_stopped(&c.attempt_id, &c.capability, false)
-                .unwrap(),
-            None
+        assert!(
+            !s.worker_stopped(&c.attempt_id, &c.capability, false)
+                .unwrap()
         );
         assert_eq!(s.reserved_slots().unwrap(), 1);
     }
@@ -7069,10 +7260,9 @@ mod tests {
             .unwrap();
         s.report_result(&c.attempt_id, &c.capability, &json!({"summary": "ok"}))
             .unwrap();
-        assert_eq!(
-            s.worker_stopped(&c.attempt_id, &c.capability, false)
-                .unwrap(),
-            None
+        assert!(
+            !s.worker_stopped(&c.attempt_id, &c.capability, false)
+                .unwrap()
         );
         assert_eq!(s.reserved_slots().unwrap(), 1);
     }

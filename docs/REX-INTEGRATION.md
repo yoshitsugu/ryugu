@@ -124,13 +124,14 @@ One process is never reused for a second request.
   archive after 24 hours) or enqueueing a follow-up ends the wait, and the
   block is closed on the next sweep. A follow-up still starts a new block
   that resumes the session.
-- A standby process counts towards no worker, space or host limit, and
-  there is no cap on their number; each ends with its task's automatic
-  archive. Its attempt's environment file stays until then. Archiving the
-  worker's space hides it from WORKERS without ending it. A standby
-  indicator does not promise a live process: retrying an older task, a
-  closed block or an exited Claude Code leaves the indicator on, and the
-  follow-up resumes the session either way.
+- A standby process counts towards no worker, space or host limit, but
+  at most the worker limit of them stay open: when a new standby would
+  exceed that, the oldest standby block closes. Each also ends with its
+  task's automatic archive. Its attempt's environment file stays until
+  then. Archiving the worker's space hides it from WORKERS without
+  ending it. The standby indicator clears once the block is closed (by
+  hand or by the cap); it still does not promise a live process inside
+  an open block, and the follow-up resumes the session either way.
 - Typing in a standby terminal (through the block tab or a Rex client)
   runs Claude Code outside Ryugu: its capability is already invalid, so
   permission prompts fall back to the terminal.

@@ -52,7 +52,12 @@ pub fn unseen_count(snap: &Value) -> usize {
 /// Open inbox items, plus tasks that need attention without an inbox item
 /// (an attempt the daemon lost track of, for example).
 pub fn needs_you_count(snap: &Value) -> usize {
-    let inbox = snap["inbox"].as_array().map_or(0, Vec::len);
+    let inbox = snap["inbox"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["kind"] != "todo")
+        .count();
     let stuck = snap["tasks"].as_array().map_or(0, |tasks| {
         tasks
             .iter()
@@ -300,6 +305,7 @@ fn watched(snap: &Value) -> (Vec<WatchedRequest>, Vec<WatchedTask>) {
         .as_array()
         .map_or(&[][..], Vec::as_slice)
         .iter()
+        .filter(|item| item["kind"] != "todo")
         .filter_map(|item| {
             Some(WatchedRequest {
                 request_id: item["request_id"].as_str()?.to_owned(),
@@ -373,8 +379,8 @@ impl Watch {
             }
             let prefix = space_prefix(snap, item.space_id.as_deref());
             let title = match item.kind.as_str() {
-                "permission" => format!("{prefix}🔐 Permission: {}", item.owner),
-                _ => format!("{prefix}❓ Question: {}", item.owner),
+                "permission" => format!("{prefix}Permission: {}", item.owner),
+                _ => format!("{prefix}Question: {}", item.owner),
             };
             notices.push(Notice::Request {
                 space_id: item.space_id,
@@ -401,13 +407,13 @@ impl Watch {
                 "failed" => notices.push(Notice::Attention {
                     space_id: task.space_id,
                     task_id: task.task_id,
-                    title: format!("{prefix}❌ Failed: {label}"),
+                    title: format!("{prefix}Failed: {label}"),
                     body: task.summary,
                 }),
                 "needs_attention" => notices.push(Notice::Attention {
                     space_id: task.space_id,
                     task_id: task.task_id,
-                    title: format!("{prefix}⚠️ Needs attention: {label}"),
+                    title: format!("{prefix}Needs attention: {label}"),
                     body: task.summary,
                 }),
                 _ => {}
@@ -423,7 +429,7 @@ impl Watch {
 
 /// Title and body of the one notification that lists finished tasks.
 pub fn finished_text(labels: &[String]) -> (String, String) {
-    let title = format!("✅ {} finished", labels.len());
+    let title = format!("{} finished", labels.len());
     let body = match labels {
         [] => String::new(),
         [one] => one.clone(),
@@ -579,13 +585,13 @@ mod tests {
                 Notice::Request {
                     space_id: None,
                     request_id: "r2".into(),
-                    title: "❓ Question: csv-import".into(),
+                    title: "Question: csv-import".into(),
                     body: "Which branch?".into(),
                 },
                 Notice::Request {
                     space_id: None,
                     request_id: "r3".into(),
-                    title: "🔐 Permission: manager".into(),
+                    title: "Permission: manager".into(),
                     body: "Run a command".into(),
                 },
                 Notice::Done {
@@ -594,13 +600,13 @@ mod tests {
                 Notice::Attention {
                     space_id: None,
                     task_id: "t2".into(),
-                    title: "❌ Failed: csv-import".into(),
+                    title: "Failed: csv-import".into(),
                     body: "2 tests failed".into(),
                 },
                 Notice::Attention {
                     space_id: None,
                     task_id: "t3".into(),
-                    title: "⚠️ Needs attention: new task".into(),
+                    title: "Needs attention: new task".into(),
                     body: "new task".into(),
                 },
             ]
@@ -678,19 +684,19 @@ mod tests {
                 Notice::Request {
                     space_id: Some("s_work".into()),
                     request_id: "r1".into(),
-                    title: "[work] 🔐 Permission: csv-import".into(),
+                    title: "[work] Permission: csv-import".into(),
                     body: "Write a file".into(),
                 },
                 Notice::Request {
                     space_id: Some("s_home".into()),
                     request_id: "r2".into(),
-                    title: "[default] ❓ Question: manager".into(),
+                    title: "[default] Question: manager".into(),
                     body: "Which repo?".into(),
                 },
                 Notice::Attention {
                     space_id: Some("s_work".into()),
                     task_id: "t2".into(),
-                    title: "[work] ❌ Failed: auth-tests".into(),
+                    title: "[work] Failed: auth-tests".into(),
                     body: "2 tests failed".into(),
                 },
                 Notice::Done {
@@ -747,9 +753,9 @@ mod tests {
         assert_eq!(
             titles,
             [
-                "[work] 🔐 Permission: csv-import",
-                "[work] ❌ Failed: auth-tests",
-                "[work] ⚠️ Needs attention: deploy"
+                "[work] Permission: csv-import",
+                "[work] Failed: auth-tests",
+                "[work] Needs attention: deploy"
             ]
         );
     }
@@ -757,14 +763,11 @@ mod tests {
     #[test]
     fn finished_text_lists_two_names_then_a_count() {
         let names = |n: usize| (1..=n).map(|i| format!("w{i}")).collect::<Vec<_>>();
-        assert_eq!(
-            finished_text(&names(1)),
-            ("✅ 1 finished".into(), "w1".into())
-        );
+        assert_eq!(finished_text(&names(1)), ("1 finished".into(), "w1".into()));
         assert_eq!(finished_text(&names(2)).1, "w1, w2");
         assert_eq!(
             finished_text(&names(4)),
-            ("✅ 4 finished".into(), "w1, w2 and 2 more".into())
+            ("4 finished".into(), "w1, w2 and 2 more".into())
         );
     }
 }

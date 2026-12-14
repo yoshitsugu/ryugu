@@ -419,7 +419,7 @@ def main() -> int:
 
         check(
             "DETAIL config default",
-            h.cli("detail-config").startswith("summary,brief,attempt"),
+            h.cli("detail-config").startswith("summary,result,brief,attempt"),
         )
         check(
             "DETAIL config CLI custom",
@@ -428,7 +428,7 @@ def main() -> int:
         )
         check(
             "DETAIL config CLI reset",
-            h.cli("detail-config", "--reset").startswith("summary,brief,attempt"),
+            h.cli("detail-config", "--reset").startswith("summary,result,brief,attempt"),
         )
 
         h.cli("chat", "--text", "mock enqueue", "--operation-id", "op_full_manager_123")

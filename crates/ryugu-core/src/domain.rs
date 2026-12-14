@@ -260,6 +260,7 @@ pub enum DetailSection {
 impl DetailSection {
     pub const ALL: [Self; 12] = [
         Self::Summary,
+        Self::Result,
         Self::Brief,
         Self::Attempt,
         Self::Worktree,
@@ -267,7 +268,6 @@ impl DetailSection {
         Self::WorkerLog,
         Self::RexSession,
         Self::Blocks,
-        Self::Result,
         Self::ChangedFiles,
         Self::Tests,
         Self::OpenIssues,

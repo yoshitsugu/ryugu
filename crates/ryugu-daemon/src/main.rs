@@ -111,6 +111,25 @@ impl Daemon {
     }
 }
 
+// Only expose a display hint for command overrides, never their arguments.
+fn worker_provider(argv: &[String]) -> &'static str {
+    let executable = argv
+        .first()
+        .and_then(|arg| std::path::Path::new(arg).file_stem())
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let command = if executable == "ryugu-cli" {
+        argv.get(1).map_or("", String::as_str)
+    } else {
+        executable
+    };
+    match command {
+        "claude" | "claude-worker" | "ryugu-claude-worker" => "claude",
+        "codex" | "codex-worker" | "ryugu-codex-worker" => "codex",
+        _ => "unknown",
+    }
+}
+
 fn main() {
     let cfg = match parse_args() {
         Ok(cfg) => cfg,
@@ -1621,6 +1640,20 @@ fn handle_method(
             let space = param_space(daemon, params)?;
             let store = daemon.lock_store();
             let mut snap = store.snapshot(&space).map_err(store_err)?;
+            if let Some(workers) = snap["workers"].as_array_mut() {
+                for worker in workers {
+                    if worker["provider"].is_null() && worker["latest_task_id"].is_string() {
+                        let command = daemon
+                            .cfg
+                            .rex_hosts
+                            .iter()
+                            .find(|host| worker["host"] == host.name)
+                            .and_then(|host| host.worker_cmd.as_deref())
+                            .unwrap_or(&daemon.cfg.worker_argv);
+                        worker["provider"] = json!(worker_provider(command));
+                    }
+                }
+            }
             snap["reception_label"] = json!(daemon.cfg.reception_label);
             snap["diagnostics"] = json!({
                 "daemon_id": store.daemon_id().unwrap_or_default(),
@@ -2215,6 +2248,15 @@ fn handle_method(
                 )
                 .map_err(store_err)
         }
+        "add_todo" => {
+            require(role, &[Role::Operator])?;
+            let space = param_space(daemon, params)?;
+            let title = param_str(params, "title")?;
+            daemon
+                .lock_store()
+                .add_todo(&space, title)
+                .map_err(store_err)
+        }
         "answer_inbox" => {
             require(role, &[Role::Operator])?;
             let request_id = param_str(params, "request_id")?;
@@ -2608,7 +2650,8 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
             "schedules": snap["schedules"],
             "workers": workers,
             "detail_config": snap["detail_config"],
-            "inbox": snap["inbox"],
+            "inbox": snap["inbox"].as_array().into_iter().flatten()
+                .filter(|item| item["kind"] != "todo").collect::<Vec<_>>(),
             "allowed_roots": daemon.cfg.allowed_roots.iter().map(|r| r.to_string_lossy().into_owned()).collect::<Vec<_>>(),
             "hosts": daemon.cfg.rex_hosts.iter().filter(|h| h.name != "local").map(|h| json!({"name": h.name, "allowed_roots": h.allowed_roots})).collect::<Vec<_>>(),
             "worker_cmds": daemon.cfg.worker_cmds.keys().collect::<Vec<_>>(),

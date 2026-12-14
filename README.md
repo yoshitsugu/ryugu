@@ -53,6 +53,41 @@ below 2. To choose a number yourself, run `ryugu-cli limit --n 4`;
 also hold its own tasks to fewer, so other spaces get the rest:
 `ryugu-cli space-set --space work --cap 1`.
 
+## Use Claude Code for real requests
+
+The demo queues each ordinary message immediately and writes a sample
+file on approval. It cannot answer questions. To enable inference and
+real work, set both commands in `~/.config/ryugu/config.json` on the daemon
+host and restart the daemon.
+
+```json
+{
+  "manager_cmd": ["ryugu-cli", "claude-manager"],
+  "worker_cmd": ["ryugu-cli", "claude-worker"]
+}
+```
+
+Ensure the daemon can find the updated `ryugu-cli` and authenticated
+`claude` on PATH. The installer supplies
+[`~/.config/ryugu/claude-settings.json`](packaging/claude/claude-settings.json)
+for Inbox permission prompts. Install it manually for a source build.
+The manager sends conversation and task context to Claude. Workers may
+send file contents, so review permissions before granting access.
+
+## Connect to another manager
+
+Each daemon has one manager. Add a connection profile per daemon and
+switch using the GUI connection menu. Follow the
+[SSH and token setup](docs/WSL2-WINDOWS.md#6-place-the-operator-token-and-connection-profile)
+on the client. Copy [the profile template](packaging/profile.example.json)
+to `~/.config/ryugu/profiles/desktop.json` and adjust the SSH host and
+remote socket. Keep the matching operator token private (mode 0600).
+
+```bash
+ryugu-cli --profile desktop status
+ryugu-app --profile desktop
+```
+
 ## How it works
 
 ```text

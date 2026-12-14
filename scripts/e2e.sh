@@ -47,6 +47,11 @@ has() { grep -qF -- "$2" <<<"$1"; }
 must_have() { has "$1" "$2" || { echo "missing: $2"; exit 1; }; }
 must_lack() { ! has "$1" "$2" || { echo "unexpected: $2"; exit 1; }; }
 $CLI space-add --name work --instructions "Work only."
+TODO=$($CLI todo-add --space work --title "Review the notes")
+must_have "$($CLI inbox --space work)" "Review the notes"
+must_lack "$($CLI inbox)" "$TODO"
+$CLI todo-done --request "$TODO" --revision 1
+must_lack "$($CLI inbox --space work)" "$TODO"
 SPACES=$($CLI spaces)
 echo "$SPACES"
 [ "$(grep -c . <<<"$SPACES")" = "2" ]

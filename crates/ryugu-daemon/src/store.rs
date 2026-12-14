@@ -241,7 +241,7 @@ CREATE TABLE IF NOT EXISTS inbox_items (
     request_id TEXT PRIMARY KEY,
     task_id TEXT REFERENCES tasks(id),
     attempt_id TEXT REFERENCES attempts(id),
-    kind TEXT NOT NULL, -- permission | question | reception_question
+    kind TEXT NOT NULL, -- permission | question | reception_question | todo
     payload_json TEXT NOT NULL,
     dedupe_key TEXT,
     revision INTEGER NOT NULL DEFAULT 1,
@@ -665,7 +665,7 @@ const SPACE_SELECT: &str = concat!(
            (SELECT COUNT(*) FROM inbox_items i
               LEFT JOIN tasks t ON t.id=i.task_id
               LEFT JOIN workers w ON w.id=t.worker_id
-            WHERE i.status='open'
+            WHERE i.status='open' AND i.kind!='todo'
               AND COALESCE(w.space_id, i.space_id)=s.id)
          + (SELECT COUNT(*) FROM tasks t LEFT JOIN workers w ON w.id=t.worker_id
             WHERE t.archived=0 AND t.status='needs_attention'
@@ -2294,14 +2294,48 @@ impl Store {
             (None, None) => None, // reception question; auth checked by caller
             _ => return rejected("unauthorized", "attempt_id and capability must pair"),
         };
-        let reception_space = match task_id {
+        self.open_inbox_item(
+            space,
+            task_id.as_deref(),
+            attempt_id,
+            kind,
+            payload,
+            dedupe_key,
+        )
+    }
+
+    pub fn add_todo(&mut self, space: &SpaceId, title: &str) -> StoreResult<Value> {
+        let title = title.trim();
+        if title.is_empty() {
+            return rejected("invalid_argument", "TODO title is required");
+        }
+        self.open_inbox_item(
+            Some(space),
+            None,
+            None,
+            "todo",
+            &json!({"summary": title}),
+            None,
+        )
+    }
+
+    fn open_inbox_item(
+        &mut self,
+        space: Option<&SpaceId>,
+        task_id: Option<&str>,
+        attempt_id: Option<&str>,
+        kind: &str,
+        payload: &Value,
+        dedupe_key: Option<&str>,
+    ) -> StoreResult<Value> {
+        let item_space = match task_id {
             Some(_) => None,
             None => Some(space.cloned().unwrap_or_else(SpaceId::default_space)),
         };
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(space) = &reception_space {
+        if let Some(space) = &item_space {
             Self::require_space(&tx, space)?;
         }
         if let Some(key) = dedupe_key {
@@ -2309,11 +2343,7 @@ impl Store {
                 .query_row(
                     "SELECT request_id FROM inbox_items WHERE dedupe_key=?1 AND status='open'
                      AND attempt_id IS ?2 AND space_id IS ?3",
-                    params![
-                        key,
-                        attempt_id,
-                        reception_space.as_ref().map(SpaceId::as_str)
-                    ],
+                    params![key, attempt_id, item_space.as_ref().map(SpaceId::as_str)],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -2335,7 +2365,7 @@ impl Store {
                 payload.to_string(),
                 dedupe_key,
                 now,
-                reception_space.as_ref().map(SpaceId::as_str)
+                item_space.as_ref().map(SpaceId::as_str)
             ],
         )?;
         if let Some(a) = attempt_id {
@@ -2499,20 +2529,24 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row = tx
             .query_row(
-                "SELECT status, revision, attempt_id FROM inbox_items WHERE request_id=?1",
+                "SELECT status, revision, attempt_id, kind FROM inbox_items WHERE request_id=?1",
                 [request_id],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, i64>(1)?,
                         r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((status, revision, attempt_id)) = row else {
+        let Some((status, revision, attempt_id, kind)) = row else {
             return rejected("not_found", "unknown request_id");
         };
+        if (kind == "todo") != (answer == &json!({"done": true})) {
+            return rejected("invalid_argument", "Mark done applies only to TODOs");
+        }
         if status != "open" {
             return rejected("conflict", format!("request already {status}"));
         }
@@ -3694,7 +3728,9 @@ impl Store {
                     (SELECT a.agent_state FROM attempts a JOIN tasks t ON t.id=a.task_id
                      WHERE t.worker_id=w.id ORDER BY t.enqueue_seq DESC, a.attempt_no DESC LIMIT 1),
                     (SELECT t.seen_revision >= t.revision OR t.archived FROM tasks t
-                     WHERE t.worker_id=w.id ORDER BY t.enqueue_seq DESC LIMIT 1)
+                     WHERE t.worker_id=w.id ORDER BY t.enqueue_seq DESC LIMIT 1),
+                    (SELECT t.worker_cmd_json FROM tasks t WHERE t.worker_id=w.id
+                     ORDER BY t.enqueue_seq DESC LIMIT 1)
              FROM workers w WHERE w.archived=0 AND w.space_id=?1 ORDER BY w.updated_at DESC",
         )?;
         let rows = stmt
@@ -3712,6 +3748,10 @@ impl Store {
                     "client_count": r.get::<_, i64>(9)?,
                     "last_seen_at": r.get::<_, Option<i64>>(10)?,
                     "restored_at": r.get::<_, Option<i64>>(11)?,
+                    "provider": r.get::<_, Option<String>>(18)?.map(|raw| {
+                        let argv = serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default();
+                        crate::worker_provider(&argv)
+                    }),
                     "latest_task_id": r.get::<_, Option<String>>(12)?,
                     "latest_task_title": r.get::<_, Option<String>>(13)?,
                     "latest_task_status": r.get::<_, Option<String>>(14)?,
@@ -4408,7 +4448,7 @@ impl Store {
              LEFT JOIN workers w ON w.id = t.worker_id
              WHERE i.status='open'
                AND COALESCE(w.space_id, i.space_id) = ?1
-             ORDER BY i.created_at ASC",
+             ORDER BY i.kind='todo', i.created_at ASC, i.rowid ASC",
         )?;
         let inbox = stmt
             .query_map([space.as_str()], |r| {
@@ -4467,7 +4507,7 @@ impl Store {
              LEFT JOIN tasks t ON t.id = i.task_id
              LEFT JOIN workers w ON w.id = t.worker_id
              JOIN spaces s ON s.id = COALESCE(w.space_id, i.space_id) AND s.archived = 0
-             WHERE i.status = 'open'
+             WHERE i.status = 'open' AND i.kind != 'todo'
              ORDER BY i.created_at ASC, i.rowid ASC",
         )?;
         let requests = stmt
@@ -5112,7 +5152,7 @@ mod tests {
             })
             .unwrap()
         };
-        let first_cmd = vec!["first".to_string()];
+        let first_cmd = vec!["/bin/ryugu-cli".to_string(), "codex-worker".to_string()];
         let second_cmd = vec!["second".to_string()];
         s.enqueue_request_with_cmd(request(), Some(&first_cmd), None)
             .unwrap();
@@ -5122,6 +5162,7 @@ mod tests {
         assert_eq!(again["deduplicated"], true);
         let claim = s.claim_next().unwrap().unwrap();
         assert_eq!(claim.worker_cmd, Some(first_cmd));
+        assert_eq!(s.list_workers(&d()).unwrap()[0]["provider"], "codex");
     }
 
     #[test]
@@ -5185,6 +5226,7 @@ mod tests {
     fn detail_config_can_be_customized_and_reset() {
         let mut s = Store::open_in_memory().unwrap();
         assert_eq!(s.detail_config()["is_default"], true);
+        assert_eq!(s.detail_config()["sections"][1], "result");
         let config = s
             .set_detail_config(&DetailConfig::parse_strings(["result", "summary"]).unwrap())
             .unwrap();
@@ -5647,6 +5689,68 @@ mod tests {
             s.claim_next().unwrap().unwrap().task_id,
         ];
         assert!(claimed.iter().any(|id| id == task_id));
+    }
+
+    #[test]
+    fn todos_belong_to_one_space_without_workers_or_notifications() {
+        let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
+        assert!(s.add_todo(&work, "  ").is_err());
+        assert!(
+            s.ask_human(None, None, "todo", &reception_payload(), None)
+                .is_err()
+        );
+        let result = s.add_todo(&work, "  予定を確認  ").unwrap();
+        let id = result["request_id"].as_str().unwrap();
+        let snap = s.snapshot(&work).unwrap();
+        let item = &snap["inbox"][0];
+        assert_eq!(item["kind"], "todo");
+        assert_eq!(item["payload"]["summary"], "予定を確認");
+        assert!(item["task_id"].is_null() && item["attempt_id"].is_null());
+        assert_eq!(snap["tasks"], json!([]));
+        assert_eq!(snap["workers"], json!([]));
+        assert_eq!(snap["space"]["needs_you"], 0);
+        assert_eq!(snap["attention"]["requests"], json!([]));
+        assert_eq!(s.snapshot(&d()).unwrap()["inbox"], json!([]));
+        assert!(s.claim_next().unwrap().is_none());
+        let done = json!({"done":true});
+        assert!(
+            s.answer_inbox(id, 1, &json!({"decision":"allow"}), "operator")
+                .is_err()
+        );
+        assert!(s.answer_inbox(id, 2, &done, "operator").is_err());
+        let question = s
+            .ask_human_in(
+                Some(&work),
+                None,
+                None,
+                "reception_question",
+                &reception_payload(),
+                None,
+            )
+            .unwrap();
+        assert!(
+            s.answer_inbox(
+                question["request_id"].as_str().unwrap(),
+                1,
+                &done,
+                "operator"
+            )
+            .is_err()
+        );
+        assert_eq!(
+            s.snapshot(&work).unwrap()["inbox"][0]["kind"],
+            "reception_question"
+        );
+        s.answer_inbox(id, 1, &done, "operator").unwrap();
+        assert!(s.answer_inbox(id, 1, &done, "operator").is_err());
+        assert_eq!(
+            s.snapshot(&work).unwrap()["inbox"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

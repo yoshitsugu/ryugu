@@ -9,42 +9,73 @@ expected after connecting a real agent.
 - The daemon stays running (preferably under `systemd --user`). Open the app
   only when needed.
 - Enter every request in natural language in RECEPTION on the left.
-- Only items that need a decision collect in INBOX at the lower center.
+- INBOX at the lower center holds requests for decisions and personal TODOs.
 - Apart from Allow, Deny, and comment replies, operate Ryugu through
   natural-language instructions to reception.
 
+A spinner next to MANAGER appears when you send a message and stays
+visible while the manager has queued or running requests in this space.
+The chat follows new messages when you are at the bottom. Scroll up to
+read earlier messages and return to the bottom to resume following.
+
 ## Flow 1: Start the day
 
-1. Open the app and check yesterday's remaining work from the WORKERS emoji.
-   - ✅ done / ❌ failed / ⚠️ needs attention / ⏳ queued
-2. If an item is ⚠️ (for example, it became unknown after a daemon restart),
+1. Open the app and check yesterday's remaining work from the marks in WORKERS.
+   - Green dot for done, red square for failed, amber dot for attention,
+     hollow circle for queued or idle. Hover over a mark for its status.
+2. If an item needs attention (for example, it became unknown after a daemon restart),
    tell reception what to do.
    - Examples: "Requeue TEST2" and "Resolve test100 as failed."
-3. Clear any remaining 🔐 or ❓ cards in INBOX first.
+3. Clear any remaining permission or question cards in INBOX first.
 4. The worker limit is chosen from this machine's memory and shown in the
    WORKERS heading. To change it for the day, tell reception (for example,
    "limit 2" on a day with heavy work) or run `ryugu-cli limit --n 4`;
    `ryugu-cli limit --n auto` goes back to the automatic value.
 
+## Add a personal TODO
+
+In INBOX, click **+ TODO**, type a title and press Enter or click **Add**.
+The TODO stays in this space until you select it and click **Mark done**
+in DETAIL. Pending permissions and questions appear above TODOs.
+TODOs do not start workers, enter the manager prompt or trigger alerts.
+Finish open TODOs before archiving the space.
+
+The CLI supports the same flow. Use the ID and revision printed by `inbox`.
+
+```sh
+ryugu-cli todo-add --title "Review the notes"
+ryugu-cli inbox
+ryugu-cli todo-done --request REQUEST_ID --revision 1
+```
+
 ## Flow 2: Add a new request
 
 1. Write the request in RECEPTION. Example:
    "Add tests for authentication."
-2. Reception restates it and spends one round confirming the target
-   repository and completion criteria.
-3. Reply, and it enters the queue as a structured task (⏳).
-4. When a slot opens, a worker starts automatically (⚙️). If a repository is
+2. The Claude manager infers the target and completion criteria from
+   context. It asks a focused question only if an important detail is missing.
+3. Clear requests enter the queue immediately. The simulated manager
+   treats ordinary messages as separate tasks without inference.
+4. When a slot opens, a worker starts automatically (blue spinner). If a repository is
    specified, it works in a dedicated worktree and branch,
    `ryugu/<id>-a1`.
 5. To abandon a request before it is queued, tell reception to cancel it;
    the request thread closes.
+
+For example, ask "Read ~/current/TODO.org and recommend what to do next."
+The Claude manager should preserve the path and omit the repository.
+The worker uses a scratch directory. Check the host and file in the Inbox
+before approving an external read. The path refers to the worker's home,
+even when the GUI runs on a different computer. The worker should put
+the recommendations and reasons in DETAIL's result, directly below the
+task heading by default. These instructions rely on worker cooperation.
 
 Keep each request to a unit one worker can finish in one attempt. Split
 larger work into multiple tasks during the conversation with reception.
 
 ## Flow 3: Handle permission requests (the daily core)
 
-1. When a worker waits for permission, it changes from ⚙️ to 🔐 and a card
+1. When a worker waits for permission, its spinner becomes an amber dot and a card
    appears in INBOX with the worker's name and how long it has waited. The
    window title shows how many items need you. While the window is not
    focused, each new request also sends a desktop notification; clicking it
@@ -66,7 +97,7 @@ recommendation and impact.
 
 ## Flow 4: Answer a question
 
-1. When a worker stops for a specification decision, it becomes ❓ and a
+1. When a worker stops for a specification decision, an amber dot appears and a
    question card appears in INBOX.
 2. Check the background and options, including the recommendation, in
    DETAIL; enter an answer in the comment field and send it.
@@ -75,7 +106,7 @@ recommendation and impact.
 ## Flow 5: Manage parallel work
 
 1. Enter several requests in succession. They run concurrently up to the
-   limit, and the rest wait as ⏳.
+   limit, and the rest stay queued.
 2. Ask reception to prioritize, defer, or stop a task:
    - "Hold CSV speedup."
    - "Resume Add tests for authentication."
@@ -88,13 +119,13 @@ recommendation and impact.
 
 ## Flow 6: Review and integrate completed work
 
-1. A ✅ or ❌ worker you have not looked at shows **● unseen** and counts
+1. A finished or failed worker you have not looked at shows a blue dot after its name and counts
    in the WORKERS tab. Select it to see its result summary and the tail of
    the worker log in DETAIL; that clears the mark on every GUI connected to
    the daemon.
 2. Artifacts remain in the worktree. Review the diff and commit or merge it
    yourself if it is acceptable; Ryugu does not merge automatically.
-3. For a ❌ task, inspect the cause at the end of the log, ask reception to
+3. For a failed task, inspect the cause at the end of the log, ask reception to
    retry it, or rewrite the request as a new task.
 
 ## Flow 6.5: WORKERS, QUEUE, follow-ups, and DETAIL display
@@ -121,7 +152,7 @@ recommendation and impact.
 2. Running workers may be left as they are. If the daemon remains running,
    work continues after the app closes.
 3. Return to Flow 1 the next morning. If the daemon itself was restarted,
-   attempts that were running become ⚠️, so requeue or resolve them as
+   attempts that were running need attention, so requeue or resolve them as
    failed.
 
 ## Flow 8: Standing agents (scheduled tasks)

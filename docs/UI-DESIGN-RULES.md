@@ -59,6 +59,11 @@ Derived sizes:
 - Sizes: caption 10px, metadata 11px, body/control 13px. The configured
   content size replaces 13px for content only; chrome stays fixed so controls
   do not change height when the content font changes.
+- Content line height defaults to 1.30 times the configured font size,
+  rounded to whole pixels (18px at 14px, following the medium size used
+  by [Density UI](https://densityui.com/docs/components/content/)).
+  Settings → Line height (×) adjusts it from 1.10 to 2.00 and saves
+  `line_height` in `~/.config/ryugu/app.json`.
 - Pane titles are 10px semibold uppercase with slight letter spacing.
   Hierarchy comes from size, weight, and color, not additional boxes.
 

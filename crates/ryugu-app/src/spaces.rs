@@ -45,6 +45,23 @@ pub enum ChatAt {
     Offset(f64),
 }
 
+impl ChatAt {
+    pub fn read(adj: &gtk4::Adjustment) -> Self {
+        if adj.value() + adj.page_size() >= adj.upper() - 1.0 {
+            Self::Bottom
+        } else {
+            Self::Offset(adj.value())
+        }
+    }
+
+    pub fn apply(self, adj: &gtk4::Adjustment) {
+        adj.set_value(match self {
+            Self::Bottom => adj.upper(),
+            Self::Offset(y) => y,
+        });
+    }
+}
+
 /// An item a notification opens in its space.
 pub enum Opened {
     Request(String),
@@ -180,8 +197,7 @@ pub fn take_shown_space(ui: &Ui, snap: &Value) {
 
 /// Whether the chat shows its last line.
 pub fn chat_at_bottom(ui: &Ui) -> bool {
-    let adj = ui.chat_scroll.vadjustment();
-    adj.value() + adj.page_size() >= adj.upper() - 1.0
+    matches!(ChatAt::read(&ui.chat_scroll.vadjustment()), ChatAt::Bottom)
 }
 
 /// For the answer to a manager send typed in `sent_in`: true when another
@@ -487,8 +503,7 @@ fn clear_space_view(ui: &Rc<Ui>) {
         st.last_json.clear();
         st.last_chat = Value::Null;
         st.last_rail.clear();
-        // A send that asked to follow the chat was in the space left.
-        ui.follow_chat.replace(false);
+        super::show_manager_busy(ui, false);
         // The rows go, and with them a worker name being edited and the
         // menus of the workers; nothing else would let the lists redraw.
         st.editing_worker = None;
@@ -510,11 +525,7 @@ fn switch_space(ui: &Rc<Ui>, id: &str) {
     if leaving.as_deref() == Some(id) {
         return;
     }
-    let shown_at = if chat_at_bottom(ui) {
-        ChatAt::Bottom
-    } else {
-        ChatAt::Offset(ui.chat_scroll.vadjustment().value())
-    };
+    let shown_at = ChatAt::read(&ui.chat_scroll.vadjustment());
     let page = ui
         .notebook
         .current_page()
@@ -655,7 +666,7 @@ fn menu_button(label: &str) -> gtk4::Button {
     button
 }
 
-fn popover_box(anchor: &impl IsA<gtk4::Widget>) -> (gtk4::Popover, gtk4::Box) {
+pub(super) fn popover_box(anchor: &impl IsA<gtk4::Widget>) -> (gtk4::Popover, gtk4::Box) {
     let popover = gtk4::Popover::new();
     popover.set_parent(anchor);
     popover.connect_closed(gtk4::prelude::WidgetExt::unparent);

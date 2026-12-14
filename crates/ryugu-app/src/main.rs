@@ -6,6 +6,7 @@
 //! button click (no keyboard shortcut, no voice) by design.
 
 mod attention;
+mod provider;
 mod spaces;
 
 use attention::Notice;
@@ -58,6 +59,7 @@ struct State {
     snapshot: Value,
     last_json: String,
     last_chat: Value,
+    last_manager: Option<(Option<provider::Provider>, String)>,
     selected_request: Option<String>,
     selected_task: Option<String>,
     selected_worker: Option<String>,
@@ -111,6 +113,9 @@ struct Ui {
     window: adw::ApplicationWindow,
     header_title: gtk4::Label,
     inbox_title: gtk4::Label,
+    todo_add: gtk4::Button,
+    todo_done: gtk4::Button,
+    answer_row: gtk4::Box,
     state: Rc<RefCell<State>>,
     client: RefCell<AsyncClient>,
     connection: RefCell<Option<Connection>>,
@@ -122,7 +127,8 @@ struct Ui {
     last_success_clock: RefCell<Option<String>>,
     last_error: RefCell<Option<String>>,
     snapshot_inflight: RefCell<bool>,
-    follow_chat: RefCell<bool>,
+    chat_spinner: gtk4::Spinner,
+    chat_position: Rc<std::cell::Cell<spaces::ChatAt>>,
     callbacks: RefCell<HashMap<u64, Callback>>,
     chat_list: gtk4::ListBox,
     chat_scroll: gtk4::ScrolledWindow,
@@ -187,14 +193,23 @@ row {
     color: #d8dae0;
 }
 row:hover { background-color: #1a1d24; }
+spinner.working { -gtk-icon-size: 12px; color: #78baff; }
+.status-dot { min-width: 6px; min-height: 6px; border-radius: 50%; background: #9299a8; }
+.status-dot.done { background: #76cd99; }
+.status-dot.waiting { background: #f0a35e; }
+.status-dot.failed { background: #ff737d; border-radius: 1px; }
+.status-dot.pending { background: transparent; box-shadow: inset 0 0 0 1px #9299a8; }
+.status-dot.held { background: #9299a8; border-radius: 1px; }
 row.needs-you { border-left: 2px solid #f0a35e; }
 row.seen-finished:not(:selected) { opacity: 0.62; }
 row:selected {
     background-color: rgba(139, 124, 246, 0.14);
     border-left: 2px solid #8b7cf6;
 }
-row label { font-family: FONT_FAMILY; font-size: FONT_SIZEpx; }
-.detail { font-family: FONT_FAMILY; font-size: FONT_SIZEpx; color: #d8dae0; }
+row label, .detail, .diff-code {
+    font-family: FONT_FAMILY; font-size: FONT_SIZEpx; line-height: LINE_HEIGHTpx;
+}
+.detail { color: #d8dae0; }
 entry {
     background-color: #171a20; color: #e6e8ec;
     border: 1px solid #2a2f39; border-radius: 4px; box-shadow: none;
@@ -289,7 +304,6 @@ popover contents {
 .diff-gutter {
     color: #596170; font-family: FONT_FAMILY; font-size: 11px;
 }
-.diff-code { font-family: FONT_FAMILY; font-size: FONT_SIZEpx; }
 .diff-anchor { color: #a99bf8; font-family: FONT_FAMILY; font-size: 11px; }
 button.linklike {
     background-color: transparent; border: none; box-shadow: none;
@@ -368,10 +382,14 @@ button.pane-title-button:disabled { color: #7f8694; background-color: transparen
 .text-area textview, .text-area text { background-color: #171a20; color: #e6e8ec; }
 ";
 
+const MIN_LINE_HEIGHT: f64 = 1.1;
+const MAX_LINE_HEIGHT: f64 = 2.0;
+
 #[derive(Clone)]
 struct AppSettings {
     font_family: String,
     font_size: u32,
+    line_height: f64,
     /// Whether the space rail is shown.
     show_spaces: bool,
     /// The space last shown on each connection profile, by profile name.
@@ -383,6 +401,7 @@ impl Default for AppSettings {
         Self {
             font_family: "monospace".into(),
             font_size: 13,
+            line_height: 1.30,
             show_spaces: true,
             last_spaces: HashMap::new(),
         }
@@ -404,6 +423,9 @@ fn load_settings() -> AppSettings {
         }
         if let Some(n) = v["font_size"].as_u64() {
             st.font_size = u32::try_from(n).unwrap_or(u32::MAX).clamp(9, 24);
+        }
+        if let Some(height) = v["line_height"].as_f64() {
+            st.line_height = height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
         }
         if let Some(show) = v["show_spaces"].as_bool() {
             st.show_spaces = show;
@@ -428,6 +450,7 @@ fn save_settings(st: &AppSettings) {
         json!({
             "font_family": st.font_family,
             "font_size": st.font_size,
+            "line_height": st.line_height,
             "show_spaces": st.show_spaces,
             "last_spaces": st.last_spaces,
         })
@@ -455,6 +478,25 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+// A unitless GTK line height scales the font's natural line box. Use
+// pixels so the setting is relative to the configured font size.
+fn line_height_px(st: &AppSettings) -> f64 {
+    (f64::from(st.font_size) * st.line_height).round()
+}
+
+#[test]
+fn content_line_height_tracks_font_size() {
+    let mut st = AppSettings {
+        font_size: 14,
+        ..AppSettings::default()
+    };
+    assert_eq!(line_height_px(&st), 18.0);
+    st.line_height = 1.5;
+    assert_eq!(line_height_px(&st), 21.0);
+    st.font_size = 16;
+    assert_eq!(line_height_px(&st), 24.0);
+}
+
 fn apply_css(st: &AppSettings) {
     let family = if st.font_family == "monospace" {
         "\"JetBrains Mono\", \"Cascadia Code\", \"Fira Code\", \"DejaVu Sans Mono\", \"Noto Sans Mono\", monospace".to_string()
@@ -462,6 +504,7 @@ fn apply_css(st: &AppSettings) {
         format!("\"{}\", monospace", st.font_family.replace('"', ""))
     };
     let css = CSS
+        .replace("LINE_HEIGHT", &line_height_px(st).to_string())
         .replace("FONT_FAMILY", &family)
         .replace("FONT_SIZE", &st.font_size.to_string());
     CSS_PROVIDER.with(|p| {
@@ -502,14 +545,24 @@ fn main() {
     app.run();
 }
 
-fn pane(title: &str, child: &impl IsA<gtk4::Widget>) -> gtk4::Box {
+fn pane(
+    title: &str,
+    child: &impl IsA<gtk4::Widget>,
+    action: Option<&gtk4::Button>,
+) -> (gtk4::Box, gtk4::Label) {
     let b = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     let label = gtk4::Label::new(Some(title));
     label.set_selectable(true);
     label.set_halign(gtk4::Align::Start);
     label.add_css_class("pane-title");
     label.set_margin_start(8);
-    b.append(&label);
+    let heading = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    label.set_hexpand(true);
+    heading.append(&label);
+    if let Some(action) = action {
+        heading.append(action);
+    }
+    b.append(&heading);
     let scroll = gtk4::ScrolledWindow::new();
     scroll.set_vexpand(true);
     scroll.set_child(Some(child));
@@ -519,7 +572,7 @@ fn pane(title: &str, child: &impl IsA<gtk4::Widget>) -> gtk4::Box {
     b.set_margin_top(8);
     b.set_margin_bottom(8);
     b.add_css_class("pane");
-    b
+    (b, label)
 }
 
 fn initial_profile() -> (ConnectionProfile, Option<String>) {
@@ -587,6 +640,8 @@ fn render_connection(ui: &Ui) {
         .set_visible(show_actions && profile.kind == ConnectionKind::Remote);
     let can_mutate = can_mutate(ui);
     ui.chat_send.set_sensitive(can_mutate);
+    ui.todo_add.set_sensitive(can_mutate);
+    ui.todo_done.set_sensitive(can_mutate);
     if !can_mutate {
         ui.send_btn.set_sensitive(false);
     }
@@ -766,9 +821,12 @@ fn clear_connection_view(ui: &Rc<Ui>) {
     spaces::restore_last_space(ui);
     update_attention_titles(ui, 0);
     ui.inbox_title.set_text("INBOX");
+    ui.todo_done.set_visible(false);
+    ui.answer_row.set_visible(true);
     ui.wq_notebook
         .set_tab_label_text(&ui.workers_page, "WORKERS");
-    ui.follow_chat.replace(false);
+    show_manager_busy(ui, false);
+    ui.chat_position.set(spaces::ChatAt::Bottom);
     clear_list(&ui.chat_list);
     clear_list(&ui.inbox_list);
     clear_list(&ui.schedules_list);
@@ -871,6 +929,20 @@ fn build_ui(app: &adw::Application) {
     let chat_scroll = gtk4::ScrolledWindow::new();
     chat_scroll.set_vexpand(true);
     chat_scroll.set_child(Some(&chat_list));
+    // GTK recalculates the scroll range during layout, after rows are added.
+    let chat_position = Rc::new(std::cell::Cell::new(spaces::ChatAt::Bottom));
+    let position = Rc::clone(&chat_position);
+    chat_scroll.vadjustment().connect_changed(move |adj| {
+        // The viewport is still allocating its child during "changed".
+        // Move it afterwards using the latest position, including user scrolls.
+        let position = Rc::clone(&position);
+        let adj = adj.clone();
+        glib::idle_add_local_once(move || position.get().apply(&adj));
+    });
+    let position = Rc::clone(&chat_position);
+    chat_scroll.vadjustment().connect_value_changed(move |adj| {
+        position.set(spaces::ChatAt::read(adj));
+    });
     let chat_entry = gtk4::Entry::new();
     chat_entry.set_placeholder_text(Some("Ask manager…"));
     chat_entry.set_hexpand(true);
@@ -913,7 +985,14 @@ fn build_ui(app: &adw::Application) {
     let chat_head = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     // Pane titles start 16px from the column edge.
     chat_head.set_margin_start(8);
-    chat_head.append(&chat_title);
+    let chat_spinner = gtk4::Spinner::new();
+    chat_spinner.add_css_class("working");
+    chat_spinner.set_visible(false);
+    chat_spinner.set_tooltip_text(Some("Waiting for manager reply"));
+    let heading = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    heading.append(&chat_title);
+    heading.append(&chat_spinner);
+    chat_head.append(&heading);
     chat_head.append(&chat_meta);
     chat_pane.append(&chat_head);
     chat_pane.append(&chat_scroll);
@@ -973,6 +1052,11 @@ fn build_ui(app: &adw::Application) {
     detail_scroll.set_child(Some(&detail));
     detail_box.append(&detail_scroll);
     detail_box.append(&answer_row);
+    let todo_done = gtk4::Button::with_label("✓ Mark done");
+    todo_done.add_css_class("suggested-action");
+    todo_done.set_halign(gtk4::Align::Start);
+    todo_done.set_visible(false);
+    detail_box.append(&todo_done);
     let notebook = gtk4::Notebook::new();
     notebook.set_vexpand(true);
     notebook.append_page(&detail_box, Some(&gtk4::Label::new(Some("DETAIL"))));
@@ -1054,12 +1138,11 @@ fn build_ui(app: &adw::Application) {
     };
     middle.set_start_child(Some(&workers_pane));
     let middle_bottom = gtk4::Paned::new(gtk4::Orientation::Vertical);
-    let inbox_pane = pane("INBOX", &inbox_list);
-    let inbox_title = inbox_pane
-        .first_child()
-        .and_downcast::<gtk4::Label>()
-        .expect("pane starts with its title");
-    let schedules_pane = pane("SCHEDULES", &schedules_list);
+    let todo_add = gtk4::Button::with_label("+ TODO");
+    todo_add.add_css_class("inline-action");
+    todo_add.set_tooltip_text(Some("Add a TODO without starting a worker"));
+    let (inbox_pane, inbox_title) = pane("INBOX", &inbox_list, Some(&todo_add));
+    let (schedules_pane, _) = pane("SCHEDULES", &schedules_list, None);
     schedules_pane.set_visible(false);
     middle_bottom.set_start_child(Some(&inbox_pane));
     middle_bottom.set_end_child(Some(&schedules_pane));
@@ -1125,6 +1208,9 @@ fn build_ui(app: &adw::Application) {
         window: window.clone(),
         header_title,
         inbox_title,
+        todo_add,
+        todo_done,
+        answer_row,
         state: Rc::new(RefCell::new(State::default())),
         client: RefCell::new(AsyncClient::new()),
         connection: RefCell::new(None),
@@ -1136,7 +1222,8 @@ fn build_ui(app: &adw::Application) {
         last_success_clock: RefCell::new(None),
         last_error: RefCell::new(None),
         snapshot_inflight: RefCell::new(false),
-        follow_chat: RefCell::new(false),
+        chat_spinner,
+        chat_position,
         callbacks: RefCell::new(HashMap::new()),
         chat_list,
         chat_scroll,
@@ -1176,6 +1263,9 @@ fn build_ui(app: &adw::Application) {
                 return;
             }
             let id = row.map(|r| r.widget_name().to_string());
+            if id.is_some() {
+                ui2.notebook.set_current_page(Some(0));
+            }
             ui2.state.borrow_mut().selected_request = id;
             update_detail(&ui2);
         });
@@ -1309,6 +1399,13 @@ fn build_ui(app: &adw::Application) {
     }
 
     // Actions
+    {
+        let ui2 = Rc::clone(&ui);
+        ui.todo_add.connect_clicked(move |_| show_todo_entry(&ui2));
+        let ui2 = Rc::clone(&ui);
+        ui.todo_done
+            .connect_clicked(move |_| answer_selected(&ui2, &json!({"done": true})));
+    }
     for (btn, decision) in [(&ui.allow_btn, "allow"), (&ui.deny_btn, "deny")] {
         let ui2 = Rc::clone(&ui);
         let decision = decision.to_string();
@@ -1444,6 +1541,7 @@ fn build_ui(app: &adw::Application) {
             // The answer may come back after the operator moved to another
             // space; it then belongs to the space the text was typed in.
             let sent_in = ui2.state.borrow().space.clone();
+            show_manager_busy(&ui2, true);
             call_async(
                 &ui2,
                 "reception_send",
@@ -1462,11 +1560,17 @@ fn build_ui(app: &adw::Application) {
                             return;
                         }
                         ui3.state.borrow_mut().manager_operation_id = None;
-                        *ui3.follow_chat.borrow_mut() = true;
+
                         entry2.set_text("");
                         force_refresh(&ui3);
                     }
                     Err(error) => {
+                        if ui3.state.borrow().space == sent_in {
+                            show_manager_busy(
+                                &ui3,
+                                ui3.state.borrow().snapshot["reception_busy"] == true,
+                            );
+                        }
                         mark_request_error(&ui3, &error);
                         if error.is_transport() {
                             set_status(
@@ -1540,6 +1644,72 @@ fn set_status(ui: &Ui, msg: &str) {
 fn force_refresh(ui: &Rc<Ui>) {
     ui.state.borrow_mut().last_json.clear();
     refresh(ui, None);
+}
+
+fn show_todo_entry(ui: &Rc<Ui>) {
+    let (popover, content) = spaces::popover_box(&ui.todo_add);
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let entry = gtk4::Entry::new();
+    entry.set_placeholder_text(Some("What needs doing?"));
+    entry.set_hexpand(true);
+    let add = gtk4::Button::with_label("Add");
+    add.add_css_class("suggested-action");
+    add.set_sensitive(false);
+    row.append(&entry);
+    row.append(&add);
+    content.append(&row);
+    let error = gtk4::Label::new(None);
+    error.add_css_class("error-text");
+    error.set_wrap(true);
+    error.set_max_width_chars(32);
+    error.set_visible(false);
+    content.append(&error);
+    let add_button = add.clone();
+    entry.connect_changed(move |entry| add_button.set_sensitive(!entry.text().trim().is_empty()));
+    let add_button = add.clone();
+    entry.connect_activate(move |_| {
+        if add_button.is_sensitive() {
+            add_button.emit_clicked();
+        }
+    });
+    let ui = Rc::clone(ui);
+    let popup = popover.downgrade();
+    let input = entry.downgrade();
+    add.connect_clicked(move |button| {
+        let Some(entry) = input.upgrade() else { return };
+        let params = spaces::with_space(&ui, json!({"title":entry.text().trim()}));
+        button.set_sensitive(false);
+        entry.set_sensitive(false);
+        let ui2 = Rc::clone(&ui);
+        let popup = popup.clone();
+        let button = button.clone();
+        let error = error.clone();
+        call_async(
+            &ui,
+            "add_todo",
+            params,
+            MUTATION_TIMEOUT,
+            move |result| match result {
+                Ok(_) => {
+                    if let Some(popup) = popup.upgrade() {
+                        popup.popdown();
+                    }
+                    force_refresh(&ui2);
+                }
+                Err(e) => {
+                    mark_request_error(&ui2, &e);
+                    error.set_text(&e.to_string());
+                    error.set_visible(true);
+                    button.set_sensitive(true);
+                    entry.set_sensitive(true);
+                    entry.grab_focus();
+                    set_status(&ui2, &format!("Could not add TODO: {e}"));
+                }
+            },
+        );
+    });
+    popover.popup();
+    entry.grab_focus();
 }
 
 fn answer_selected(ui: &Rc<Ui>, answer: &Value) {
@@ -1641,6 +1811,7 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
     *ui.snapshot_inflight.borrow_mut() = true;
     let ui2 = Rc::clone(ui);
     let asked = ui.state.borrow().space.clone();
+    let sent = ui.state.borrow().manager_operation_id.clone();
     let params = spaces::with_space(ui, json!({}));
     call_async(ui, "snapshot", params, SNAPSHOT_TIMEOUT, move |result| {
         *ui2.snapshot_inflight.borrow_mut() = false;
@@ -1669,6 +1840,10 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
             return;
         }
         spaces::take_shown_space(&ui2, &snap);
+        // A snapshot requested before Send must not stop the new spinner.
+        if sent == ui2.state.borrow().manager_operation_id {
+            show_manager_busy(&ui2, snap["reception_busy"] == true);
+        }
         let text = snap.to_string();
         {
             let mut st = ui2.state.borrow_mut();
@@ -1768,25 +1943,60 @@ fn esc(text: &str) -> String {
     glib::markup_escape_text(text).to_string()
 }
 
-fn status_emoji(status: &str, agent_state: &str) -> &'static str {
-    match status {
-        "done" => "✅",
-        "failed" => "❌",
-        "cancelled" => "🚫",
-        "held" => "⏸️",
-        "needs_attention" => "⚠️",
-        "cancelling" => "🛑",
-        "active" => match agent_state {
-            "waiting_permission" => "🔐",
-            "waiting_question" => "❓",
-            "idle" => "💤",
-            _ => "⚙️",
-        },
-        _ => "⏳", // queued
+#[derive(Clone, Copy)]
+struct StatusMark {
+    name: &'static str,
+    style: &'static str,
+}
+
+impl StatusMark {
+    fn task(status: &str, agent: &str) -> Self {
+        let (name, style) = match (status, agent) {
+            ("done", _) => ("done", "done"),
+            ("failed", _) => ("failed", "failed"),
+            ("cancelled", _) => ("cancelled", "held"),
+            ("held", _) => ("held", "held"),
+            ("needs_attention", _) => ("needs attention", "waiting"),
+            ("cancelling", _) => ("cancelling", "waiting"),
+            ("active", "waiting_permission") => ("permission", "waiting"),
+            ("active", "waiting_question") => ("question", "waiting"),
+            ("active", "idle") => ("idle", "pending"),
+            ("active", _) => ("running", "working"),
+            ("queued", _) => ("queued", "pending"),
+            _ => ("unknown", "pending"),
+        };
+        Self { name, style }
+    }
+
+    fn widget(self) -> gtk4::Box {
+        let slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        slot.set_width_request(12);
+        slot.set_hexpand(false);
+        slot.set_tooltip_text(Some(self.name));
+        if self.style == "working" {
+            let spinner = gtk4::Spinner::new();
+            spinner.add_css_class("working");
+            spinner.start();
+            slot.append(&spinner);
+        } else {
+            let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+            dot.add_css_class("status-dot");
+            dot.add_css_class(self.style);
+            dot.set_valign(gtk4::Align::Center);
+            dot.set_halign(gtk4::Align::Center);
+            dot.set_hexpand(true);
+            slot.append(&dot);
+        }
+        slot
     }
 }
 
-fn clipped_lines(markup: &str, max_lines: i32) -> gtk4::Box {
+fn clipped_lines(
+    markup: &str,
+    max_lines: i32,
+    mark: StatusMark,
+    icon: Option<&gtk4::Image>,
+) -> gtk4::Box {
     // One label per line: Pango ellipsizes each paragraph separately,
     // so a single multi-line label cannot enforce a fixed row height.
     let lines = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -1801,7 +2011,18 @@ fn clipped_lines(markup: &str, max_lines: i32) -> gtk4::Box {
         label.set_wrap(false);
         label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         label.set_hexpand(true);
-        lines.append(&label);
+        if lines.first_child().is_none() {
+            let heading = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+            heading.append(&mark.widget());
+            if let Some(image) = icon {
+                heading.append(image);
+            }
+            heading.append(&label);
+            lines.append(&heading);
+        } else {
+            label.set_margin_start(if icon.is_some() { 36 } else { 17 });
+            lines.append(&label);
+        }
     }
     lines.set_margin_start(8);
     lines.set_margin_end(8);
@@ -1822,23 +2043,16 @@ fn press_row(list: &gtk4::ListBox, row: &gtk4::ListBoxRow) {
     }
 }
 
-fn add_row(list: &gtk4::ListBox, id: &str, markup: &str, max_lines: i32) -> gtk4::ListBoxRow {
+fn add_row(
+    list: &gtk4::ListBox,
+    id: &str,
+    markup: &str,
+    max_lines: i32,
+    mark: StatusMark,
+) -> gtk4::ListBoxRow {
     let row = gtk4::ListBoxRow::new();
     row.set_widget_name(id);
-    if max_lines > 0 {
-        row.set_child(Some(&clipped_lines(markup, max_lines)));
-    } else {
-        let label = gtk4::Label::new(None);
-        label.set_markup(markup);
-        label.set_selectable(true);
-        label.set_xalign(0.0);
-        label.set_wrap(true);
-        label.set_margin_start(8);
-        label.set_margin_end(8);
-        label.set_margin_top(5);
-        label.set_margin_bottom(5);
-        row.set_child(Some(&label));
-    }
+    row.set_child(Some(&clipped_lines(markup, max_lines, mark, None)));
     // Selectable label text would otherwise swallow the row click;
     // select the row on press (capture phase), text drag still works.
     let gesture = gtk4::GestureClick::new();
@@ -1868,13 +2082,22 @@ fn track_worker_popover(ui: &Rc<Ui>, popover: &gtk4::Popover) {
     });
 }
 
-fn add_worker_row(ui: &Rc<Ui>, worker: &Value, markup: &str) -> gtk4::ListBoxRow {
+fn add_worker_row(
+    ui: &Rc<Ui>,
+    worker: &Value,
+    icon: Option<&gtk4::Image>,
+    markup: &str,
+) -> gtk4::ListBoxRow {
     let worker_id = worker["worker_id"].as_str().unwrap_or("");
     let title = worker["title"].as_str().unwrap_or("");
     let latest_task_id = worker["latest_task_id"]
         .as_str()
         .map(std::string::ToString::to_string);
-    let label = clipped_lines(markup, 2);
+    let mark = StatusMark::task(
+        worker["latest_task_status"].as_str().unwrap_or(""),
+        worker["agent_state"].as_str().unwrap_or(""),
+    );
+    let label = clipped_lines(markup, 2, mark, icon);
     label.set_hexpand(true);
     let menu_btn = gtk4::Button::with_label("⋮");
     menu_btn.add_css_class("worker-menu");
@@ -2062,46 +2285,64 @@ fn select_row(list: &gtk4::ListBox, id: Option<&String>) {
     list.select_row(None::<&gtk4::ListBoxRow>);
 }
 
+fn show_manager_busy(ui: &Ui, busy: bool) {
+    ui.chat_spinner.set_visible(busy);
+    ui.chat_spinner.set_spinning(busy);
+}
+
 fn rebuild_chat(ui: &Rc<Ui>, snap: &Value) {
     let adj = ui.chat_scroll.vadjustment();
     let messages = snap["reception_messages"]
         .as_array()
         .cloned()
         .unwrap_or_default();
-    // Follow new messages only when the reader was already at the bottom, or
-    // when they just sent one. Coming back to a space puts the reader where
-    // they left it.
     let restore = ui.state.borrow_mut().chat_restore.take();
-    let follow = match restore {
-        Some(spaces::ChatAt::Bottom) => true,
-        Some(spaces::ChatAt::Offset(_)) => false,
-        None => ui.follow_chat.replace(false) || spaces::chat_at_bottom(ui),
-    };
     clear_list(&ui.chat_list);
+    let provider = provider::Provider::identify(snap);
+    let icon = provider.and_then(|p| p.icon().map(|texture| (p, texture)));
     for m in messages {
+        let is_manager = m["role"] == "reception";
         let (who, color) = match m["role"].as_str() {
             Some("user") => ("❯ you", "#5ee0b8"),
-            Some("reception") => (
-                snap["reception_label"].as_str().unwrap_or("reception"),
-                "#a99bf8",
-            ),
+            Some("reception") => {
+                let label = snap["reception_label"].as_str().unwrap_or("manager");
+                let name = match (label, &icon) {
+                    ("manager (claude)" | "manager (codex)", Some(_)) => "manager",
+                    _ => label,
+                };
+                (name, "#a99bf8")
+            }
             _ => ("system", "#f08a5e"),
         };
-        add_row(
-            &ui.chat_list,
-            &m["id"].to_string(),
-            &format!(
-                "<span foreground=\"{color}\" size=\"small\">{}</span>\n{}",
-                esc(who),
-                esc(m["body"].as_str().unwrap_or(""))
-            ),
-            -1,
-        );
+        let message = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        message.set_margin_start(8);
+        message.set_margin_end(8);
+        message.set_margin_top(5);
+        message.set_margin_bottom(5);
+        let heading = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let author = gtk4::Label::new(None);
+        author.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        author.set_markup(&format!(
+            r#"<span foreground="{color}" size="small">{}</span>"#,
+            esc(who)
+        ));
+        heading.append(&author);
+        if is_manager && let Some((provider, texture)) = &icon {
+            let image = provider.image(texture);
+            heading.append(&image);
+        }
+        message.append(&heading);
+        let body = gtk4::Label::new(m["body"].as_str());
+        body.set_selectable(true);
+        body.set_xalign(0.0);
+        body.set_wrap(true);
+        body.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        message.append(&body);
+        ui.chat_list.append(&message);
     }
-    if follow {
-        glib::idle_add_local_once(move || adj.set_value(adj.upper()));
-    } else if let Some(spaces::ChatAt::Offset(y)) = restore {
-        glib::idle_add_local_once(move || adj.set_value(y));
+    if let Some(position) = restore {
+        position.apply(&adj);
+        ui.chat_position.set(position);
     }
 }
 
@@ -2110,7 +2351,17 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
     // Rebuild the chat only when its messages changed, so that other state
     // updates don't move a reader who scrolled up to older messages.
     let chat = &snap["reception_messages"];
-    if ui.state.borrow().last_chat != *chat {
+    let manager = (
+        provider::Provider::identify(snap),
+        snap["reception_label"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    );
+    if ui.state.borrow().last_chat != *chat
+        || ui.state.borrow().last_manager.as_ref() != Some(&manager)
+    {
+        ui.state.borrow_mut().last_manager = Some(manager);
         ui.state.borrow_mut().last_chat = chat.clone();
         rebuild_chat(ui, snap);
     }
@@ -2133,11 +2384,21 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
             &ui.schedules_list,
             sc["schedule_id"].as_str().unwrap_or(""),
             &format!(
-                "{} {} <span foreground=\"#7f8694\" size=\"small\">{when}</span>",
-                if sc["enabled"] == true { "⏰" } else { "💤" },
+                "{} <span foreground=\"#7f8694\" size=\"small\">{when}</span>",
                 esc(sc["title"].as_str().unwrap_or(""))
             ),
             1,
+            if sc["enabled"] == true {
+                StatusMark {
+                    name: "enabled",
+                    style: "done",
+                }
+            } else {
+                StatusMark {
+                    name: "disabled",
+                    style: "pending",
+                }
+            },
         );
     }
     clear_list(&ui.queue_list);
@@ -2187,22 +2448,23 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
             &ui.queue_list,
             t["task_id"].as_str().unwrap_or(""),
             &format!(
-                "{} {}\n<span foreground=\"#7f8694\" size=\"small\">{} · {}</span>",
-                status_emoji(
-                    t["status"].as_str().unwrap_or(""),
-                    t["attempt"]["agent_state"].as_str().unwrap_or("")
-                ),
+                "{}\n<span foreground=\"#7f8694\" size=\"small\">{} · {}</span>",
                 esc(t["title"].as_str().unwrap_or("")),
                 esc(worker_name),
                 esc(t["status"].as_str().unwrap_or(""))
             ),
             2,
+            StatusMark::task(
+                t["status"].as_str().unwrap_or(""),
+                t["attempt"]["agent_state"].as_str().unwrap_or(""),
+            ),
         );
     }
     clear_list(&ui.task_list);
     {
+        let claude = std::cell::OnceCell::new();
+        let codex = std::cell::OnceCell::new();
         for w in snap["workers"].as_array().cloned().unwrap_or_default() {
-            let status = w["latest_task_status"].as_str().unwrap_or("");
             let queued_n = w["queued"].as_i64().unwrap_or(0);
             let sidecar_n = w["blocks"].as_array().map_or(0, |blocks| {
                 blocks.iter().filter(|b| b["kind"] == "sidecar").count()
@@ -2216,30 +2478,40 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
             });
             let mut badges = String::new();
             if queued_n > 0 {
-                let _ = write!(badges, " · ⏳{queued_n}");
+                let _ = write!(badges, " · {queued_n} queued");
             }
             if host != "local" {
-                let _ = write!(badges, " · 🖥 {}", esc(host));
+                let _ = write!(badges, " · @{}", esc(host));
             }
             if sidecar_n > 0 {
                 let _ = write!(badges, " · ▦{sidecar_n}");
             }
             if blocked_n > 0 {
-                let _ = write!(badges, " · 🔐{blocked_n}");
+                let _ = write!(badges, " · {blocked_n} blocked");
             }
             // The mark sits on the first line, which a long task title on
             // the second line cannot push out of view.
             let unseen = attention::worker_unseen(&w);
             let title = esc(w["title"].as_str().unwrap_or(""));
+            let icon = provider::Provider::worker(&w, snap).and_then(|provider| {
+                let cache = match provider {
+                    provider::Provider::Claude => &claude,
+                    provider::Provider::Codex => &codex,
+                };
+                cache
+                    .get_or_init(|| provider.icon())
+                    .as_ref()
+                    .map(|texture| provider.image(texture))
+            });
             let row = add_worker_row(
                 ui,
                 &w,
+                icon.as_ref(),
                 &format!(
-                    "{} {}
+                    "{}
 <span foreground=\"#7f8694\" size=\"small\">{}{badges}</span>",
-                    status_emoji(status, w["agent_state"].as_str().unwrap_or("")),
                     if unseen {
-                        format!("<b>{title}</b> <span foreground=\"#5aa8ff\">● unseen</span>")
+                        format!("<b>{title}</b> <span foreground=\"#5aa8ff\">•</span>")
                     } else {
                         title
                     },
@@ -2286,10 +2558,27 @@ fn fill_inbox(ui: &Rc<Ui>, snap: &Value) {
         format!("INBOX ({})", items.len())
     });
     for item in &items {
-        let (kind, dot) = match item["kind"].as_str() {
-            Some("permission") => ("permission", "🔐"),
-            Some("question") => ("question", "❓"),
-            _ => ("reception", "💬"),
+        if item["kind"] == "todo" {
+            let title = item["payload"]["summary"].as_str().unwrap_or("");
+            add_row(
+                &ui.inbox_list,
+                item["request_id"].as_str().unwrap_or(""),
+                &format!(
+                    "<span foreground=\"#a99bf8\" size=\"small\">TODO</span>  {}",
+                    esc(title.lines().next().unwrap_or(""))
+                ),
+                1,
+                StatusMark {
+                    name: "TODO",
+                    style: "pending",
+                },
+            );
+            continue;
+        }
+        let kind = match item["kind"].as_str() {
+            Some("permission") => "permission",
+            Some("question") => "question",
+            _ => "reception",
         };
         let waited = item["created_at"]
             .as_i64()
@@ -2303,7 +2592,7 @@ fn fill_inbox(ui: &Rc<Ui>, snap: &Value) {
             &ui.inbox_list,
             item["request_id"].as_str().unwrap_or(""),
             &format!(
-                "{dot} {}\n<span foreground=\"#7f8694\" size=\"small\"><span foreground=\"#c6cbd4\">{}</span>{waited} · {kind}</span>",
+                "{}\n<span foreground=\"#7f8694\" size=\"small\"><span foreground=\"#c6cbd4\">{}</span>{waited} · {kind}</span>",
                 // First line only: the row shows two lines, and the
                 // second one carries the owner and the waiting time.
                 esc(item["payload"]["summary"]
@@ -2313,6 +2602,10 @@ fn fill_inbox(ui: &Rc<Ui>, snap: &Value) {
                 esc(&attention::inbox_owner(snap, item)),
             ),
             2,
+            StatusMark {
+                name: kind,
+                style: "waiting",
+            },
         );
         row.add_css_class("needs-you");
     }
@@ -3872,7 +4165,18 @@ fn update_detail(ui: &Rc<Ui>) {
     let st = ui.state.borrow();
     let snap = &st.snapshot;
     // Inbox selection takes precedence in the detail pane.
-    if let Some(item) = attention::shown_request(snap, st.selected_request.as_deref()) {
+    let selected = attention::shown_request(snap, st.selected_request.as_deref());
+    let todo = selected.is_some_and(|item| item["kind"] == "todo");
+    ui.todo_done.set_visible(todo);
+    ui.answer_row.set_visible(!todo);
+    if let Some(item) = selected {
+        if todo {
+            ui.detail.set_markup(&format!(
+                "<span foreground=\"#a99bf8\" size=\"small\">TODO</span>\n{}",
+                esc(item["payload"]["summary"].as_str().unwrap_or(""))
+            ));
+            return;
+        }
         let p = &item["payload"];
         let sec = |label: &str, body: &str| {
             format!(
@@ -3937,6 +4241,7 @@ fn update_detail(ui: &Rc<Ui>) {
         });
         let default_sections = [
             "summary",
+            "result",
             "brief",
             "attempt",
             "worktree",
@@ -3944,7 +4249,6 @@ fn update_detail(ui: &Rc<Ui>) {
             "worker_log",
             "rex_session",
             "blocks",
-            "result",
             "changed_files",
             "tests",
             "open_issues",
@@ -3970,13 +4274,13 @@ fn update_detail(ui: &Rc<Ui>) {
         for section in &configured_sections {
             let part = match section.as_str() {
                 "summary" => Some(format!(
-                    "<span foreground=\"#e8e8f4\" weight=\"bold\">{}</span>\n{} <span foreground=\"#7f8694\">{} · priority {}{}</span>",
+                    "<span foreground=\"#e8e8f4\" weight=\"bold\">{}</span>\n<span foreground=\"#7f8694\">{} · priority {}{}</span>",
                     esc(t["title"].as_str().unwrap_or("")),
-                    status_emoji(
+                    StatusMark::task(
                         t["status"].as_str().unwrap_or(""),
                         attempt["agent_state"].as_str().unwrap_or("")
-                    ),
-                    esc(t["status"].as_str().unwrap_or("")),
+                    )
+                    .name,
                     t["priority"],
                     worker.map_or_else(String::new, |worker| format!(
                         " · {}",
@@ -4158,12 +4462,21 @@ fn open_settings(parent: &adw::ApplicationWindow) {
     }
     let size_spin = gtk4::SpinButton::with_range(9.0, 24.0, 1.0);
     size_spin.set_value(f64::from(st.font_size));
-    let preview = gtk4::Label::new(Some("AaBbCc 0123"));
+    let height_spin = gtk4::SpinButton::with_range(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT, 0.05);
+    height_spin.set_digits(2);
+    height_spin.set_value(st.line_height);
+    let preview = gtk4::Label::new(Some(
+        "Review the changes
+Run tests · 12 passed
+変更内容を確認する",
+    ));
+    preview.add_css_class("detail");
     preview.set_xalign(0.0);
     let apply = {
         let fonts = fonts.clone();
         let font_dropdown = font_dropdown.clone();
         let size_spin = size_spin.clone();
+        let height_spin = height_spin.clone();
         move || {
             let idx = font_dropdown.selected() as usize;
             let family = fonts
@@ -4174,6 +4487,7 @@ fn open_settings(parent: &adw::ApplicationWindow) {
             let new = update_settings(|st| {
                 st.font_family = family;
                 st.font_size = size;
+                st.line_height = (height_spin.value() * 100.0).round() / 100.0;
             });
             apply_css(&new);
         }
@@ -4186,6 +4500,7 @@ fn open_settings(parent: &adw::ApplicationWindow) {
         let apply = apply.clone();
         size_spin.connect_value_changed(move |_| apply());
     }
+    height_spin.connect_value_changed(move |_| apply());
     let grid = gtk4::Grid::new();
     grid.set_row_spacing(12);
     grid.set_column_spacing(12);
@@ -4201,7 +4516,11 @@ fn open_settings(parent: &adw::ApplicationWindow) {
     grid.attach(&font_dropdown, 1, 0, 1, 1);
     grid.attach(&size_label, 0, 1, 1, 1);
     grid.attach(&size_spin, 1, 1, 1, 1);
-    grid.attach(&preview, 0, 2, 2, 1);
+    let height_label = gtk4::Label::new(Some("Line height (×)"));
+    height_label.set_xalign(0.0);
+    grid.attach(&height_label, 0, 2, 1, 1);
+    grid.attach(&height_spin, 1, 2, 1, 1);
+    grid.attach(&preview, 0, 3, 2, 1);
     dialog.set_child(Some(&grid));
     let key = gtk4::EventControllerKey::new();
     let dialog2 = dialog.clone();

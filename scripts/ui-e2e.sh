@@ -28,7 +28,6 @@ trap cleanup EXIT
 PIDS+=($!)
 sleep 0.5
 "$BIN/ryugu-cli" chat --text "Add tests for authentication" >/dev/null
-"$BIN/ryugu-cli" chat --text "No repository is fine. It is done when the tests pass." >/dev/null
 "$BIN/ryugu-cli" enqueue --title "CSV speedup" --brief "benchmark" >/dev/null
 "$BIN/ryugu-cli" chat --text "Every day at 9, check for dependency updates" >/dev/null
 "$PWD/scripts/fake-rex.sh" new manual-remote --keep-open --json -- sh -c 'exec sh' >/dev/null

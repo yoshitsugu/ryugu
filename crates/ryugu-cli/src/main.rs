@@ -422,12 +422,20 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             }
             let home = std::env::var("HOME").unwrap_or_default();
             {
-                let (name, path) = (
-                    "claude settings",
-                    format!("{home}/.config/ryugu/claude-settings.json"),
-                );
-                let p = std::path::Path::new(&path);
-                check(name, p.exists(), &path);
+                let path = std::env::var("RYUGU_CLAUDE_SETTINGS")
+                    .unwrap_or_else(|_| format!("{home}/.config/ryugu/claude-settings.json"));
+                // Interactive workers refuse to start when this file
+                // cannot be read, because it carries the deny rules;
+                // surface that here instead of at enqueue time.
+                let parsed = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+                check("claude settings readable", parsed.is_some(), &path);
+                let deny = parsed
+                    .as_ref()
+                    .and_then(|v| v["permissions"]["deny"].as_array())
+                    .is_some_and(|rules| !rules.is_empty());
+                check("claude settings deny rules", deny, "");
             }
             for bin in ["rex", "claude"] {
                 let found = std::env::var("PATH")
@@ -457,6 +465,22 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
                         !tilde,
                         if tilde { "expand ~ to $HOME" } else { "" },
                     );
+                    let worker = d["worker_argv"].to_string();
+                    let interactive =
+                        worker.contains("claude-worker") && worker.contains("--interactive");
+                    if interactive {
+                        check(
+                            "interactive workers on rex backend",
+                            d["backend"].as_str() == Some("rex"),
+                            "claude-worker --interactive requires --backend rex",
+                        );
+                    } else if d["backend"].as_str() == Some("rex")
+                        && worker.contains("claude-worker")
+                    {
+                        println!(
+                            "INFO interactive workers off; add --interactive to the worker command to opt in"
+                        );
+                    }
                 }
                 Err(e) => check("daemon reachable", false, &e),
             }

@@ -4203,8 +4203,19 @@ fn update_terminal_tabs(ui: &Rc<Ui>) {
         match result {
             Ok(value) => {
                 let screen = value["screen"].as_str().unwrap_or_default();
-                if label.text() != screen {
-                    label.set_text(screen);
+                // An empty capture must not look like a blank terminal:
+                // show why there is nothing (closed block, capture
+                // error, non-rex backend) or that Rex returned no text.
+                let shown = if screen.is_empty() {
+                    value["note"]
+                        .as_str()
+                        .filter(|note| !note.is_empty())
+                        .unwrap_or("(no terminal output captured)")
+                } else {
+                    screen
+                };
+                if label.text() != shown {
+                    label.set_text(shown);
                 }
             }
             Err(error) => mark_request_error(&ui2, &error),

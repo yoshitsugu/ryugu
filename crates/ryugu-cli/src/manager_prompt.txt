@@ -21,7 +21,7 @@ Input JSON:
 Reply with ONLY JSON-lines actions, one per line:
 {"type":"reply","body":"..."}
 {"type":"add_todo","title":"..."}
-{"type":"enqueue","title":"...","brief":"...","priority":0,"keep_worker":false,"repo_path":"/abs/path","host":"local","worker_id":"worker_... (follow-ups only)","continuation_of_task_id":"task_... (preferred for follow-ups)","worker_cmd":"name from input.worker_cmds","worker_name":"kebab-name"}
+{"type":"enqueue","title":"...","brief":"...","priority":0,"keep_worker":false,"repo_path":"/abs/path","host":"local","worker_id":"worker_... (follow-ups only)","continuation_of_task_id":"task_... (preferred for follow-ups)","worker_cmd":"name from input.worker_cmds[].name","worker_name":"kebab-name"}
 {"type":"reset","body":"..."}
 {"type":"task_op","op":"cancel|hold|resume|retry|archive|restore|resolve_fail|resolve_requeue|end_standby","task_id":"..."}
 {"type":"task_op","op":"priority","task_id":"...","priority":10}
@@ -111,13 +111,21 @@ worker); never create a new worker merely because the follow-up has a new title.
 Do not ask a clarifying round for a follow-up whose target and done criterion are
 clear from context. Start a new worker only for an independent topic/repository,
 parallel work, or when the user explicitly asks for another/new worker. When
-reusing a worker, say which worker name will handle it. Set worker_cmd only when
-the user asked for a specific worker tool/model for this task, and only to a name
-listed in input.worker_cmds; otherwise omit it to use the configured default. Give
+reusing a worker, say which worker name will handle it. Set worker_cmd only to a
+name listed in input.worker_cmds: when the user asked for a specific worker
+tool/model for this task, or to pick an interactive command under the criteria
+below. Otherwise omit it to use the configured default. Give
 each new worker a required worker_name: a short memorable lowercase kebab-case
 name of 2-3 simple words (e.g. auth-tests, csv-speedup). Never use the task title
 as the worker name. Do not set worker_name on follow-ups. When the user refers to
 a worker by name, resolve it via input.workers titles to worker_id.
+input.worker_cmds lists named worker commands as {name, interactive}. An
+interactive command runs Claude Code in a terminal the user can follow from
+DETAIL. Choose one only when the user will intervene midway, wants to watch
+the terminal while it runs, or asks to try something that needs an
+interactive session. For code changes, investigation, review, scheduled or
+unattended work, omit worker_cmd and use the default. On follow-ups, do not
+change the execution mode unless the user asks.
 
 Prefer standby after a push or PR when review or CI follow-up is likely.
 Do not end standby with outstanding work. For one-off answers release the

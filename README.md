@@ -82,6 +82,25 @@ whether to trust a new repository; Ryugu never answers that screen and
 reports a worker that has not started after a minute. See
 [Rex integration](docs/REX-INTEGRATION.md#implemented-interactive-claude-code-workers).
 
+Interactive mode is opt-in. To let the manager choose it per task while
+print mode stays the default, name both commands in `worker_cmds`:
+
+```json
+{
+  "backend": "rex",
+  "manager_cmd": ["ryugu-cli", "claude-manager"],
+  "worker_cmd": ["ryugu-cli", "claude-worker"],
+  "worker_cmds": {
+    "claude": ["ryugu-cli", "claude-worker"],
+    "claude-interactive": ["ryugu-cli", "claude-worker", "--interactive"]
+  }
+}
+```
+
+The manager picks the interactive command only for work the user will
+intervene in midway or wants to follow in the terminal; code changes,
+investigation, review and unattended work stay on the default.
+
 ## Connect to another manager
 
 Each daemon has one manager. Add a connection profile per daemon and

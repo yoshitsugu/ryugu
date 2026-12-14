@@ -377,7 +377,7 @@ pub fn refresh(ui: &Rc<Ui>) {
             .into(),
             1 => status(row).into(),
             _ => match field(row, "outcome") {
-                "accepted" => "確認済み",
+                "accepted" => "報告確認済み",
                 "changes" => "要修正",
                 _ => "未確認",
             }
@@ -527,7 +527,8 @@ fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
             "inbox_opened" => "新着",
             "answer_received" => "受取",
             "inbox_answered" => "回答",
-            "result_checked" => "確認",
+            "result_checked" => "報告確認",
+            "diff_checked" => "差分確認",
             k => k,
         };
         label(
@@ -637,6 +638,16 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
             ("未解決", "issues"),
         ] {
             section(p, name, &row[key]);
+        }
+        if row["diff_checked_at"].is_number() {
+            label(
+                p,
+                &format!(
+                    "{} に差分を確認。開くと現在の差分と照合します。",
+                    time(&row["diff_checked_at"])
+                ),
+                "dim-label",
+            );
         }
         if let Some(worker) = items(&s["workers"]).iter().find(|worker| {
             worker["worker_id"] == row["worker_id"] && worker["latest_task_id"] == row["task_id"]
@@ -817,4 +828,72 @@ fn question(ui: &Rc<Ui>, row: &Value) {
         };
         action(ui, text, "set_reminder", args);
     }
+}
+
+// A reload replaces the entire bar. A late reply only changes the old
+// button, never the button belonging to a newer diff.
+pub fn diff_review_bar(ui: &Rc<Ui>, bar: &Panel, worker: &str, diff: &Value) {
+    if diff["truncated"] == true {
+        label(
+            bar,
+            "差分を一部省略しているため、確認を記録できません。",
+            "warning",
+        );
+        return;
+    }
+    let review = &diff["review"];
+    if !review.is_object() {
+        return;
+    }
+    let title = gtk4::Label::new(Some(field(review, "title")));
+    title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    title.set_xalign(0.);
+    title.set_hexpand(true);
+    bar.append(&title);
+    if review["matches"] == true {
+        label(bar, "表示中の差分は確認済み", "heading");
+        return;
+    }
+    if review["prior"] == true {
+        label(bar, "確認後に差分が変わりました", "warning");
+    }
+    let params = json!({
+        "space":review["space"], "task_id":review["task_id"],
+        "worker_id":worker, "expected_revision":review["expected_revision"],
+        "expected_attempt_id":diff["attempt_id"],"expected_fingerprint":diff["fingerprint"]
+    });
+    let check = gtk4::Button::with_label("表示した差分を確認済みにする");
+    check.set_tooltip_text(Some(
+        "表示した Git の差分だけを記録します。報告の評価やマージは行いません。",
+    ));
+    let weak = Rc::downgrade(ui);
+    check.connect_clicked(move |btn| {
+        let Some(ui) = weak.upgrade() else { return };
+        if params["space"] != ui.state.borrow().snapshot["space"]["space_id"] {
+            set_status(&ui, "元のスペースで差分を開き直してください。");
+            return;
+        }
+        btn.set_sensitive(false);
+        btn.set_label("差分を照合中…");
+        let btn = btn.clone();
+        let target = Rc::clone(&ui);
+        call_async(
+            &ui,
+            "check_diff",
+            params.clone(),
+            MUTATION_TIMEOUT,
+            move |result| {
+                match result {
+                    Ok(_) => btn.set_label("表示中の差分は確認済み"),
+                    Err(e) => {
+                        mark_request_error(&target, &e);
+                        btn.set_label("差分を再読み込みしてください");
+                        set_status(&target, &e.to_string());
+                    }
+                }
+                force_refresh(&target);
+            },
+        );
+    });
+    bar.append(&check);
 }

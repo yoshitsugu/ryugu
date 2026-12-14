@@ -614,7 +614,19 @@ fn worker_diff_value(daemon: &Daemon, worker_id: &str) -> Result<Value, (&'stati
     } else {
         diff
     };
+    let review = if !truncated
+        && !diff.is_empty()
+        && let Some(attempt) = context["attempt_id"].as_str()
+    {
+        daemon
+            .lock_store()
+            .diff_review(attempt, &fingerprint)
+            .map_err(store_err)?
+    } else {
+        None
+    };
     Ok(json!({
+        "review":review,
         "worktree": worktree,
         "host": host_name,
         "attempt_id": context["attempt_id"],
@@ -2309,7 +2321,8 @@ fn handle_method(
                 .add_todo(&space, title)
                 .map_err(store_err)
         }
-        "propose_plan" | "decide_plan" | "set_reminder" | "check_result" | "acknowledge_day" => {
+        "propose_plan" | "decide_plan" | "set_reminder" | "check_result" | "check_diff"
+        | "acknowledge_day" => {
             require(role, &[Role::Operator])?;
             workflow::operator(daemon, method, params)
         }

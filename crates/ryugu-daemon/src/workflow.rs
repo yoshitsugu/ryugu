@@ -91,6 +91,26 @@ pub(super) fn operator(daemon: &Daemon, method: &str, p: &Value) -> MethodResult
             .lock_store()
             .remind(&space, request()?, revision()?, number("until")?)
             .map_err(store_err),
+        "check_diff" => {
+            let worker = param_str(p, "worker_id")?;
+            let task = param_str(p, "task_id")?;
+            let attempt = param_str(p, "expected_attempt_id")?;
+            let fingerprint = param_str(p, "expected_fingerprint")?;
+            let current = super::worker_diff_value(daemon, worker)?;
+            if !current["review"].is_object()
+                || current["attempt_id"] != attempt
+                || current["fingerprint"] != fingerprint
+            {
+                return Err((
+                    "conflict",
+                    "差分または担当作業が変わりました。再読み込みしてください。".into(),
+                ));
+            }
+            daemon
+                .lock_store()
+                .check_diff(&space, task, revision()?, attempt, fingerprint)
+                .map_err(store_err)
+        }
         "check_result" => daemon
             .lock_store()
             .check_result(

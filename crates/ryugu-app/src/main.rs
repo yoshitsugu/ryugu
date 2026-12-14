@@ -3118,6 +3118,8 @@ fn add_diff_tab(ui: &Rc<Ui>, worker_id: &str, name: &str) {
     row.append(&entry);
     row.append(&send_btn);
     let page = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let review_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    page.append(&review_bar);
     page.append(&scroll);
     page.append(&row);
 
@@ -3152,6 +3154,11 @@ fn add_diff_tab(ui: &Rc<Ui>, worker_id: &str, name: &str) {
             if *diff_loading.borrow() {
                 return;
             }
+            let review_bar = review_bar.clone();
+            while let Some(child) = review_bar.first_child() {
+                review_bar.remove(&child);
+            }
+            let target_worker = worker_id.clone();
             *diff_loading.borrow_mut() = true;
             let list = list.clone();
             let lines = Rc::clone(&lines);
@@ -3177,6 +3184,7 @@ fn add_diff_tab(ui: &Rc<Ui>, worker_id: &str, name: &str) {
                             return;
                         }
                     };
+                    daily::diff_review_bar(&ui2, &review_bar, &target_worker, &v);
                     *diff_meta.borrow_mut() = Some((
                         v["attempt_id"].as_str().map(str::to_owned),
                         v["fingerprint"].as_str().map(str::to_owned),

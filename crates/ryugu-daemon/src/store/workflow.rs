@@ -19,6 +19,13 @@ CREATE TABLE IF NOT EXISTS result_checks(
     checked_at INTEGER NOT NULL,
     PRIMARY KEY(task_id, revision)
 );
+CREATE TABLE IF NOT EXISTS diff_checks(
+    attempt_id TEXT NOT NULL REFERENCES attempts(id),
+    revision INTEGER NOT NULL,
+    fingerprint TEXT NOT NULL,
+    checked_at INTEGER NOT NULL,
+    PRIMARY KEY(attempt_id, revision, fingerprint)
+);
 CREATE TABLE IF NOT EXISTS daily_cursor(
     space_id TEXT PRIMARY KEY,
     through_seq INTEGER NOT NULL
@@ -212,6 +219,65 @@ impl Store {
         Ok(json!({"ok":true}))
     }
 
+    // The working tree belongs to the worker. A follow-up can reuse it,
+    // so an old task must never acquire the new attempt's review.
+    pub fn diff_review(&self, attempt: &str, fingerprint: &str) -> StoreResult<Option<Value>> {
+        Ok(self.conn.query_row(
+            "SELECT t.id,t.revision,w.space_id,t.title,
+              EXISTS(SELECT 1 FROM diff_checks WHERE attempt_id=a.id AND revision=t.revision),
+              EXISTS(SELECT 1 FROM diff_checks WHERE attempt_id=a.id AND revision=t.revision AND fingerprint=?2)
+             FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN workers w ON w.id=t.worker_id
+             WHERE a.id=?1 AND t.status='done' AND t.result_json IS NOT NULL
+               AND a.slot_released_at IS NOT NULL
+               AND NOT EXISTS(SELECT 1 FROM tasks newer WHERE newer.worker_id=t.worker_id
+                              AND newer.enqueue_seq>t.enqueue_seq)
+               AND NOT EXISTS(SELECT 1 FROM attempts later WHERE later.task_id=t.id
+                              AND later.attempt_no>a.attempt_no)",
+            params![attempt,fingerprint],|r|Ok(json!({
+                "task_id":r.get::<_,String>(0)?,"expected_revision":r.get::<_,i64>(1)?,
+                "space":r.get::<_,String>(2)?,"title":r.get::<_,String>(3)?,
+                "prior":r.get::<_,bool>(4)?,"matches":r.get::<_,bool>(5)?
+            }))
+        ).optional()?)
+    }
+
+    pub fn check_diff(
+        &mut self,
+        space: &SpaceId,
+        task: &str,
+        revision: i64,
+        attempt: &str,
+        fingerprint: &str,
+    ) -> StoreResult<Value> {
+        let target = self
+            .diff_review(attempt, fingerprint)?
+            .ok_or_else(|| StoreError::Rejected("conflict", "attempt changed".into()))?;
+        if target["space"] != space.as_str()
+            || target["task_id"] != task
+            || target["expected_revision"] != revision
+        {
+            return rejected("conflict", "review target changed");
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::require_space(&tx, space)?;
+        if tx.execute(
+            "INSERT OR IGNORE INTO diff_checks(attempt_id,revision,fingerprint,checked_at)
+             VALUES(?1,?2,?3,?4)",
+            params![attempt, revision, fingerprint, now_secs()],
+        )? == 1
+        {
+            Self::event(
+                &tx,
+                "diff_checked",
+                &json!({"task_id":task,"attempt_id":attempt,"revision":revision}),
+            )?;
+        }
+        tx.commit()?;
+        Ok(json!({"ok":true}))
+    }
+
     pub fn check_result(
         &mut self,
         space: &SpaceId,
@@ -306,7 +372,9 @@ impl Store {
         let answers = self.recent_answers(space, 30)?;
         let mut stmt = self.conn.prepare(
             "SELECT t.id,t.title,t.revision,t.result_json,d.expected,c.outcome,t.worker_id,t.archived,t.updated_at,
-                json_extract(i.answer_json,'$.text'),COUNT(*) FILTER(WHERE c.outcome IS NULL) OVER()
+                json_extract(i.answer_json,'$.text'),COUNT(*) FILTER(WHERE c.outcome IS NULL) OVER(),
+                (SELECT MAX(dc.checked_at) FROM diff_checks dc JOIN attempts a ON a.id=dc.attempt_id
+                 WHERE a.task_id=t.id AND dc.revision=t.revision)
             FROM tasks t JOIN workers w ON w.id=t.worker_id LEFT JOIN decision_work d ON d.task_id=t.id
             LEFT JOIN inbox_items i ON i.request_id=d.request_id AND i.space_id=w.space_id
             LEFT JOIN result_checks c ON c.task_id=t.id AND c.revision=t.revision
@@ -327,6 +395,7 @@ impl Store {
                     "tests":result["tests_run"],
                     "changed":result["changed_files"],
                     "issues":result["open_issues"],
+                    "diff_checked_at":r.get::<_,Option<i64>>(11)?,
                     "choice":r.get::<_,Option<String>>(9)?,
                     "expected":r.get::<_,Option<String>>(4)?,
                     "outcome":r.get::<_,Option<String>>(5)?,
@@ -369,7 +438,7 @@ impl Store {
             LEFT JOIN inbox_items i ON i.request_id=json_extract(e.payload_json,'$.request_id')
             LEFT JOIN tasks it ON it.id=i.task_id LEFT JOIN workers w ON w.id=COALESCE(it.worker_id,t.worker_id)
             WHERE e.seq>?1 AND COALESCE(w.space_id,i.space_id)=?2
-            AND (e.event_type IN ('task_enqueued','task_done','inbox_answered','result_checked','answer_received','inbox_opened','task_cancelled')
+            AND (e.event_type IN ('task_enqueued','task_done','inbox_answered','result_checked','diff_checked','answer_received','inbox_opened','task_cancelled')
                 OR (e.event_type='worker_exited' AND json_extract(e.payload_json,'$.task_status') IN ('failed','needs_attention','cancelled')))
             ORDER BY e.seq {order} LIMIT 50");
         let mut stmt = conn.prepare(&sql)?;
@@ -459,6 +528,46 @@ mod tests {
         assert!(
             s.check_result(&space, &claim.task_id, rev, "changes")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn diff_check_is_separate_from_a_report_and_bound_to_its_version() {
+        let mut s = Store::open_in_memory().unwrap();
+        let space = SpaceId::default_space();
+        let r = s.plan(&space, "diff", &example()).unwrap();
+        s.decide(&space, r["request_id"].as_str().unwrap(), 1, Some(0))
+            .unwrap();
+        let claim = s.claim_next().unwrap().unwrap();
+        let aid = &claim.attempt_id;
+        let task = &claim.task_id;
+        s.report_result(aid, &claim.capability, &json!({"summary":"new export"}))
+            .unwrap();
+        assert!(s.diff_review(aid, "a").unwrap().is_none());
+        s.worker_exited(aid, 0).unwrap();
+        let rev = s.diff_review(aid, "a").unwrap().unwrap()["expected_revision"]
+            .as_i64()
+            .unwrap();
+        assert!(s.check_diff(&space, task, rev + 1, aid, "a").is_err());
+        assert!(s.check_diff(&space, "another", rev, aid, "a").is_err());
+        for _ in 0..2 {
+            s.check_diff(&space, task, rev, aid, "a").unwrap();
+        }
+        assert_eq!(s.diff_review(aid, "a").unwrap().unwrap()["matches"], true);
+        let changed = s.diff_review(aid, "b").unwrap().unwrap();
+        assert_eq!(changed["prior"], true);
+        assert_eq!(changed["matches"], false);
+        let view = s.workflow_snapshot(&space).unwrap();
+        assert_eq!(view["unchecked"], 1);
+        assert!(view["reviews"][0]["diff_checked_at"].is_number());
+        assert_eq!(
+            view["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["kind"] == "diff_checked")
+                .count(),
+            1
         );
     }
 

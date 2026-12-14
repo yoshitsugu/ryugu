@@ -2693,9 +2693,32 @@ impl Store {
             standby_task_sql!("t"),
             ")"
         ))?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        // Standby processes hold no slot, so without a cap they would
+        // accumulate until each task's 24-hour archive. Keep at most
+        // the worker limit of them, newest first; older standby blocks
+        // close like finished ones. Their sessions stay resumable.
+        let cap = self.worker_limit().get() as usize;
+        let mut stmt = self.conn.prepare(concat!(
+            "SELECT b.id, b.handle FROM worker_blocks b
+             JOIN attempts a ON a.id=b.attempt_id
+             JOIN tasks t ON t.id=a.task_id
+             WHERE b.kind='agent' AND b.state='open' AND b.handle LIKE 'rex:%'
+               AND a.interactive=1 AND a.slot_released_at IS NOT NULL AND t.status='done'
+               AND a.exit_reason='reported_and_stopped' AND ",
+            standby_task_sql!("t"),
+            " ORDER BY a.slot_released_at ASC, b.id ASC"
+        ))?;
+        let standby = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if standby.len() > cap {
+            let excess = standby.len() - cap;
+            rows.extend(standby.into_iter().take(excess));
+        }
         Ok(rows)
     }
 
@@ -4110,7 +4133,17 @@ impl Store {
                     CASE WHEN live.id IS NULL THEN latest.worker_cmd_json ELSE live.worker_cmd_json END,
                     live.id, ",
             standby_task_sql!("latest"),
-            " AND live.id IS NULL,
+            // An interactive standby whose block is already closed (by
+            // hand, or by the standby cap) is not waiting at a prompt;
+            // do not claim it is. Process-mode standby has no block and
+            // keeps its meaning: kept for follow-up.
+            " AND live.id IS NULL
+              AND NOT EXISTS (SELECT 1 FROM attempts ia
+                   WHERE ia.task_id=latest.id AND ia.interactive=1
+                     AND ia.exit_reason='reported_and_stopped'
+                     AND NOT EXISTS (SELECT 1 FROM worker_blocks ib
+                          WHERE ib.attempt_id=ia.id AND ib.kind='agent'
+                            AND ib.state='open')),
                     live.title, live.status
              FROM workers w
              LEFT JOIN tasks latest ON latest.id=(SELECT t.id FROM tasks t WHERE t.worker_id=w.id
@@ -7019,6 +7052,57 @@ mod tests {
         );
         s.end_standby(&c.task_id).unwrap();
         assert_eq!(s.finished_interactive_blocks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn standby_processes_are_capped_at_the_worker_limit_oldest_first() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.set_worker_limit(WorkerLimitSetting::Manual(WorkerLimit::new(1).unwrap()))
+            .unwrap();
+        let first = standby(&mut s);
+        // The second standby needs its own block handle and a later
+        // release time so "oldest" is unambiguous.
+        let second = kept_interactive_claim(&mut s);
+        s.conn
+            .execute(
+                "UPDATE worker_blocks SET handle='rex:v2::73:62:k' WHERE attempt_id=?1",
+                [&second.attempt_id],
+            )
+            .unwrap();
+        s.report_result(
+            &second.attempt_id,
+            &second.capability,
+            &json!({"summary": "ok"}),
+        )
+        .unwrap();
+        assert!(
+            s.worker_stopped(&second.attempt_id, &second.capability, false)
+                .unwrap()
+        );
+        s.conn
+            .execute(
+                "UPDATE attempts SET slot_released_at=slot_released_at+10 WHERE id=?1",
+                [&second.attempt_id],
+            )
+            .unwrap();
+        let closing = s.finished_interactive_blocks().unwrap();
+        assert_eq!(closing.len(), 1, "one standby over the cap closes");
+        assert_eq!(closing[0].1, "rex:v2::73:61:k", "the oldest closes first");
+        // Once its block is closed, the first worker no longer claims
+        // to wait at a prompt; the second still does.
+        s.mark_block_closed(&closing[0].0).unwrap();
+        let workers = s.list_workers(&d()).unwrap();
+        let by_task = |task: &str| {
+            workers
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|w| w["latest_task_id"] == task)
+                .unwrap()["standby"]
+                .clone()
+        };
+        assert_eq!(by_task(&first.task_id), false);
+        assert_eq!(by_task(&second.task_id), true);
     }
 
     #[test]

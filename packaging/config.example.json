@@ -4,7 +4,8 @@
     "/home/you/src"
   ],
   "worker_cmds": {
-    "claude": ["ryugu-cli", "claude-worker"]
+    "claude": ["ryugu-cli", "claude-worker"],
+    "claude-interactive": ["ryugu-cli", "claude-worker", "--interactive"]
   },
   "sidecar_cmds": {
     "tests": ["cargo", "test"],

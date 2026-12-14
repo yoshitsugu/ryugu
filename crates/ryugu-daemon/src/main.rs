@@ -2756,7 +2756,16 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                 .filter(|item| item["kind"] != "todo").collect::<Vec<_>>(),
             "allowed_roots": daemon.cfg.allowed_roots.iter().map(|r| r.to_string_lossy().into_owned()).collect::<Vec<_>>(),
             "hosts": daemon.cfg.rex_hosts.iter().filter(|h| h.name != "local").map(|h| json!({"name": h.name, "allowed_roots": h.allowed_roots})).collect::<Vec<_>>(),
-            "worker_cmds": daemon.cfg.worker_cmds.keys().collect::<Vec<_>>(),
+            // Name plus whether it runs Claude Code interactively, so
+            // the manager can pick per task without relying on how the
+            // operator happened to name the entry. The argv itself
+            // stays out of the manager input.
+            "worker_cmds": daemon.cfg.worker_cmds.iter()
+                .map(|(name, argv)| json!({
+                    "name": name,
+                    "interactive": is_interactive_claude(argv),
+                }))
+                .collect::<Vec<_>>(),
             "sidecar_presets": daemon.cfg.sidecar_cmds,
             "archived_tasks": snap["archived_tasks"].as_array().into_iter().flatten().map(|t| json!({
                 "task_id": t["task_id"], "title": t["title"], "status": t["status"],

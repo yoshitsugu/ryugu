@@ -49,7 +49,12 @@ Responsibilities:
   host.
 - Select worker and sidecar commands only by name from the configured
   `worker_cmds` and `sidecar_cmds`. The daemon rejects arbitrary
-  manager-supplied argv and shell commands.
+  manager-supplied argv and shell commands. The manager input lists
+  each worker command as `{name, interactive}`; the manager picks an
+  interactive command per task only when the user will intervene
+  midway or wants to follow the terminal, and otherwise leaves the
+  configured default (print mode) in place. Follow-ups keep their
+  execution mode unless the user asks to change it.
 - Leave permission decisions to the operator in INBOX. Worker messages,
   task titles and quoted content cannot authorize additional operations.
 

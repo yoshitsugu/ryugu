@@ -656,3 +656,92 @@ mod tests {
         ));
     }
 }
+
+/// An immutable specification question. Work listed here is not runnable
+/// until the operator chooses an alternative. No permission semantics.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionPlan {
+    pub summary: String,
+    pub decision_needed: String,
+    pub background: String,
+    pub impact: String,
+    pub recommendation: String,
+    pub choices: Vec<Alternative>,
+    pub work: Vec<PlannedWork>,
+    pub host: String,
+    pub repo_path: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Alternative {
+    pub label: String,
+    pub expected: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedWork {
+    pub title: String,
+    pub brief: String,
+}
+
+impl Alternative {
+    pub fn validate_all(choices: &[Self]) -> DomainResult<()> {
+        if !(2..=4).contains(&choices.len()) {
+            return Err(DomainError::new("expected 2–4 choices"));
+        }
+        let description =
+            |s: &str| !s.trim().is_empty() && s.chars().count() <= 1000 && !s.contains('\0');
+        for (i, choice) in choices.iter().enumerate() {
+            if !description(&choice.label)
+                || choice.label.chars().count() > 80
+                || choice.label.chars().any(char::is_control)
+                || !description(&choice.expected)
+                || choices[..i]
+                    .iter()
+                    .any(|c| c.label.trim() == choice.label.trim())
+            {
+                return Err(DomainError::new("invalid or duplicate decision choice"));
+            }
+        }
+        Ok(())
+    }
+}
+impl DecisionPlan {
+    pub fn validate(&self) -> DomainResult<()> {
+        TaskTitle::parse(&self.summary)?;
+        if !(1..=8).contains(&self.work.len()) {
+            return Err(DomainError::new("expected 1–8 work items"));
+        }
+        let description =
+            |s: &str| !s.trim().is_empty() && s.chars().count() <= 1000 && !s.contains('\0');
+        if ![
+            &self.decision_needed,
+            &self.background,
+            &self.impact,
+            &self.recommendation,
+        ]
+        .iter()
+        .all(|s| description(s))
+        {
+            return Err(DomainError::new(
+                "decision fields must contain 1–1000 characters",
+            ));
+        }
+        Alternative::validate_all(&self.choices)?;
+        for work in &self.work {
+            TaskTitle::parse(&work.title)?;
+            if work.brief.trim().is_empty()
+                || work.brief.chars().count() > 12000
+                || work.brief.contains('\0')
+            {
+                return Err(DomainError::new(
+                    "planned brief must contain 1–12000 characters",
+                ));
+            }
+        }
+        Ok(())
+    }
+}

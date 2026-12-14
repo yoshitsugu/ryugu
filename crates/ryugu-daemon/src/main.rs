@@ -10,6 +10,7 @@
 
 mod rex_events;
 mod store;
+mod workflow;
 
 use rex_adapter::{BlockSpec, ProcessBackend, RexBackend, SpawnSpec, WorkerBackend};
 use serde::Deserialize;
@@ -1668,6 +1669,10 @@ fn handle_method(
             let space = param_space(daemon, params)?;
             let store = daemon.lock_store();
             let mut snap = store.snapshot(&space).map_err(store_err)?;
+            snap["workflow_supported"] = json!(true);
+            if params["workflow"] == true {
+                snap["workflow"] = store.workflow_snapshot(&space).map_err(store_err)?;
+            }
             if let Some(workers) = snap["workers"].as_array_mut() {
                 for worker in workers {
                     if worker["provider"].is_null() && worker["latest_task_id"].is_string() {
@@ -2304,6 +2309,21 @@ fn handle_method(
                 .add_todo(&space, title)
                 .map_err(store_err)
         }
+        "propose_plan" | "decide_plan" | "set_reminder" | "check_result" | "acknowledge_day" => {
+            require(role, &[Role::Operator])?;
+            workflow::operator(daemon, method, params)
+        }
+        "answer_received" => {
+            require(role, &[Role::Worker])?;
+            daemon
+                .lock_store()
+                .received(
+                    param_str(params, "request_id")?,
+                    param_str(params, "attempt_id")?,
+                    worker_token,
+                )
+                .map_err(store_err)
+        }
         "answer_inbox" => {
             require(role, &[Role::Operator])?;
             let request_id = param_str(params, "request_id")?;
@@ -2318,8 +2338,17 @@ fn handle_method(
             if answer.is_null() {
                 return Err(("invalid_argument", "params.answer required".into()));
             }
-            daemon
-                .lock_store()
+            let space = params
+                .get("space")
+                .map(|_| param_space(daemon, params))
+                .transpose()?;
+            let mut store = daemon.lock_store();
+            if let Some(space) = space {
+                store
+                    .require_request_space(&space, request_id)
+                    .map_err(store_err)?;
+            }
+            store
                 .answer_inbox(request_id, revision, &answer, "operator")
                 .map_err(store_err)
         }
@@ -2749,6 +2778,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
             "messages": store
                 .reception_history_until(space, turn.message_id, 50)
                 .map_err(|e| e.to_string())?,
+            "recent_decisions":store.recent_answers(space,5).map_err(|e|e.to_string())?,
             "schedules": snap["schedules"],
             "workers": workers,
             "detail_config": snap["detail_config"],
@@ -2838,6 +2868,25 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                     body,
                     Some(&json!({"reset": true})),
                 );
+            }
+            Some("decision") => {
+                let result = workflow::propose(
+                    daemon,
+                    space,
+                    &action_key,
+                    &turn.placement_host,
+                    &action["plan"],
+                );
+                let message = match result {
+                    Ok(_) => {
+                        "判断を「今日」に追加しました。回答後に作業をキューに入れます。".to_owned()
+                    }
+                    Err((_, e)) => format!("Could not plan work: {e}"),
+                };
+                let _ =
+                    daemon
+                        .lock_store()
+                        .add_reception_message(space, "reception", &message, None);
             }
             Some("enqueue") => {
                 let title = action["title"].as_str().unwrap_or("Untitled task");

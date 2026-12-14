@@ -9,6 +9,7 @@
 //! - External side effects are recorded in `operations` before they
 //!   happen (outbox). Unknown outcomes are kept, never retried blindly.
 
+mod workflow;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -674,7 +675,7 @@ const SPACE_SELECT: &str = concat!(
            (SELECT COUNT(*) FROM inbox_items i
               LEFT JOIN tasks t ON t.id=i.task_id
               LEFT JOIN workers w ON w.id=t.worker_id
-            WHERE i.status='open' AND i.kind!='todo'
+            WHERE i.status='open' AND i.kind!='todo' AND (i.remind_at IS NULL OR i.remind_at<=unixepoch())
               AND COALESCE(w.space_id, i.space_id)=s.id)
          + (SELECT COUNT(*) FROM tasks t LEFT JOIN workers w ON w.id=t.worker_id
             WHERE t.archived=0 AND t.status='needs_attention'
@@ -769,9 +770,13 @@ impl Store {
 
     fn initialize(conn: Connection, auto_limit: AutoLimitBasis) -> StoreResult<Self> {
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(workflow::SCHEMA)?;
         // Replaced by inbox_open_dedupe_scoped (see migrate_spaces).
         conn.execute_batch("DROP INDEX IF EXISTS inbox_open_dedupe;")?;
         for migration in [
+            "ALTER TABLE inbox_items ADD COLUMN remind_at INTEGER",
+            "ALTER TABLE inbox_items ADD COLUMN received_at INTEGER",
+            "ALTER TABLE inbox_items ADD COLUMN resumed_at INTEGER",
             "ALTER TABLE tasks ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE tasks ADD COLUMN worker_id TEXT",
             "ALTER TABLE tasks ADD COLUMN worker_cmd_json TEXT",
@@ -1726,6 +1731,21 @@ impl Store {
         space: Option<&SpaceId>,
         keep_worker: bool,
     ) -> StoreResult<Value> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::enqueue_in(&tx, req, worker_cmd, space, keep_worker)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn enqueue_in(
+        tx: &rusqlite::Transaction<'_>,
+        req: EnqueueRequest,
+        worker_cmd: Option<&[String]>,
+        space: Option<&SpaceId>,
+        keep_worker: bool,
+    ) -> StoreResult<Value> {
         let EnqueueRequest {
             title,
             brief,
@@ -1740,9 +1760,6 @@ impl Store {
         let brief = brief.as_str().to_owned();
         let priority = priority.get();
         let origin_request_id = origin_request_id.map(|id| id.as_str().to_owned());
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(key) = &idempotency_key {
             type Existing = (String, Option<String>, Option<String>, Option<String>);
             let existing: Option<Existing> = tx
@@ -1824,11 +1841,11 @@ impl Store {
                 unreachable!("existing and continuation assignments resolved above");
             };
             let worker_space = space.cloned().unwrap_or_else(SpaceId::default_space);
-            Self::require_space(&tx, &worker_space)?;
+            Self::require_space(tx, &worker_space)?;
             let wid = new_id("worker");
             let session = new_uuid();
             let base_name = normalized_worker_name(requested_name.as_deref(), &title, &wid);
-            let name = unique_worker_name(&tx, &base_name, &wid)?;
+            let name = unique_worker_name(tx, &base_name, &wid)?;
             tx.execute(
                 "INSERT INTO workers(id,title,repo_path,claude_session_id,host,rex_session_label,
                                      space_id,created_at,updated_at)
@@ -1866,11 +1883,11 @@ impl Store {
             ],
         )?;
         Self::event(
-            &tx,
+            tx,
             "task_enqueued",
             &json!({"task_id": id, "title": title, "priority": priority}),
         )?;
-        tx.commit()?;
+
         Ok(json!({
             "task_id": id,
             "worker_id": worker_id,
@@ -2275,10 +2292,17 @@ impl Store {
         ) {
             return rejected("invalid_argument", "bad agent_state");
         }
-        self.conn.execute(
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "UPDATE attempts SET agent_state=?2 WHERE id=?1",
             params![attempt_id, agent_state],
         )?;
+        if agent_state == "busy" {
+            tx.execute("UPDATE inbox_items SET resumed_at=?2 WHERE attempt_id=?1 AND received_at IS NOT NULL AND resumed_at IS NULL",params![attempt_id,now_secs()])?;
+        }
+        tx.commit()?;
         Ok(json!({"ok": true}))
     }
 
@@ -2307,6 +2331,16 @@ impl Store {
     ) -> StoreResult<Value> {
         if !matches!(kind, "permission" | "question" | "reception_question") {
             return rejected("invalid_argument", "bad kind");
+        }
+        if let Some(choices) = payload.get("choices") {
+            if kind == "permission" {
+                return rejected("invalid_argument", "permissions use allow and deny");
+            }
+            let choices: Vec<ryugu_core::Alternative> = serde_json::from_value(choices.clone())
+                .map_err(|_| {
+                    StoreError::Rejected("invalid_argument", "invalid question choices".into())
+                })?;
+            ryugu_core::Alternative::validate_all(&choices)?;
         }
         // Structured-card contract (HARNESS.md): these fields are
         // required so a human can decide without extra context.
@@ -2393,8 +2427,13 @@ impl Store {
             let existing: Option<String> = tx
                 .query_row(
                     "SELECT request_id FROM inbox_items WHERE dedupe_key=?1 AND status='open'
-                     AND attempt_id IS ?2 AND space_id IS ?3",
-                    params![key, attempt_id, item_space.as_ref().map(SpaceId::as_str)],
+                     AND attempt_id IS ?2 AND space_id IS ?3 AND kind=?4",
+                    params![
+                        key,
+                        attempt_id,
+                        item_space.as_ref().map(SpaceId::as_str),
+                        kind
+                    ],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -2852,6 +2891,12 @@ impl Store {
         let Some((status, revision, attempt_id, kind)) = row else {
             return rejected("not_found", "unknown request_id");
         };
+        if kind == "decision" {
+            return rejected(
+                "invalid_argument",
+                "review all work and choose via decide_plan",
+            );
+        }
         if (kind == "todo") != (answer == &json!({"done": true})) {
             return rejected("invalid_argument", "Mark done applies only to TODOs");
         }
@@ -2883,8 +2928,15 @@ impl Store {
         )?;
         if let Some(a) = attempt_id {
             tx.execute(
-                "UPDATE attempts SET agent_state='busy' WHERE id=?1 AND slot_released_at IS NULL",
-                [a],
+                "UPDATE attempts SET agent_state=?2 WHERE id=?1 AND slot_released_at IS NULL",
+                params![
+                    a,
+                    if kind == "question" {
+                        "unknown"
+                    } else {
+                        "busy"
+                    }
+                ],
             )?;
         }
         Self::event(
@@ -4798,7 +4850,7 @@ impl Store {
 
         let mut stmt = self.conn.prepare(
             "SELECT i.request_id, i.task_id, i.attempt_id, i.kind, i.payload_json, i.revision,
-                    i.created_at
+                    i.created_at, CASE WHEN i.remind_at>unixepoch() THEN i.remind_at END
              FROM inbox_items i
              LEFT JOIN tasks t ON t.id = i.task_id
              LEFT JOIN workers w ON w.id = t.worker_id
@@ -4816,6 +4868,7 @@ impl Store {
                     "payload": serde_json::from_str::<Value>(&r.get::<_, String>(4)?)
                         .unwrap_or(Value::Null),
                     "revision": r.get::<_, i64>(5)?,
+                    "remind_at":r.get::<_, Option<i64>>(7)?,
                     "created_at": r.get::<_, i64>(6)?,
                 }))
             })?
@@ -4863,7 +4916,7 @@ impl Store {
              LEFT JOIN tasks t ON t.id = i.task_id
              LEFT JOIN workers w ON w.id = t.worker_id
              JOIN spaces s ON s.id = COALESCE(w.space_id, i.space_id) AND s.archived = 0
-             WHERE i.status = 'open' AND i.kind != 'todo'
+             WHERE i.status = 'open' AND i.kind != 'todo' AND (i.remind_at IS NULL OR i.remind_at<=unixepoch())
              ORDER BY i.created_at ASC, i.rowid ASC",
         )?;
         let requests = stmt
@@ -5054,6 +5107,120 @@ mod tests {
         enqueue(&mut s, "t");
         s.set_paused(true).unwrap();
         assert!(s.claim_next().unwrap().is_none());
+    }
+
+    #[test]
+    fn receipt_requires_the_right_attempt_and_progress_after_delivery() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "question");
+        enqueue(&mut s, "another");
+        s.set_worker_limit(WorkerLimitSetting::Manual(WorkerLimit::new(2).unwrap()))
+            .unwrap();
+        let claim = s.claim_next().unwrap().unwrap();
+        let other = s.claim_next().unwrap().unwrap();
+        let card = json!({"summary":"format","decision_needed":"choose","background":"export","impact":"files","recommendation":"csv",
+            "choices":[{"label":"csv","expected":"table"},{"label":"json","expected":"object"}]});
+        let request = s
+            .ask_human(
+                Some(&claim.attempt_id),
+                Some(&claim.capability),
+                "question",
+                &card,
+                None,
+            )
+            .unwrap();
+        let id = request["request_id"].as_str().unwrap();
+        assert!(
+            s.received(id, &claim.attempt_id, &claim.capability)
+                .is_err()
+        );
+        s.answer_inbox(id, 1, &json!({"text":"csv"}), "operator")
+            .unwrap();
+        let answer = |s: &Store| s.recent_answers(&d(), 1).unwrap()[0].clone();
+        assert!(answer(&s)["received_at"].is_null());
+        assert!(
+            s.received(id, &other.attempt_id, &other.capability)
+                .is_err()
+        );
+        s.progress(&claim.attempt_id, &claim.capability, "busy")
+            .unwrap();
+        for _ in 0..2 {
+            s.received(id, &claim.attempt_id, &claim.capability)
+                .unwrap();
+        }
+        assert!(answer(&s)["received_at"].is_number());
+        assert!(answer(&s)["resumed_at"].is_null());
+        s.progress(&claim.attempt_id, &claim.capability, "busy")
+            .unwrap();
+        assert!(answer(&s)["resumed_at"].is_number());
+        s.report_result(
+            &claim.attempt_id,
+            &claim.capability,
+            &json!({"summary":"exported"}),
+        )
+        .unwrap();
+        assert_eq!(answer(&s)["completed"], true);
+    }
+
+    #[test]
+    fn reminders_and_daily_cursor_are_scoped_and_do_not_hide_permissions() {
+        let mut s = Store::open_in_memory().unwrap();
+        let other = space(&mut s, "other");
+        let card = json!({"summary":"format","decision_needed":"choose","background":"export","impact":"files","recommendation":"csv"});
+        let req = s
+            .ask_human_in(Some(&other), None, None, "reception_question", &card, None)
+            .unwrap();
+        let id = req["request_id"].as_str().unwrap();
+        let seq = s.workflow_snapshot(&other).unwrap()["changes"][0]["seq"]
+            .as_i64()
+            .unwrap();
+        assert!(s.acknowledge_day(&d(), seq).is_err());
+        assert!(s.remind(&d(), id, 1, now_secs() + 60).is_err());
+        s.remind(&other, id, 1, now_secs() + 60).unwrap();
+        assert_eq!(s.attention().unwrap()["requests"], json!([]));
+        let permission = s
+            .ask_human_in(Some(&other), None, None, "permission", &card, None)
+            .unwrap();
+        assert!(
+            s.remind(
+                &other,
+                permission["request_id"].as_str().unwrap(),
+                1,
+                now_secs() + 60
+            )
+            .is_err()
+        );
+        s.acknowledge_day(&other, seq).unwrap();
+        assert_eq!(
+            s.workflow_snapshot(&other).unwrap()["changes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            s.attention().unwrap()["requests"].as_array().unwrap().len(),
+            1
+        );
+        s.conn
+            .execute(
+                "UPDATE inbox_items SET remind_at=unixepoch()-1 WHERE request_id=?1",
+                [id],
+            )
+            .unwrap();
+        assert_eq!(
+            s.attention().unwrap()["requests"].as_array().unwrap().len(),
+            2
+        );
+        s.remind(&other, id, 2, now_secs() + 60).unwrap();
+        s.answer_inbox(id, 3, &json!({"text":"csv"}), "operator")
+            .unwrap();
+        assert_eq!(s.recent_answers(&d(), 5).unwrap(), Vec::<Value>::new());
+        assert_eq!(s.recent_answers(&other, 5).unwrap().len(), 1);
+        assert_eq!(
+            s.attention().unwrap()["requests"].as_array().unwrap().len(),
+            1
+        );
     }
 
     #[test]

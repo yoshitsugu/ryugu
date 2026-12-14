@@ -649,7 +649,15 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             permission_hook();
             Ok(())
         }
-        "claude-worker" => claude_worker(),
+        "claude-worker" => claude_worker(opts.contains_key("interactive")),
+        "stop-hook" => {
+            stop_hook();
+            Ok(())
+        }
+        "session-start-hook" => {
+            session_start_hook();
+            Ok(())
+        }
         "claude-manager" => claude_manager(),
         "ask-human" => {
             let payload = json!({
@@ -1456,27 +1464,182 @@ fn exec_claude(args: &[String]) -> Result<(), String> {
     Err(format!("cannot exec claude: {err}"))
 }
 
-fn claude_worker() -> Result<(), String> {
+/// Claude Code `Stop` / `StopFailure` hook of an interactive worker. It
+/// prints nothing, so it never asks Claude Code to continue, and only logs
+/// failures. A stop that cannot be read or delivered keeps the slot, which
+/// is the safe side.
+fn stop_hook() {
+    use std::io::Read as _;
+    let mut input = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut input) {
+        hook_log(&format!("stop hook input unreadable: {e}"));
+        return;
+    }
+    let data = match serde_json::from_str::<Value>(&input) {
+        Ok(data) => data,
+        Err(e) => {
+            hook_log(&format!("stop hook input is not JSON: {e}"));
+            return;
+        }
+    };
+    // A turn that ends to wait for its own background work is not idle.
+    let waiting_background = data["background_tasks"]
+        .as_array()
+        .is_some_and(|tasks| !tasks.is_empty());
+    if let Err(e) = worker(
+        "worker_stopped",
+        json!({"waiting_background": waiting_background}),
+    ) {
+        hook_log(&format!("worker_stopped failed: {e}"));
+    }
+}
+
+/// Claude Code `SessionStart` hook of an interactive worker. The session
+/// now exists, so later attempts resume it instead of creating it again.
+fn session_start_hook() {
+    use std::io::Read as _;
+    let _ = std::io::stdin().read_to_string(&mut String::new());
+    if let Ok(session) = std::env::var("RYUGU_CLAUDE_SESSION_ID")
+        && !session.is_empty()
+    {
+        let marker = claude_session_marker(&session);
+        if let Some(parent) = marker.parent() {
+            create_private_dir(parent);
+        }
+        if let Err(e) = std::fs::write(&marker, "") {
+            hook_log(&format!(
+                "session marker {} not written: {e}",
+                marker.display()
+            ));
+        }
+    }
+    if let Err(e) = worker("session_started", json!({})) {
+        hook_log(&format!("session_started failed: {e}"));
+    }
+}
+
+fn claude_session_marker(session: &str) -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    PathBuf::from(home)
+        .join(".local/state/ryugu/claude-sessions")
+        .join(format!("{session}.seen"))
+}
+
+/// The worker's Claude Code settings plus the hooks that tell Ryugu when an
+/// interactive session has started and when a turn has ended. The settings
+/// carry deny rules, so an unreadable file is an error, never skipped.
+fn interactive_settings(path: &str) -> Result<Value, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read Claude Code settings {path:?}: {e}"))?;
+    let mut settings = serde_json::from_str::<Value>(&raw)
+        .map_err(|e| format!("cannot parse Claude Code settings {path}: {e}"))?;
+    let cli = std::env::current_exe()
+        .map_err(|e| format!("cannot locate ryugu-cli: {e}"))?
+        .to_string_lossy()
+        .into_owned();
+    let quoted = format!("'{}'", cli.replace('\'', "'\\''"));
+    let Some(root) = settings.as_object_mut() else {
+        return Err(format!("Claude Code settings {path} is not a JSON object"));
+    };
+    let Some(hooks) = root
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+    else {
+        return Err(format!(
+            "hooks in Claude Code settings {path} is not an object"
+        ));
+    };
+    for (event, command) in [
+        ("Stop", "stop-hook"),
+        ("StopFailure", "stop-hook"),
+        ("SessionStart", "session-start-hook"),
+    ] {
+        let entry =
+            json!({"hooks": [{"type": "command", "command": format!("{quoted} {command}")}]});
+        let Some(list) = hooks
+            .entry(event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+        else {
+            return Err(format!(
+                "hooks.{event} in Claude Code settings {path} is not a list"
+            ));
+        };
+        list.push(entry);
+    }
+    Ok(settings)
+}
+
+/// Writes the interactive settings beside the attempt's brief, readable
+/// only by the user: settings may hold secrets that must not appear in the
+/// process arguments.
+fn write_interactive_settings(settings: &Value, brief_path: &str) -> Result<String, String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = std::path::Path::new(brief_path)
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or("RYUGU_BRIEF_PATH is not set; cannot place the interactive settings")?;
+    let path = dir.join("claude-settings.json");
+    // The copy carries whatever the original settings hold, so the worker
+    // may not read or change it either.
+    let mut settings = settings.clone();
+    let shown = path.to_string_lossy().into_owned();
+    let Some(deny) = settings
+        .as_object_mut()
+        .map(|root| root.entry("permissions").or_insert_with(|| json!({})))
+        .and_then(Value::as_object_mut)
+        .map(|permissions| permissions.entry("deny").or_insert_with(|| json!([])))
+        .and_then(Value::as_array_mut)
+    else {
+        return Err("permissions.deny in the Claude Code settings is not a list".into());
+    };
+    deny.push(json!(format!("Read({shown})")));
+    deny.push(json!(format!("Edit({shown})")));
+    let _ = std::fs::remove_file(&path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    file.write_all(settings.to_string().as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+fn claude_worker(interactive: bool) -> Result<(), String> {
     let brief_path = std::env::var("RYUGU_BRIEF_PATH").unwrap_or_default();
     let brief = std::fs::read_to_string(&brief_path).unwrap_or_default();
     let title = std::env::var("RYUGU_TASK_TITLE").unwrap_or_default();
     let home = std::env::var("HOME").unwrap_or_default();
-    let settings = std::env::var("RYUGU_CLAUDE_SETTINGS")
+    let mut settings = std::env::var("RYUGU_CLAUDE_SETTINGS")
         .unwrap_or_else(|_| format!("{home}/.config/ryugu/claude-settings.json"));
-    let mut args = vec!["-p".to_string()];
+    if interactive {
+        settings = write_interactive_settings(&interactive_settings(&settings)?, &brief_path)?;
+    }
+    let mut args = if interactive {
+        Vec::new()
+    } else {
+        vec!["-p".to_string()]
+    };
     if let Ok(session) = std::env::var("RYUGU_CLAUDE_SESSION_ID")
         && !session.is_empty()
     {
-        let marker = std::path::PathBuf::from(&home)
-            .join(".local/state/ryugu/claude-sessions")
-            .join(format!("{session}.seen"));
+        let marker = claude_session_marker(&session);
         if marker.exists() {
             args.push("--resume".into());
         } else {
-            if let Some(parent) = marker.parent() {
-                create_private_dir(parent);
+            // An interactive session may stop on Claude Code's trust or
+            // login screen before it exists, so its SessionStart hook
+            // writes the marker instead.
+            if !interactive {
+                if let Some(parent) = marker.parent() {
+                    create_private_dir(parent);
+                }
+                let _ = std::fs::write(&marker, "");
             }
-            let _ = std::fs::write(&marker, "");
             args.push("--session-id".into());
         }
         args.push(session);
@@ -1519,6 +1682,57 @@ fn manager_prompt(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interactive_settings_keep_the_deny_rules_and_add_lifecycle_hooks() {
+        let dir = std::env::temp_dir().join(format!("ryugu-cli-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"permissions":{"deny":["Read(~/.config/ryugu/**)"]},
+                "hooks":{"Stop":[{"hooks":[{"type":"command","command":"mine"}]}]}}"#,
+        )
+        .unwrap();
+        let merged = interactive_settings(&path.to_string_lossy()).unwrap();
+        assert_eq!(merged["permissions"]["deny"][0], "Read(~/.config/ryugu/**)");
+        let stop = merged["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop[0]["hooks"][0]["command"], "mine");
+        assert!(
+            stop[1]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with("' stop-hook")
+        );
+        let failure = &merged["hooks"]["StopFailure"][0]["hooks"][0]["command"];
+        assert!(failure.as_str().unwrap().ends_with("' stop-hook"));
+        let start = &merged["hooks"]["SessionStart"][0]["hooks"][0]["command"];
+        assert!(start.as_str().unwrap().ends_with("' session-start-hook"));
+
+        let brief = dir.join("attempt").join("brief.md");
+        std::fs::create_dir_all(brief.parent().unwrap()).unwrap();
+        let written = write_interactive_settings(&merged, &brief.to_string_lossy()).unwrap();
+        let written = std::path::Path::new(&written);
+        assert_eq!(written.parent(), brief.parent());
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(written).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let reread: Value =
+            serde_json::from_str(&std::fs::read_to_string(written).unwrap()).unwrap();
+        assert_eq!(reread["hooks"], merged["hooks"]);
+        let deny = reread["permissions"]["deny"].as_array().unwrap();
+        assert_eq!(deny[0], "Read(~/.config/ryugu/**)");
+        assert!(deny.contains(&json!(format!("Read({})", written.display()))));
+        assert!(deny.contains(&json!(format!("Edit({})", written.display()))));
+        assert!(write_interactive_settings(&merged, "").is_err());
+
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(interactive_settings(&path.to_string_lossy()).is_err());
+        assert!(interactive_settings(&dir.join("missing.json").to_string_lossy()).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn hook_decision_passes_a_comment_as_the_deny_message() {

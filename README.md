@@ -74,6 +74,14 @@ for Inbox permission prompts. Install it manually for a source build.
 The manager sends conversation and task context to Claude. Workers may
 send file contents, so review permissions before granting access.
 
+With the Rex backend (`"backend": "rex"`), a worker can instead run Claude
+Code interactively in its Rex block, so its terminal can be followed from
+DETAIL: `"worker_cmd": ["ryugu-cli", "claude-worker", "--interactive"]`.
+Approvals and results still go through Ryugu. Claude Code may first ask
+whether to trust a new repository; Ryugu never answers that screen and
+reports a worker that has not started after a minute. See
+[Rex integration](docs/REX-INTEGRATION.md#implemented-interactive-claude-code-workers).
+
 ## Connect to another manager
 
 Each daemon has one manager. Add a connection profile per daemon and

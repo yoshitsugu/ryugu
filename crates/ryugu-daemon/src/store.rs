@@ -788,6 +788,8 @@ impl Store {
             "ALTER TABLE manager_alerts ADD COLUMN alert_key TEXT",
             "ALTER TABLE schedules ADD COLUMN idempotency_key TEXT",
             "ALTER TABLE manager_turns ADD COLUMN placement_host TEXT NOT NULL DEFAULT 'local'",
+            "ALTER TABLE attempts ADD COLUMN interactive INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE attempts ADD COLUMN session_started_at INTEGER",
         ] {
             let _ = conn.execute(migration, []);
         }
@@ -2153,6 +2155,22 @@ impl Store {
     /// Observed worker exit. A task that never reported a result is
     /// failed, never silently done.
     pub fn worker_exited(&mut self, attempt_id: &str, exit_code: i32) -> StoreResult<()> {
+        self.end_attempt(
+            attempt_id,
+            &format!("exit_code={exit_code}"),
+            Some(exit_code),
+        )
+        .map(|_| ())
+    }
+
+    /// Releases the slot of an attempt that has ended, at most once.
+    /// Returns whether this call released it.
+    fn end_attempt(
+        &mut self,
+        attempt_id: &str,
+        exit_reason: &str,
+        exit_code: Option<i32>,
+    ) -> StoreResult<bool> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2161,10 +2179,10 @@ impl Store {
             "UPDATE attempts SET state='exited', agent_state='exited', slot_released_at=?2, ended_at=?2,
                     exit_reason=?3
              WHERE id=?1 AND slot_released_at IS NULL",
-            params![attempt_id, now, format!("exit_code={exit_code}")],
+            params![attempt_id, now, exit_reason],
         )?;
         if changed == 0 {
-            return Ok(()); // already finalized
+            return Ok(false); // already finalized
         }
         // Expire still-open inbox items for this attempt.
         tx.execute(
@@ -2196,10 +2214,10 @@ impl Store {
             &tx,
             "worker_exited",
             &json!({"attempt_id": attempt_id, "task_id": task_id, "exit_code": exit_code,
-                   "task_status": next.unwrap_or(&status)}),
+                   "exit_reason": exit_reason, "task_status": next.unwrap_or(&status)}),
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn running_attempts(&self) -> StoreResult<Vec<(String, String)>> {
@@ -2537,6 +2555,210 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(json!({"ok": true, "task_id": task_id}))
+    }
+
+    /// Marks an attempt as an interactive Claude Code session, whose
+    /// process stays at its prompt after reporting. Its slot is then
+    /// released by [`Store::worker_stopped`] rather than by process exit.
+    pub fn mark_attempt_interactive(&mut self, attempt_id: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE attempts SET interactive=1 WHERE id=?1 AND slot_released_at IS NULL",
+            [attempt_id],
+        )?;
+        Ok(())
+    }
+
+    /// Only an interactive `claude-worker` installs the hook that calls
+    /// this, so it also marks the attempt interactive when the daemon could
+    /// not tell from the worker command (a wrapper script, for example).
+    /// `may_be_interactive` is false when the backend cannot run an
+    /// interactive session; the attempt then keeps ending by process exit.
+    pub fn session_started(
+        &mut self,
+        attempt_id: &str,
+        capability: &str,
+        may_be_interactive: bool,
+    ) -> StoreResult<Value> {
+        self.verify_capability(attempt_id, capability)?;
+        self.conn.execute(
+            "UPDATE attempts SET interactive=MAX(interactive, ?3),
+                    session_started_at=COALESCE(session_started_at, ?2), agent_state='busy'
+             WHERE id=?1",
+            params![attempt_id, now_secs(), may_be_interactive],
+        )?;
+        Ok(json!({"ok": true}))
+    }
+
+    /// Claude Code's `Stop` / `StopFailure` hook for an interactive attempt.
+    /// The capability is bound to the attempt and dies with its slot, so a
+    /// stop from an older attempt can never release a newer one. A stop
+    /// before the result report belongs to an earlier turn and releases
+    /// nothing; `waiting_background` is a turn that ended to wait for its
+    /// own background work. Returns the backend handle to close once the
+    /// slot is released.
+    pub fn worker_stopped(
+        &mut self,
+        attempt_id: &str,
+        capability: &str,
+        waiting_background: bool,
+    ) -> StoreResult<Option<String>> {
+        let task_id = self.verify_capability(attempt_id, capability)?;
+        let (interactive, status, handle): (bool, String, Option<String>) = self.conn.query_row(
+            "SELECT a.interactive, t.status, a.backend_handle
+             FROM attempts a JOIN tasks t ON t.id=a.task_id WHERE a.id=?1",
+            [attempt_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if !interactive {
+            return Ok(None);
+        }
+        if status == "done" {
+            // Before the spawn is confirmed there is no block to close, and
+            // confirming it would bring the attempt back; the stop is then
+            // left to the unfinished-attempt warning.
+            let Some(handle) = handle else {
+                return Ok(None);
+            };
+            let released = self.end_attempt(attempt_id, "reported_and_stopped", None)?;
+            return Ok(released.then_some(handle));
+        }
+        if waiting_background {
+            return Ok(None);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE attempts SET agent_state='waiting_question' WHERE id=?1",
+            [attempt_id],
+        )?;
+        if Self::alert_worker_once(
+            &tx,
+            &format!("stopped-unreported:{attempt_id}"),
+            &task_id,
+            "stopped without reporting a result. Check its terminal in DETAIL.",
+        )? {
+            Self::event(
+                &tx,
+                "worker_stopped_unreported",
+                &json!({"attempt_id": attempt_id, "task_id": task_id}),
+            )?;
+        }
+        tx.commit()?;
+        Ok(None)
+    }
+
+    /// Interactive attempts whose Claude Code session has not started
+    /// `grace_secs` after their claim. Claude Code then waits on a screen of its
+    /// own, such as folder trust or login, which Ryugu never answers.
+    pub fn alert_unstarted_interactive(&mut self, now: i64, grace_secs: i64) -> StoreResult<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows: Vec<(String, String)> = tx
+            .prepare(
+                "SELECT id, task_id FROM attempts
+                 WHERE interactive=1 AND state='running' AND slot_released_at IS NULL
+                   AND session_started_at IS NULL AND started_at <= ?1",
+            )?
+            .query_map([now - grace_secs], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (attempt_id, task_id) in rows {
+            if Self::alert_worker_once(
+                &tx,
+                &format!("unstarted:{attempt_id}"),
+                &task_id,
+                "has not started Claude Code. Its terminal may be waiting on a trust or login screen, or its hooks may be disabled; check it in DETAIL.",
+            )? {
+                tx.execute(
+                    "UPDATE attempts SET agent_state='waiting_question' WHERE id=?1",
+                    [&attempt_id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Interactive attempts whose task was last updated (by the result
+    /// report) at least `after_secs` ago but still hold their slot: the hook that ends them never came
+    /// (Claude Code interrupted, hooks disabled, daemon unreachable).
+    /// Only reported; releasing still needs evidence that the turn ended.
+    pub fn alert_unfinished_interactive(&mut self, now: i64, after_secs: i64) -> StoreResult<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows: Vec<(String, String)> = tx
+            .prepare(
+                "SELECT a.id, t.id FROM attempts a JOIN tasks t ON t.id=a.task_id
+                 WHERE a.interactive=1 AND a.slot_released_at IS NULL
+                   AND t.status='done' AND t.updated_at <= ?1",
+            )?
+            .query_map([now - after_secs], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (attempt_id, task_id) in rows {
+            Self::alert_worker_once(
+                &tx,
+                &format!("unfinished:{attempt_id}"),
+                &task_id,
+                "reported its result but Claude Code has not finished its turn, so it still holds a worker slot. Check its terminal in DETAIL, or close its block in Rex.",
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// An agent block that ended by hand (closed in a Rex client, or found
+    /// gone on reconciliation). An interactive Claude Code session waits at
+    /// its prompt instead of exiting, so this ends its attempt like an exit.
+    /// The attempt ends before the block is marked closed, so a failure in
+    /// between leaves the block open for the next event to retry. An
+    /// attempt left unknown by a restart is resolved by
+    /// [`Store::auto_resolve_unknown_from_rex`] instead.
+    fn agent_block_gone(&mut self, block_id: &str, attempt_id: Option<&str>) -> StoreResult<()> {
+        if let Some(attempt_id) = attempt_id {
+            let interactive: bool = self
+                .conn
+                .query_row(
+                    "SELECT interactive AND state<>'unknown' FROM attempts WHERE id=?1",
+                    [attempt_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if interactive {
+                self.end_attempt(attempt_id, "agent_block_closed", None)?;
+            }
+        }
+        self.mark_block_closed(block_id)
+    }
+
+    /// Posts `⚠️ "<task>" <detail>` to the worker's space once per `key`.
+    fn alert_worker_once(
+        tx: &rusqlite::Transaction,
+        key: &str,
+        task_id: &str,
+        detail: &str,
+    ) -> StoreResult<bool> {
+        if tx.execute(
+            "INSERT OR IGNORE INTO manager_alerts(task_id, alert_key, created_at) VALUES (?1, ?1, ?2)",
+            params![key, now_secs()],
+        )? == 0
+        {
+            return Ok(false);
+        }
+        let (title, space): (String, String) = tx.query_row(
+            "SELECT t.title, COALESCE(w.space_id, 'space_default') FROM tasks t
+             LEFT JOIN workers w ON w.id=t.worker_id WHERE t.id=?1",
+            [task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        tx.execute(
+            "INSERT INTO reception_messages (role, body, meta_json, created_at, space_id)
+             VALUES ('reception', ?1, NULL, ?2, ?3)",
+            params![format!("⚠️ \"{title}\" {detail}"), now_secs(), space],
+        )?;
+        Ok(true)
     }
 
     // ---- operator-facing --------------------------------------------
@@ -3739,6 +3961,59 @@ impl Store {
         }
     }
 
+    /// Open agent blocks of the worker's earlier interactive attempts. Their
+    /// Claude Code may still sit at its prompt on the worker's session.
+    pub fn open_interactive_agent_blocks(
+        &self,
+        worker_id: &str,
+    ) -> StoreResult<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT b.id, b.handle FROM worker_blocks b JOIN attempts a ON a.id=b.attempt_id
+             WHERE b.worker_id=?1 AND b.kind='agent' AND b.state='open' AND a.interactive=1",
+        )?;
+        let rows = stmt
+            .query_map([worker_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Reports a finished interactive attempt whose block could not be
+    /// closed: its Claude Code may still be waiting at its prompt.
+    pub fn alert_agent_block_left_open(&mut self, handle: &str, error: &str) -> StoreResult<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let task_id: Option<String> = tx
+            .query_row(
+                "SELECT a.task_id FROM worker_blocks b JOIN attempts a ON a.id=b.attempt_id
+                 WHERE b.handle=?1 AND b.kind='agent'",
+                [handle],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(task_id) = task_id {
+            Self::alert_worker_once(
+                &tx,
+                &format!("left-open:{handle}"),
+                &task_id,
+                &format!(
+                    "finished, but its Claude Code block could not be closed ({error}). Close it in Rex."
+                ),
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn mark_agent_block_closed_by_handle(&mut self, handle: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE worker_blocks SET state='closed', updated_at=?2
+             WHERE handle=?1 AND kind='agent' AND state='open'",
+            params![handle, now_secs()],
+        )?;
+        Ok(())
+    }
+
     pub fn mark_block_closed(&mut self, block_id: &str) -> StoreResult<()> {
         self.conn.execute(
             "UPDATE worker_blocks SET state='closed', updated_at=?2 WHERE id=?1",
@@ -3983,20 +4258,25 @@ impl Store {
         Ok(())
     }
 
+    /// `existing` is the block list Rex returned at `listed_at`; blocks
+    /// recorded since then cannot be in it and are left alone.
     pub fn reconcile_worker_blocks(
         &mut self,
         worker_id: &str,
         existing: &[(Option<String>, Option<String>)],
+        listed_at: i64,
     ) -> StoreResult<()> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, rex_block_id, label FROM worker_blocks
-             WHERE worker_id=?1 AND state='open'",
+            "SELECT id, rex_block_id, label, attempt_id FROM worker_blocks
+             WHERE worker_id=?1 AND state='open' AND created_at < ?2",
         )?;
-        let rows: Vec<(String, Option<String>, String)> = stmt
-            .query_map([worker_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        let rows: Vec<(String, Option<String>, String, Option<String>)> = stmt
+            .query_map(params![worker_id, listed_at], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
             .collect::<Result<_, _>>()?;
         drop(stmt);
-        for (block_id, rex_block_id, label) in rows {
+        for (block_id, rex_block_id, label, attempt_id) in rows {
             let present = existing.iter().any(|(id, existing_label)| {
                 (rex_block_id.is_some() && id == &rex_block_id)
                     || existing_label.as_deref() == Some(label.as_str())
@@ -4013,7 +4293,7 @@ impl Store {
                     )?;
                 }
             } else {
-                self.mark_block_closed(&block_id)?;
+                self.agent_block_gone(&block_id, attempt_id.as_deref())?;
             }
         }
         Ok(())
@@ -4212,10 +4492,10 @@ impl Store {
         label: Option<&str>,
         session_id: Option<&str>,
     ) -> StoreResult<()> {
-        if let Some((block_id, _, _, _)) =
+        if let Some((block_id, _, attempt_id, _)) =
             self.find_block_for_rex_event(rex_block_id, label, session_id)?
         {
-            self.mark_block_closed(&block_id)?;
+            self.agent_block_gone(&block_id, attempt_id.as_deref())?;
         }
         Ok(())
     }
@@ -6582,5 +6862,347 @@ mod tests {
         assert_eq!(gib(16_165_856), Some(16));
         assert_eq!(gib(16 * 1024 * 1024), Some(16));
         assert_eq!(mem_total_gib("MemFree: 1 kB\n"), None);
+    }
+
+    fn interactive_claim(s: &mut Store, title: &str) -> Claim {
+        enqueue(s, title);
+        let c = s.claim_next().unwrap().unwrap();
+        s.mark_attempt_interactive(&c.attempt_id).unwrap();
+        let handle = format!("rex:v2::73:61:{}", c.attempt_id);
+        s.confirm_spawn(&c.operation_id, &c.attempt_id, &handle, None, None)
+            .unwrap();
+        c
+    }
+
+    fn warnings(s: &Store) -> Vec<String> {
+        s.reception_history(&d(), 50)
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["body"].as_str().map(str::to_owned))
+            .filter(|b| b.starts_with("⚠️"))
+            .collect()
+    }
+
+    #[test]
+    fn interactive_slot_is_released_once_by_the_stop_after_the_report() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.set_worker_limit(WorkerLimitSetting::Manual(WorkerLimit::new(1).unwrap()))
+            .unwrap();
+        let c = interactive_claim(&mut s, "first");
+        let other = enqueue(&mut s, "second");
+        assert_eq!(
+            s.worker_stopped(&c.attempt_id, &c.capability, false)
+                .unwrap(),
+            None
+        );
+        assert_eq!(s.reserved_slots().unwrap(), 1);
+        s.report_result(&c.attempt_id, &c.capability, &json!({"summary": "ok"}))
+            .unwrap();
+        assert_eq!(
+            s.reserved_slots().unwrap(),
+            1,
+            "a report alone keeps the slot"
+        );
+        let handle = s
+            .worker_stopped(&c.attempt_id, &c.capability, false)
+            .unwrap();
+        assert_eq!(handle, Some(format!("rex:v2::73:61:{}", c.attempt_id)));
+        assert_eq!(s.reserved_slots().unwrap(), 0);
+        assert!(
+            s.worker_stopped(&c.attempt_id, &c.capability, false)
+                .is_err(),
+            "a duplicate stop must not act on a released attempt"
+        );
+        s.worker_exited(&c.attempt_id, 129).unwrap();
+        let snap = s.snapshot(&d()).unwrap();
+        let first = snap["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["task_id"] == c.task_id)
+            .unwrap();
+        assert_eq!(first["status"], "done");
+        let next = s.claim_next().unwrap().unwrap();
+        assert_eq!(next.task_id, other);
+    }
+
+    #[test]
+    fn interactive_stop_without_a_report_keeps_the_slot_and_warns_once() {
+        let mut s = Store::open_in_memory().unwrap();
+        let c = interactive_claim(&mut s, "quiet");
+        s.worker_stopped(&c.attempt_id, &c.capability, false)
+            .unwrap();
+        s.worker_stopped(&c.attempt_id, &c.capability, false)
+            .unwrap();
+        assert_eq!(s.reserved_slots().unwrap(), 1);
+        assert_eq!(warnings(&s).len(), 1);
+        assert!(warnings(&s)[0].contains("without reporting"));
+        let snap = s.snapshot(&d()).unwrap();
+        assert_eq!(snap["tasks"][0]["status"], "active");
+    }
+
+    #[test]
+    fn stop_hook_of_a_print_mode_worker_changes_nothing() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "print");
+        let c = s.claim_next().unwrap().unwrap();
+        s.report_result(&c.attempt_id, &c.capability, &json!({"summary": "ok"}))
+            .unwrap();
+        assert_eq!(
+            s.worker_stopped(&c.attempt_id, &c.capability, false)
+                .unwrap(),
+            None
+        );
+        assert_eq!(s.reserved_slots().unwrap(), 1);
+        assert_eq!(warnings(&s), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_stop_with_another_attempts_capability_is_rejected() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = interactive_claim(&mut s, "a");
+        let b = interactive_claim(&mut s, "b");
+        s.report_result(&b.attempt_id, &b.capability, &json!({"summary": "ok"}))
+            .unwrap();
+        assert!(
+            s.worker_stopped(&b.attempt_id, &a.capability, false)
+                .is_err()
+        );
+        assert_eq!(s.reserved_slots().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_stop_that_waits_for_background_work_is_not_a_silent_stop() {
+        let mut s = Store::open_in_memory().unwrap();
+        let c = interactive_claim(&mut s, "tests in background");
+        s.worker_stopped(&c.attempt_id, &c.capability, true)
+            .unwrap();
+        assert_eq!(warnings(&s), Vec::<String>::new());
+        s.worker_stopped(&c.attempt_id, &c.capability, false)
+            .unwrap();
+        assert_eq!(warnings(&s).len(), 1);
+        s.report_result(&c.attempt_id, &c.capability, &json!({"summary": "ok"}))
+            .unwrap();
+        assert!(
+            s.worker_stopped(&c.attempt_id, &c.capability, true)
+                .unwrap()
+                .is_some(),
+            "a reported turn ends the attempt even with background work"
+        );
+        assert_eq!(s.reserved_slots().unwrap(), 0);
+    }
+
+    #[test]
+    fn session_start_marks_an_attempt_the_daemon_did_not_recognise() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "wrapped");
+        let c = s.claim_next().unwrap().unwrap();
+        s.confirm_spawn(
+            &c.operation_id,
+            &c.attempt_id,
+            "rex:v2::73:61:x",
+            None,
+            None,
+        )
+        .unwrap();
+        s.session_started(&c.attempt_id, &c.capability, true)
+            .unwrap();
+        s.report_result(&c.attempt_id, &c.capability, &json!({"summary": "ok"}))
+            .unwrap();
+        assert!(
+            s.worker_stopped(&c.attempt_id, &c.capability, false)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(s.reserved_slots().unwrap(), 0);
+    }
+
+    #[test]
+    fn reported_but_unfinished_interactive_attempt_is_reported_once() {
+        let mut s = Store::open_in_memory().unwrap();
+        let c = interactive_claim(&mut s, "interrupted");
+        enqueue(&mut s, "print");
+        let print = s.claim_next().unwrap().unwrap();
+        for claim in [&c, &print] {
+            s.report_result(
+                &claim.attempt_id,
+                &claim.capability,
+                &json!({"summary": "ok"}),
+            )
+            .unwrap();
+        }
+        let now = now_secs();
+        s.alert_unfinished_interactive(now, 600).unwrap();
+        assert_eq!(warnings(&s), Vec::<String>::new());
+        s.alert_unfinished_interactive(now + 601, 600).unwrap();
+        s.alert_unfinished_interactive(now + 1200, 600).unwrap();
+        let w = warnings(&s);
+        assert_eq!(w.len(), 1, "only the interactive attempt: {w:?}");
+        assert!(w[0].contains("\"interrupted\"") && w[0].contains("still holds"));
+        assert_eq!(s.reserved_slots().unwrap(), 2, "a warning releases nothing");
+    }
+
+    #[test]
+    fn a_stop_before_the_spawn_is_confirmed_releases_nothing() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "early");
+        let c = s.claim_next().unwrap().unwrap();
+        s.mark_attempt_interactive(&c.attempt_id).unwrap();
+        s.report_result(&c.attempt_id, &c.capability, &json!({"summary": "ok"}))
+            .unwrap();
+        assert_eq!(
+            s.worker_stopped(&c.attempt_id, &c.capability, false)
+                .unwrap(),
+            None
+        );
+        assert_eq!(s.reserved_slots().unwrap(), 1);
+    }
+
+    #[test]
+    fn session_start_on_a_backend_without_interactive_sessions_marks_nothing() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "process backend");
+        let c = s.claim_next().unwrap().unwrap();
+        s.confirm_spawn(&c.operation_id, &c.attempt_id, "123", None, None)
+            .unwrap();
+        s.session_started(&c.attempt_id, &c.capability, false)
+            .unwrap();
+        s.report_result(&c.attempt_id, &c.capability, &json!({"summary": "ok"}))
+            .unwrap();
+        assert_eq!(
+            s.worker_stopped(&c.attempt_id, &c.capability, false)
+                .unwrap(),
+            None
+        );
+        assert_eq!(s.reserved_slots().unwrap(), 1);
+    }
+
+    #[test]
+    fn reconciling_leaves_blocks_newer_than_the_listing_and_unknown_attempts() {
+        let mut s = Store::open_in_memory().unwrap();
+        let fresh = interactive_claim(&mut s, "fresh");
+        let unknown = interactive_claim(&mut s, "unknown");
+        s.conn
+            .execute(
+                "UPDATE attempts SET state='unknown' WHERE id=?1",
+                [&unknown.attempt_id],
+            )
+            .unwrap();
+        let worker = |s: &Store, task: &str| -> String {
+            s.conn
+                .query_row("SELECT worker_id FROM tasks WHERE id=?1", [task], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        let fresh_worker = worker(&s, &fresh.task_id);
+        s.reconcile_worker_blocks(&fresh_worker, &[], now_secs() - 5)
+            .unwrap();
+        assert_eq!(
+            s.open_interactive_agent_blocks(&fresh_worker)
+                .unwrap()
+                .len(),
+            1
+        );
+        let unknown_worker = worker(&s, &unknown.task_id);
+        s.reconcile_worker_blocks(&unknown_worker, &[], now_secs() + 1)
+            .unwrap();
+        assert_eq!(
+            s.open_interactive_agent_blocks(&unknown_worker)
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(s.reserved_slots().unwrap(), 2, "neither attempt ends");
+    }
+
+    #[test]
+    fn reconciling_a_vanished_interactive_block_ends_its_attempt() {
+        let mut s = Store::open_in_memory().unwrap();
+        let c = interactive_claim(&mut s, "vanished");
+        let worker: String = s
+            .conn
+            .query_row(
+                "SELECT worker_id FROM tasks WHERE id=?1",
+                [&c.task_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(s.open_interactive_agent_blocks(&worker).unwrap().len(), 1);
+        s.reconcile_worker_blocks(&worker, &[], now_secs() + 1)
+            .unwrap();
+        assert_eq!(s.reserved_slots().unwrap(), 0);
+        assert_eq!(s.open_interactive_agent_blocks(&worker).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn unstarted_interactive_session_is_reported_once() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.set_worker_limit(WorkerLimitSetting::Manual(WorkerLimit::new(3).unwrap()))
+            .unwrap();
+        enqueue(&mut s, "print mode");
+        let print = s.claim_next().unwrap().unwrap();
+        s.confirm_spawn(&print.operation_id, &print.attempt_id, "123", None, None)
+            .unwrap();
+        let waiting = interactive_claim(&mut s, "waiting");
+        let started = interactive_claim(&mut s, "started");
+        s.session_started(&started.attempt_id, &started.capability, true)
+            .unwrap();
+        let now = now_secs();
+        s.alert_unstarted_interactive(now, 60).unwrap();
+        assert_eq!(
+            warnings(&s),
+            Vec::<String>::new(),
+            "within the grace period"
+        );
+        s.alert_unstarted_interactive(now + 61, 60).unwrap();
+        s.alert_unstarted_interactive(now + 120, 60).unwrap();
+        let w = warnings(&s);
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("\"waiting\"") && w[0].contains("trust or login"));
+        let state: String = s
+            .conn
+            .query_row(
+                "SELECT agent_state FROM attempts WHERE id=?1",
+                [&waiting.attempt_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "waiting_question");
+    }
+
+    #[test]
+    fn closing_an_interactive_block_by_hand_ends_its_attempt() {
+        let mut s = Store::open_in_memory().unwrap();
+        let reported = interactive_claim(&mut s, "reported");
+        let silent = interactive_claim(&mut s, "silent");
+        s.report_result(
+            &reported.attempt_id,
+            &reported.capability,
+            &json!({"summary": "ok"}),
+        )
+        .unwrap();
+        for c in [&reported, &silent] {
+            let tail: String = c
+                .attempt_id
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .collect();
+            let label = format!("agent-{}", &tail[tail.len() - 10..]);
+            s.rex_block_closed(None, Some(&label), None).unwrap();
+        }
+        assert_eq!(s.reserved_slots().unwrap(), 0);
+        let snap = s.snapshot(&d()).unwrap();
+        let status = |id: &str| {
+            snap["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["task_id"] == id)
+                .unwrap()["status"]
+                .clone()
+        };
+        assert_eq!(status(&reported.task_id), "done");
+        assert_eq!(status(&silent.task_id), "failed");
     }
 }

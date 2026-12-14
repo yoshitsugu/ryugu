@@ -111,6 +111,12 @@ impl Daemon {
     }
 }
 
+/// `ryugu-cli claude-worker --interactive`: Claude Code stays at its
+/// prompt in a Rex block instead of running once with `-p`.
+fn is_interactive_claude(argv: &[String]) -> bool {
+    worker_provider(argv) == "claude" && argv.iter().any(|arg| arg == "--interactive")
+}
+
 // Only expose a display hint for command overrides, never their arguments.
 fn worker_provider(argv: &[String]) -> &'static str {
     let executable = argv
@@ -1081,6 +1087,13 @@ fn parse_args() -> Result<Config, String> {
         worker_limit: h.worker_limit,
         allowed_roots: h.allowed_roots,
     }));
+    check_interactive_backend(
+        &backend_kind,
+        std::iter::once(&worker_argv)
+            .chain(file_cfg.worker_cmds.values())
+            .chain(rex_hosts.iter().filter_map(|h| h.worker_cmd.as_ref()))
+            .map(Vec::as_slice),
+    )?;
     Ok(Config {
         state_dir,
         socket_path,
@@ -1094,6 +1107,20 @@ fn parse_args() -> Result<Config, String> {
         worker_cmds: file_cfg.worker_cmds,
         sidecar_cmds: file_cfg.sidecar_cmds,
     })
+}
+
+/// Refuses at start-up a configuration that could only fail each
+/// interactive attempt later.
+fn check_interactive_backend<'a>(
+    backend_kind: &str,
+    mut argvs: impl Iterator<Item = &'a [String]>,
+) -> Result<(), String> {
+    if backend_kind != "rex" && argvs.any(is_interactive_claude) {
+        return Err(format!(
+            "interactive Claude Code workers (claude-worker --interactive) require the rex backend, not {backend_kind}"
+        ));
+    }
+    Ok(())
 }
 
 /// The ssh destination is passed as a single argv item, so the only
@@ -2370,6 +2397,27 @@ fn handle_method(
                 .report_result(attempt_id, worker_token, &result)
                 .map_err(store_err)
         }
+        "session_started" => {
+            require(role, &[Role::Worker])?;
+            let attempt_id = param_str(params, "attempt_id")?;
+            daemon
+                .lock_store()
+                .session_started(attempt_id, worker_token, daemon.cfg.backend_kind == "rex")
+                .map_err(store_err)
+        }
+        "worker_stopped" => {
+            require(role, &[Role::Worker])?;
+            let attempt_id = param_str(params, "attempt_id")?;
+            let waiting_background = params["waiting_background"] == true;
+            let handle = daemon
+                .lock_store()
+                .worker_stopped(attempt_id, worker_token, waiting_background)
+                .map_err(store_err)?;
+            if let Some(handle) = handle {
+                close_agent_block(daemon, &handle);
+            }
+            Ok(json!({"ok": true}))
+        }
         "progress" => {
             require(role, &[Role::Worker])?;
             let attempt_id = param_str(params, "attempt_id")?;
@@ -3172,6 +3220,65 @@ fn parse_worker_limit(raw: &Value) -> Option<WorkerLimitSetting> {
 
 // ---- scheduler & monitor ---------------------------------------------
 
+/// Claude Code normally runs its `SessionStart` hook within seconds;
+/// longer means it is waiting on a screen of its own.
+const INTERACTIVE_START_GRACE_SECS: i64 = 60;
+/// A reported turn normally ends within seconds of `report-result`.
+const INTERACTIVE_FINISH_GRACE_SECS: i64 = 600;
+
+/// Ends a finished interactive attempt: closes only its agent block, never
+/// the worker session or its sidecars. The slot is released first, so a
+/// failed close cannot hold it; the block is then reported and closed again
+/// before the worker's next attempt.
+fn close_agent_block(daemon: &Daemon, handle: &str) {
+    let result = daemon.backend.finish_block(handle);
+    let mut store = daemon.lock_store();
+    let recorded = match result {
+        Ok(()) => store.mark_agent_block_closed_by_handle(handle),
+        Err(e) => store.alert_agent_block_left_open(handle, &e),
+    };
+    if let Err(e) = recorded {
+        eprintln!("ryugu-daemon: recording finished agent block failed: {e}");
+    }
+}
+
+/// Runs before every spawn on the Rex backend. An earlier interactive
+/// attempt's block may still hold Claude Code at its prompt, and the next
+/// attempt resumes the same Claude session, so those blocks are closed
+/// first whatever the next worker command is. An interactive attempt is
+/// then recorded; it never falls back to running the request another way.
+fn prepare_interactive(daemon: &Daemon, claim: &Claim, argv: &[String]) -> Result<(), String> {
+    check_interactive_backend(&daemon.cfg.backend_kind, std::iter::once(argv))?;
+    if daemon.cfg.backend_kind != "rex" {
+        return Ok(());
+    }
+    let interactive = is_interactive_claude(argv);
+    let leftover = {
+        let store = daemon.lock_store();
+        if interactive {
+            store.stale_agent_blocks(&claim.worker_id, 0)
+        } else {
+            store.open_interactive_agent_blocks(&claim.worker_id)
+        }
+        .map_err(|e| e.to_string())?
+    };
+    // Only Rex block handles: a legacy handle names a whole session.
+    for (block_id, handle) in leftover.into_iter().filter(|(_, h)| h.starts_with("rex:")) {
+        daemon
+            .backend
+            .finish_block(&handle)
+            .map_err(|e| format!("cannot close the previous Claude Code block: {e}"))?;
+        let _ = daemon.lock_store().mark_block_closed(&block_id);
+    }
+    if interactive {
+        daemon
+            .lock_store()
+            .mark_attempt_interactive(&claim.attempt_id)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn scheduler_loop(daemon: &Daemon) {
     loop {
         {
@@ -3180,6 +3287,13 @@ fn scheduler_loop(daemon: &Daemon) {
                 eprintln!("ryugu-daemon: automatic archive failed: {e}");
             }
             let _ = store.manager_alerts();
+            let now = store::now_secs();
+            if let Err(e) = store.alert_unstarted_interactive(now, INTERACTIVE_START_GRACE_SECS) {
+                eprintln!("ryugu-daemon: interactive start check failed: {e}");
+            }
+            if let Err(e) = store.alert_unfinished_interactive(now, INTERACTIVE_FINISH_GRACE_SECS) {
+                eprintln!("ryugu-daemon: interactive finish check failed: {e}");
+            }
             if let Err(e) = store.fire_due_schedules(store::now_secs()) {
                 eprintln!("ryugu-daemon: schedule fire failed: {e}");
             }
@@ -3370,13 +3484,16 @@ fn reconcile_rex_sessions(daemon: &Daemon, server: Option<&str>) {
                 found.and_then(|(id, _)| id.as_deref()),
             );
         }
+        let listed_at = store::now_secs();
         if found.is_some()
             && let Some(label) = label
             && let Ok(raw_blocks) = daemon.backend.list_blocks(server, label)
+            // An unreadable list must not count as "every block is gone".
+            && serde_json::from_str::<Value>(&raw_blocks).is_ok()
         {
             let blocks = parse_rex_items(&raw_blocks);
             let mut store = daemon.lock_store();
-            let _ = store.reconcile_worker_blocks(worker_id, &blocks);
+            let _ = store.reconcile_worker_blocks(worker_id, &blocks, listed_at);
         }
     }
 }
@@ -3496,11 +3613,13 @@ fn prepare_and_spawn(daemon: &Daemon, claim: &Claim) -> Result<rex_adapter::Spaw
     let log_dir = daemon.cfg.state_dir.join("logs");
     std::fs::create_dir_all(&log_dir).map_err(|e| e.to_string())?;
     let log_path = log_dir.join(format!("{}.log", claim.attempt_id));
+    let argv = claim
+        .worker_cmd
+        .clone()
+        .unwrap_or_else(|| daemon.cfg.worker_argv.clone());
+    prepare_interactive(daemon, claim, &argv)?;
     let spec = SpawnSpec {
-        argv: claim
-            .worker_cmd
-            .clone()
-            .unwrap_or_else(|| daemon.cfg.worker_argv.clone()),
+        argv,
         cwd: cwd.to_string_lossy().into_owned(),
         env: vec![
             (
@@ -3735,6 +3854,8 @@ fn prepare_remote_and_spawn(
         .clone()
         .or_else(|| host.worker_cmd.clone())
         .unwrap_or_else(|| daemon.cfg.worker_argv.clone());
+    // Judged on the configured command: the host's `cli` may be any name.
+    prepare_interactive(daemon, claim, &argv)?;
     if let Some(first) = argv.first_mut()
         && first.ends_with("ryugu-cli")
     {
@@ -3834,6 +3955,23 @@ mod tests {
             manager_enqueue_host(&json!({"continuation_of_task_id": "task_1"}), "build"),
             None
         );
+    }
+
+    #[test]
+    fn interactive_claude_workers_need_the_rex_backend() {
+        let argv = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let interactive = argv(&["/usr/bin/ryugu-cli", "claude-worker", "--interactive"]);
+        let print = argv(&["ryugu-cli", "claude-worker"]);
+        let codex = argv(&["ryugu-cli", "codex-worker", "--interactive"]);
+        assert!(is_interactive_claude(&interactive));
+        assert!(!is_interactive_claude(&print));
+        assert!(!is_interactive_claude(&codex));
+        let check = |backend: &str, argvs: &[&Vec<String>]| {
+            check_interactive_backend(backend, argvs.iter().map(|argv| argv.as_slice()))
+        };
+        assert!(check("process", &[&print, &interactive]).is_err());
+        assert!(check("rex", &[&interactive]).is_ok());
+        assert!(check("process", &[&print, &codex]).is_ok());
     }
 
     #[test]

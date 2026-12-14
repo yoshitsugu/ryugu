@@ -205,6 +205,11 @@ pub trait WorkerBackend: Send + Sync {
     fn close_block(&self, _handle: &str) -> Result<(), String> {
         Err("sidecar blocks require the rex backend".into())
     }
+    /// Close a finished agent block and drop the files that carried its
+    /// attempt's secrets.
+    fn finish_block(&self, handle: &str) -> Result<(), String> {
+        self.close_block(handle)
+    }
     fn capture_block(&self, _handle: &str) -> Result<String, String> {
         Err("block capture requires the rex backend".into())
     }
@@ -960,7 +965,8 @@ impl WorkerBackend for RexBackend {
             return Ok(());
         }
         // A block the user already closed in a Rex client is not an
-        // error for Ryugu's bookkeeping.
+        // error for Ryugu's bookkeeping. Any other failure to inspect it,
+        // such as an unreachable server, leaves it open.
         if let Some(target) = Self::parse_handle(handle)
             && let Ok(inspect) = self.run_rex_on(
                 target.server.as_deref(),
@@ -974,6 +980,7 @@ impl WorkerBackend for RexBackend {
                 ],
             )
             && !inspect.status.success()
+            && String::from_utf8_lossy(&inspect.stderr).contains("not found")
         {
             return Ok(());
         }
@@ -982,6 +989,23 @@ impl WorkerBackend for RexBackend {
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
         ))
+    }
+
+    fn finish_block(&self, handle: &str) -> Result<(), String> {
+        // A legacy handle names a whole session, which close_block would
+        // kill along with its sidecars.
+        let target = Self::parse_handle(handle)
+            .ok_or_else(|| format!("not a Rex block handle: {handle}"))?;
+        self.close_block(handle)?;
+        if target.server.is_none() {
+            match std::fs::remove_file(self.env_path(&target.correlation_id)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    eprintln!("rex-adapter: removing the env file of a finished block failed: {e}");
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn capture_block(&self, handle: &str) -> Result<String, String> {

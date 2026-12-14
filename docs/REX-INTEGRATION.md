@@ -89,3 +89,70 @@ adapter layer.
   menu at the right end of a worker row. Show the host name on remote worker
   rows.
 - Choose local or a configured remote host in the adopt popover.
+
+## Implemented: interactive Claude Code workers
+
+Opt in with `ryugu-cli claude-worker --interactive` as the worker command.
+The daemon refuses to start with it unless the backend is `rex`. Claude
+Code runs without `-p` in the attempt's agent block. This is the first
+stage of [the interactive worker plan](REX-INTERACTIVE-WORKERS-PLAN.md):
+each request still gets its own block and process, which resumes the
+worker's Claude session (`--session-id` first, `--resume` afterwards).
+One process is never reused for a second request.
+
+- `claude-worker --interactive` adds `Stop`, `StopFailure` and
+  `SessionStart` hooks to the worker's Claude Code settings and passes the
+  result as a 0600 file beside the attempt's brief, never as an argument.
+  The copy denies the worker reading or editing itself. It refuses to
+  start if the settings file cannot be read, because the file carries the
+  deny rules.
+- `SessionStart` records that the Claude session exists; only then do
+  later attempts use `--resume`. On the Rex backend it also marks the
+  attempt interactive when the daemon could not tell from the worker
+  command.
+- The slot is released once, when a `Stop` or `StopFailure` hook arrives
+  for an attempt whose task has reported its result and whose spawn has
+  been confirmed. The daemon releases
+  the slot first and then closes only that agent block, so a failed close
+  cannot hold a slot; a block it could not close is reported in the
+  manager chat. The capability dies with the slot, so a late or duplicate
+  hook cannot act on a later attempt.
+- A stop without a report keeps the slot and posts one warning to the
+  manager chat, unless the turn ended to wait for its own background work.
+  The task stays active until someone reads the terminal, or cancels it.
+- If `SessionStart` has not arrived 60 seconds after the claim, the
+  manager chat gets one warning: Claude Code is probably waiting on its
+  trust or login screen, or its hooks are disabled. Ryugu never answers
+  that screen.
+- An attempt that reported but still holds its slot 10 minutes later
+  (Claude Code interrupted, hooks disabled, daemon unreachable) gets one
+  warning. Ryugu does not release it without evidence that the turn ended.
+- Closing an interactive agent block by hand ends its attempt like an
+  exit, whether Ryugu sees `block_closed` or finds the block gone on
+  reconciliation: a reported task stays done, an unreported one fails.
+  Reconciliation ignores blocks recorded after it listed Rex's blocks and
+  lists it could not parse. An attempt left unknown by a daemon restart is
+  resolved by the existing unknown-attempt rules instead.
+- Before any attempt of the worker starts, open blocks of its earlier
+  interactive attempts are closed; before an interactive attempt, all its
+  open agent blocks are. Two processes never hold the same Claude session.
+
+Confirmed on a real Rex and Claude Code 2.1 (isolated session and
+workspace):
+
+- The positional prompt is delivered once, also after the trust screen
+  is answered. `Stop` fires after each turn with the turn's `prompt_id`.
+  `SessionStart` fires only after the trust screen, with `source` set to
+  `startup` or `resume`.
+- Closing the block ends Claude Code (`SessionEnd` fires) and emits
+  `block_closed`, not `child_exited`.
+- `--resume` in a new block keeps the earlier conversation.
+- The trust screen appears for a new git repository even inside a
+  trusted directory. A git worktree of a trusted repository and a plain
+  directory inside a trusted one do not show it.
+- A missing block or session makes `rex block inspect` exit 3 with
+  `not found`; only that counts as already closed.
+- Claude Code accepts a `StopFailure` hook in `--settings`.
+- Not yet checked: whether the Artifact tool is available in an
+  interactive worker (no dummy HTML was tried, and nothing was published),
+  and the timing from `report-result` to the block closing on real Rex.

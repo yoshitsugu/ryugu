@@ -15,6 +15,7 @@ scripts/cargo-deny-check.sh
 scripts/e2e.sh
 scripts/fault-e2e.sh
 scripts/rex-backend-e2e.sh
+scripts/rex-interactive-e2e.sh
 scripts/rex-restore-e2e.sh
 scripts/rex-remote-e2e.sh
 scripts/remote-profile-e2e.sh

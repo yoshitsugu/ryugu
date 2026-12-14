@@ -109,7 +109,7 @@ case "${1:-}" in
             *) block="$1"; shift;;
           esac
         done
-        [ -f "$(block_file "$session" "$block")" ] || { echo "no such block: $block" >&2; exit 1; }
+        [ -f "$(block_file "$session" "$block")" ] || { echo "Error: block target \"$block\" not found" >&2; exit 3; }
         echo "{\"label\":\"$block\"}"
         ;;
       rename)

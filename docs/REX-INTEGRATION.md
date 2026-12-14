@@ -193,13 +193,14 @@ workspace):
   hardware. Later CLI captures returned both a trust screen (worker
   stopped there) and, for a standby worker enqueued against an
   existing repository, a prompt-like screen; that standby held no
-  slot and its block closed on `end-standby`. The capture path
+  slot, and after `end-standby` its worker row disappeared. The
+  capture path
   therefore works, and the earlier blank DETAIL terminal is not yet
   explained; typing into the standby terminal remains unchecked.
 - Checked 2026-12-14: enqueueing against a brand-new git repository
   started immediately with no trust screen and no warning, because
   the worker runs in a worktree. A later enqueue without a repository
   did stop at Claude Code's trust screen, so the screen can still
-  appear for plain workspaces. Whether the 60-second unstarted
-  warning fired then was not recorded; it remains covered by unit
-  tests.
+  appear for plain workspaces; another such enqueue did not show it.
+  Whether the 60-second unstarted warning fires remains unrecorded
+  on real hardware; it is covered by unit tests.

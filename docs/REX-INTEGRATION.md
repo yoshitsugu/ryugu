@@ -1,5 +1,7 @@
 # Rex integration design notes
 
+For the proposed client architecture and migration, see [Rex client design](REX-CLIENT-ARCHITECTURE.md) and [implementation plan](DAILY-WORKFLOW-PLAN.md). The historical notes below describe earlier assumptions, including label matching and recovery from program status alone.
+
 This design is based on the integration target's public specification. The
 exact shapes will be confirmed from spike reports under `spike/rex/`. The API
 is in beta and may change, so pin the revision and isolate it behind an

@@ -1,0 +1,295 @@
+<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9Ii00IC00IDQwIDQwIiBmaWxsPSIjYmQ5NGY1Ij4KICA8cmVjdCB4PSItNCIgeT0iLTQiIHdpZHRoPSI0MCIgaGVpZ2h0PSI0MCIgcng9IjkiIGZpbGw9IiMxNTEyMWUiLz48dGl0bGU+Unl1Z3U8L3RpdGxlPgogIDxwYXRoIGQ9Ik03IDNoMThjLjUgMy4yIDIuNiA1IDYgNS41QzMwLjYgMTAgMjkgMTEgMjcgMTFINWMtMiAwLTMuNi0xLTQtMi41QzQuNCA4IDYuNSA2LjIgNyAzWiIvPgogIDxwYXRoIGQ9Ik02IDEyaDIwdjhoMnYySDR2LTJoMlptMiA4aDR2LTRhMiAyIDAgMCAwLTQgMFptNiAwaDR2LTRhMiAyIDAgMCAwLTQgMFptNiAwaDR2LTRhMiAyIDAgMCAwLTQgMFoiIGZpbGwtcnVsZT0iZXZlbm9kZCIvPgogIDxwYXRoIGQ9Ik02IDIzaDIwbDQgNmgtNmwtMS41LTIuNVEyMS42IDI1IDE5LjUgMjVoLTdxLTIuMSAwLTMgMS41TDggMjlIMloiLz4KPC9zdmc+">
+<title>Ryugu — 今日の判断 / 画面案</title>
+<style>
+:root{color-scheme:dark;
+  --frame:#100f17;
+  --panel:#16151f;
+  --surface:#191821;
+  --header:#1c1a26;
+  --control:#24212f;
+  --selected:#37294d;
+  --rule:#34303f;
+  --border:#443e52;
+  --text:#ebe9f2;
+  --secondary:#c7c4d4;
+  --dim:#aaa5bb;
+  --accent:#bd94f5;
+  --ink:#211332;
+  --success:#79d9a2;
+  --gold:#ffb77f;
+  --hover:#ffffff0c;
+}
+:root[data-theme=light]{color-scheme:light;
+  --frame:#f5f1f9;
+  --panel:#faf8fc;
+  --surface:#ffffff;
+  --header:#f7f4fa;
+  --control:#f2edf7;
+  --selected:#ede2fc;
+  --rule:#e3dfe6;
+  --border:#d1cdd7;
+  --text:#20232c;
+  --secondary:#454a56;
+  --dim:#655f72;
+  --accent:#7241bb;
+  --ink:#ffffff;
+  --success:#12723a;
+  --gold:#98450c;
+  --hover:#7241bb0d;
+}
+#theme{font:inherit;color:var(--secondary);background:var(--panel);border:1px solid var(--border);border-radius:4px;padding:2px 4px}
+.item.selected small,.item.selected .muted{color:var(--secondary)}
+
+*{box-sizing:border-box}body{margin:0;background:var(--surface);color:var(--text);font:13px/1.55 system-ui,"Noto Sans CJK JP",sans-serif;font-variant-numeric:tabular-nums;--pad:16px}button{background:none;border:0;color:inherit;font:inherit;cursor:pointer;text-align:left;padding:0;border-radius:3px}button:hover{background:var(--hover)}button:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}svg,img{width:15px;height:15px;flex:none;vertical-align:middle}.row,button,header,footer,.split{display:flex;align-items:center;gap:8px}.split,header,footer{justify-content:space-between}small,.muted,footer{color:var(--dim);font-weight:400;font-size:12px}.green{color:var(--success)}.accent{color:var(--accent)}.gold{color:var(--gold)}
+.app{display:grid;grid-template-columns:178px clamp(408px,34vw,546px) minmax(0,1fr);min-height:calc(100vh - 34px)}
+aside,section{border-right:1px solid var(--rule)}aside{background:var(--frame);display:flex;flex-direction:column}section{background:var(--panel)}header{height:41px;padding:0 var(--pad);border-bottom:1px solid var(--rule);font-weight:600;background:var(--header)}aside header{font-size:16px;letter-spacing:-.4px;background:inherit}aside header svg{color:var(--accent);width:26px;height:26px}.space{padding:13px 14px 10px;color:var(--secondary)}.space span{background:var(--control);padding:0 5px;border-radius:3px}#nav{padding:0 6px}.nav{width:100%;padding:5px 9px;color:var(--secondary)}.nav b{margin-left:auto;font-weight:500;font-size:12px}.nav.on{background:var(--selected);color:var(--accent)}.cap{font-size:12px;color:var(--dim);padding:12px 13px 6px;border-top:1px solid var(--rule);margin-top:14px}.worker{padding:5px 13px;font-size:12px;gap:7px}.worker span{margin-left:auto;font-size:11px}.bottom{margin-top:auto;padding:8px}.bottom button{width:100%;padding:6px;color:var(--dim);font-size:12px}
+html{scrollbar-gutter:auto}body{font-size:13px;line-height:1.6}.app{grid-template-columns:176px clamp(350px,30vw,480px) minmax(0,1fr);min-height:calc(100vh - 41px)}
+header{height:44px}main{min-width:0;--pad:25px}section{min-width:0}.bottom{padding-bottom:14px}.nav{padding-block:7px}.worker{width:100%}
+h1,h2,h3,p,dl,dd{margin:0}h1{font-size:clamp(19px,1.6vw,25px);line-height:1.45;letter-spacing:-.035em;text-wrap:balance;margin:5px 0 8px}h2{font-size:17px;line-height:1.55;letter-spacing:-.025em}h3{font-size:14px}p{color:var(--secondary);line-height:1.7}.pad,.brief{padding:16px}.brief{border-bottom:1px solid var(--rule)}.brief h2{margin:6px 0}.brief .row{font-size:12px;color:var(--dim)}.brief p{font-size:13px}.band{padding:6px 16px;background:var(--control);font-size:12px;font-weight:600}.band small{font-weight:400}.li{display:block;border-radius:0;width:100%;padding:11px 16px;border-bottom:1px solid var(--rule)}.li.on{background:var(--selected);box-shadow:inset 3px 0 var(--accent)}.li.on small{color:var(--secondary)}.li b{font-size:14px;font-weight:550}.li p{font-size:12px;margin-top:4px}.li .row{margin-top:5px;flex-wrap:wrap}.li time{white-space:nowrap;font-size:12px}.li small{display:block}.trail{border-left:1px solid var(--border);padding:0 0 0 11px;margin:6px 0 0 5px}.trail small+small{margin-top:3px}.trail small:before{content:'';display:inline-block;width:7px;border-top:1px solid var(--border);margin-left:-11px;vertical-align:middle;margin-right:6px}
+main header{font-weight:500}.body{padding:17px var(--pad);max-width:930px;margin:auto}.lead{font-size:14px}.textbtn{color:var(--accent);font-size:12px;padding:4px 0}.btn{border:1px solid var(--border);background:var(--control);padding:6px 12px;font-size:13px;justify-content:center;font-weight:550;border-radius:5px}.btn:hover{border-color:var(--accent)}.primary{background:var(--accent);color:var(--ink);border-color:transparent}.primary:hover{background:var(--accent);filter:brightness(1.07)}.btn:disabled{opacity:.52;cursor:default}.note{padding:13px 0;margin:12px 0;border-block:1px solid var(--rule);display:grid;gap:6px}.note>div{display:grid;grid-template-columns:79px 1fr;gap:6px}.note dt{color:var(--dim)}.note dd{color:var(--secondary)}.note dd b{color:var(--text);font-weight:550}.note dt.gold,.gold{color:var(--gold)}.note dt.accent{color:var(--accent)}
+.compare{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;margin:16px 0 12px}.choice{display:flex;flex-direction:column;gap:7px}.choice p{font-size:12px;flex:1}.choice .btn{width:100%}.mock{border:1px solid var(--border);border-radius:5px;overflow:hidden;background:var(--panel);font-size:12px}.mock .split{padding:5px 10px}.mock .split+.split{border-top:1px solid var(--rule)}.mock .split:first-child{background:var(--control)}.mock i{font-style:normal}.pill{font-size:11px;color:var(--accent);font-weight:500}.commands{gap:12px;flex-wrap:wrap;margin:12px 0}.commands button{padding:5px;color:var(--secondary)}.commands button:first-child{border:1px solid var(--border);padding:5px 11px}.receipt{padding:10px 12px;border:1px solid var(--rule);background:var(--panel);margin-bottom:14px;border-radius:5px}.receipt small{display:block;margin-top:3px}.line{border-bottom:1px solid var(--rule);padding:8px 0}.line:last-child{border:0}.line time{font-size:12px;color:var(--dim);min-width:43px}.line span{flex:1}.line b{font-weight:500}.links{margin:10px 0;display:flex;gap:15px;flex-wrap:wrap}
+details{border-top:1px solid var(--rule);padding:9px 0}summary{cursor:pointer;color:var(--secondary)}details p{white-space:pre-line;padding:6px 0 0 15px}.chart{margin:18px 0}.bar{height:9px;display:flex;gap:2px;margin:6px 0}.bar i{background:var(--accent);border-radius:1px}.bar i.done{background:var(--success)}.bar i.wait{background:var(--border)}.ticks{display:flex;justify-content:space-between;color:var(--dim);font-size:11px}.file{border-bottom:1px solid var(--rule);padding:8px 0;display:grid;grid-template-columns:1fr auto auto;gap:14px;align-items:center}.file code{font-size:12px}.box{border:1px solid var(--border);border-radius:5px;margin:14px 0;overflow:hidden}.box>.split,.box>.row,.box>.pad{padding:10px 14px}.box>.split:first-child{background:var(--control)}.box button:not(.btn){padding:5px 12px}.box .on{background:var(--selected);color:var(--accent)}.order{width:100%;display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:8px;border-top:1px solid var(--rule);border-radius:0;min-height:39px}.order span:last-of-type{text-align:right}.check{display:flex;align-items:center;gap:7px;padding:6px 0}.check input{accent-color:var(--accent)}
+dialog{padding:18px;width:min(420px,94%);background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px}dialog::backdrop{background:#0008}dialog p{white-space:pre-line;margin:12px 0}dialog button{padding:6px}dialog .btn{width:100%;margin:7px 0}.dismiss{margin-left:auto;color:var(--dim)}
+footer{min-height:41px;background:var(--frame);border-top:1px solid var(--rule);padding:5px 13px;font-size:12px;flex-wrap:wrap}footer .row{flex-wrap:wrap}footer img{width:14px;height:14px}meter{width:48px;height:6px;appearance:none}meter::-webkit-meter-bar{background:var(--border);border:0}meter::-webkit-meter-optimum-value{background:var(--accent)}meter:first-of-type::-webkit-meter-optimum-value{background:#df9065}select{font:inherit;border:1px solid var(--border);padding:3px 5px;color:var(--secondary);background:var(--panel);border-radius:4px}.demo{color:var(--secondary);font-size:12px}.demo button{border:1px solid var(--border);padding:3px 7px}.mobile{display:none}
+@media(max-width:1120px){.app{grid-template-columns:325px minmax(0,1fr)}aside{display:none}.mobile{display:flex;gap:10px;align-items:center;padding:6px 12px;background:var(--frame)}.mobile button{padding:5px}.mobile .on{color:var(--accent)}main{--pad:16px}}
+@media(max-width:850px){.app{display:block}section .extra{display:none}.li{padding-block:8px}.brief{padding:10px 16px}.trail{display:none}main{--pad:14px}.compare{gap:10px}.btn{padding:7px;font-size:12px}.commands{gap:5px}main header{font-size:12px}.mobile{position:sticky;top:0;z-index:1;gap:4px;flex-wrap:wrap}.mobile button{font-size:12px}.body{padding-top:12px}.note>div{grid-template-columns:66px 1fr}main{scroll-margin-top:45px}.order{grid-template-columns:1fr 1fr 1fr auto}.file{grid-template-columns:minmax(0,1fr) auto auto}.file code{overflow-wrap:anywhere}.mock .split{padding:5px;font-size:11px}.choice h3{font-size:13px}.choice .split{flex-wrap:wrap}.mock small{font-size:11px}.demo{flex-wrap:wrap}}
+@media(max-width:480px){.compare{grid-template-columns:1fr}.choice{gap:4px}.commands button{font-size:12px}.split{flex-wrap:wrap}.li b{font-size:13px}}
+[hidden]{display:none!important}
+</style>
+<nav class="mobile" id="mobile"></nav>
+<div class="app"><aside><header><div class="row"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true">
+  <title>Ryugu</title>
+  <path d="M7 3h18c.5 3.2 2.6 5 6 5.5C30.6 10 29 11 27 11H5c-2 0-3.6-1-4-2.5C4.4 8 6.5 6.2 7 3Z"/>
+  <path d="M6 12h20v8h2v2H4v-2h2Zm2 8h4v-4a2 2 0 0 0-4 0Zm6 0h4v-4a2 2 0 0 0-4 0Zm6 0h4v-4a2 2 0 0 0-4 0Z" fill-rule="evenodd"/>
+  <path d="M6 23h20l4 6h-6l-1.5-2.5Q21.6 25 19.5 25h-7q-2.1 0-3 1.5L8 29H2Z"/>
+</svg>Ryugu</div></header>
+<div class="row space"><span>D</span> 開発チーム</div>
+<div id="nav"></div>
+<div class="cap">ワーカー　3 / 5</div><div id="workers"></div>
+<div class="bottom"><button onclick="about()"><i data-i="info"></i>設計のねらい</button><button onclick="start(0)"><i data-i="refresh"></i>最初から試す</button></div></aside>
+<section id="inbox"></section><main id="detail"></main></div>
+<footer><div class="row demo"><select id="theme" aria-label="配色"><option value="dark">ダーク</option><option value="light">ライト</option><option value="system">システム</option></select>
+<label>場面を再現　<select id="scene" aria-label="場面を選んで初期化" onchange="start(+this.value)"><option value="0">朝の判断</option><option value="1">作業中</option><option value="2">14時のレビュー</option><option value="3">翌朝の引き継ぎ</option></select></label><small id="demoTime">デモ</small>
+<button id="jump" onclick="jump()"></button><button onclick="start(0)" aria-label="リセット"><i data-i="refresh"></i></button></div>
+<div class="row"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiIgdmlld0JveD0iMCAwIDE2IDE2Ij4KICA8cGF0aCBmaWxsPSIjZGU4MTVlIiBkPSJNMiAzaDEydjRoMnYyaC0ydjJoLTF2MmgtMnYtMkg5djJIN3YtMkg1djJIM3YtMkgyVjlIMFY3aDJWM1oiLz4KICA8cGF0aCBmaWxsPSIjMjQxNzFhIiBkPSJNNCA1LjVoMS41VjhINFptNi41IDBIMTJWOGgtMS41WiIvPgo8L3N2Zz4K"> Claude <meter value=".38"></meter>38%　 <img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiIgdmlld0JveD0iMCAwIDE2IDE2Ij4KICA8ZGVmcz4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0iYmVsbCIgeDI9IjAiIHkyPSIxIj4KICAgICAgPHN0b3Agc3RvcC1jb2xvcj0iI2M0YzBmZiIvPgogICAgICA8c3RvcCBvZmZzZXQ9Ii41MiIgc3RvcC1jb2xvcj0iIzgwYWZmZiIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiM1ODcyZmYiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgPC9kZWZzPgogIDxwYXRoIGZpbGw9IiM3ODk1ZmYiIGQ9Ik0zIDExaDEwdjJhMS41IDEuNSAwIDAgMS0zIDB2LTFIOS41djJhMS41IDEuNSAwIDAgMS0zIDB2LTJINnYxYTEuNSAxLjUgMCAwIDEtMyAwWiIvPgogIDxwYXRoIGZpbGw9InVybCgjYmVsbCkiIGQ9Ik00IDEyLjVBMy43NSAzLjc1IDAgMCAxIDEuNiA2QzIgMy43IDMuNyAyLjUgNS41IDIuNWE0LjEgNC4xIDAgMCAxIDcuMiAxLjdBNC42IDQuNiAwIDAgMSAxMiAxMi41WiIvPgogIDxyZWN0IHg9IjIuNSIgeT0iNSIgd2lkdGg9IjExIiBoZWlnaHQ9IjYuNSIgcng9IjMuMjUiIGZpbGw9IiMxODI0NTUiLz4KICA8cGF0aCBmaWxsPSJub25lIiBzdHJva2U9IiNmMWZiZmYiIHN0cm9rZS13aWR0aD0iMS40NSIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIiBkPSJtNSA3IDEuMjUgMS4yNUw1IDkuNU0xMCA3djIuNSIvPgo8L3N2Zz4K"> Codex <meter value=".22"></meter>22%　 使用率</div></footer>
+<dialog id="dialog"></dialog>
+<script>
+const el=id=>document.getElementById(id)
+const lightMode=matchMedia('(prefers-color-scheme: light)')
+function updateTheme(){
+ const value=el('theme').value
+ document.documentElement.dataset.theme=value==='system'?(lightMode.matches?'light':'dark'):value
+}
+el('theme').onchange=updateTheme
+lightMode.addEventListener('change',updateTheme)
+updateTheme()
+const paths={today:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',inbox:'M3 13l4-9h10l4 9v6H3zM3 13h6l1 3h4l1-3h6',square:'M5 4h14v16H5z',check:'M4 12l5 5L20 6',clock:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 6v6l4 2',chat:'M4 4h16v13H9l-5 4z',refresh:'M20 10a8 8 0 1 0-1 7M20 4v6h-6',info:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 11v5M12 7v1',arrow:'M5 12h14m-6-6 6 6-6 6',file:'M5 3h10l4 4v14H5zM9 11h6M9 15h6',pause:'M8 6v12M16 6v12',git:'M6 5v14M18 19v-9q0-5-6-5m3 3-3-3 3-3M8 19a2 2 0 1 1-4 0 2 2 0 1 1 4 0M20 19a2 2 0 1 1-4 0 2 2 0 1 1 4 0'}
+const icon=k=>'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="'+paths[k]+'"/></svg>'
+document.querySelectorAll('[data-i]').forEach(i=>i.outerHTML=icon(i.dataset.i))
+const claude='<img alt="" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiIgdmlld0JveD0iMCAwIDE2IDE2Ij4KICA8cGF0aCBmaWxsPSIjZGU4MTVlIiBkPSJNMiAzaDEydjRoMnYyaC0ydjJoLTF2MmgtMnYtMkg5djJIN3YtMkg1djJIM3YtMkgyVjlIMFY3aDJWM1oiLz4KICA8cGF0aCBmaWxsPSIjMjQxNzFhIiBkPSJNNCA1LjVoMS41VjhINFptNi41IDBIMTJWOGgtMS41WiIvPgo8L3N2Zz4K">'
+const codex='<img alt="" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiIgdmlld0JveD0iMCAwIDE2IDE2Ij4KICA8ZGVmcz4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0iYmVsbCIgeDI9IjAiIHkyPSIxIj4KICAgICAgPHN0b3Agc3RvcC1jb2xvcj0iI2M0YzBmZiIvPgogICAgICA8c3RvcCBvZmZzZXQ9Ii41MiIgc3RvcC1jb2xvcj0iIzgwYWZmZiIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiM1ODcyZmYiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgPC9kZWZzPgogIDxwYXRoIGZpbGw9IiM3ODk1ZmYiIGQ9Ik0zIDExaDEwdjJhMS41IDEuNSAwIDAgMS0zIDB2LTFIOS41djJhMS41IDEuNSAwIDAgMS0zIDB2LTJINnYxYTEuNSAxLjUgMCAwIDEtMyAwWiIvPgogIDxwYXRoIGZpbGw9InVybCgjYmVsbCkiIGQ9Ik00IDEyLjVBMy43NSAzLjc1IDAgMCAxIDEuNiA2QzIgMy43IDMuNyAyLjUgNS41IDIuNWE0LjEgNC4xIDAgMCAxIDcuMiAxLjdBNC42IDQuNiAwIDAgMSAxMiAxMi41WiIvPgogIDxyZWN0IHg9IjIuNSIgeT0iNSIgd2lkdGg9IjExIiBoZWlnaHQ9IjYuNSIgcng9IjMuMjUiIGZpbGw9IiMxODI0NTUiLz4KICA8cGF0aCBmaWxsPSJub25lIiBzdHJva2U9IiNmMWZiZmYiIHN0cm9rZS13aWR0aD0iMS40NSIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIiBkPSJtNSA3IDEuMjUgMS4yNUw1IDkuNU0xMCA3djIuNSIvPgo8L3N2Zz4K">'
+const data=[
+{topic:'注文一覧',title:'詳細から戻ったとき、絞り込みを残しますか？',short:'一覧に戻ったときの絞り込み',wait:'実装とテストが再開',lead:'昨日、「未発送」だけを表示できるようにしました。<br>今は詳細から一覧に戻ると、発送済みの注文も表示されます。',rec:'絞り込みを残す',because:'続けて何件も確認するときに、毎回「未発送」を選び直さずに済みます。',alt:'すべて表示する',impact:'回答すると、一覧の実装とテストの2件が再開します。',before:'昨日決めたのは「未発送で絞り込めること」です。詳細から戻るときの動きはまだ決めていません。別の日に新しく開く場合は今回の対象外です。',hold:'一覧の実装とテストが止まったままになります。午後のレビューまでに試せる時間が短くなります。',evidence:'画面案　注文一覧 → 注文詳細 → 一覧へ戻る\n確認済み　未発送だけを表示できる\n未決定　戻ったときの絞り込み\n未実施　戻る操作のテスト',rows:[['未発送　2件','注文 108','注文 105','次の注文をすぐ確認できます。'],['すべて　18件','注文 109','注文 108','発送済みの注文も並びます。']]},
+{topic:'週次レポート',title:'グラフには、今週の途中経過も入れますか？',short:'集計に今週分を含めるか',wait:'グラフの仕上げが再開',lead:'週ごとの注文数を比較するグラフです。今週はまだ月曜日なので、1日分しか集まっていません。',rec:'先週までを表示',because:'7日分ずつ比較でき、今週の件数が急に減ったように見えるのを防げます。',alt:'今週も表示',impact:'回答すると、週次グラフの仕上げが再開します。',before:'前回の合意は週単位で表示することです。集計途中の週の見せ方だけが残っています。',hold:'グラフの仕上げだけが保留になります。集計処理には影響しません。',evidence:'試作用の集計データ\n先々週　126件（7日）\n先週　140件（7日）\n今週　20件（1日）',rows:[['完了した週','先々週　126件','先週　140件','同じ日数で比較できます。'],['速報を含む','先週　140件','今週　20件','直近の数字も見られます。']]}]
+const agents=['order-list','order-tests','weekly-chart']
+const tasks=['絞り込みの変更','戻る操作のテスト','週次グラフの描画']
+const of=i=>Number(i===2),brand=i=>i===1?codex:claude
+const views=['今日','作業状況','レビュー','引き継ぎ']
+const keys=['today','git','square','clock']
+const ids=[0,1]
+const stamp=t=> (t>=1440?'翌日 ':'')+[Math.floor(t/60)%24,t%60].map(x=>String(x).padStart(2,'0')).join(':')
+const band=(a,b='')=>`<div class="band split">${a}<small>${b}</small></div>`
+const line=(a,b,c='')=>`<div class="line row"><time>${a}</time><span>${b}</span><small>${c}</small></div>`
+const btn=(text,action,primary=false)=>`<button class="btn ${primary?'primary':''}" onclick="${action}">${text}</button>`
+const link=(text,action)=>`<button class="textbtn" onclick="${action}">${text}${icon('arrow')}</button>`
+const modal=el('dialog')
+function show(title,html){modal.innerHTML='<h2>'+title+'</h2>'+html+'<button class="dismiss" onclick="modal.close()">閉じる</button>';modal.showModal()}
+function about(){show('人が覚えておくことを減らす','<p>同じ仕様を待つ作業を一つの判断にまとめます。担当者や作業の数を足し直す必要はありません。</p><p>保留中も未回答のままです。時刻を進めると、前回の合意と一緒に再表示します。回答した内容はテストとレビューの確認項目に引き継ぎます。</p><p>画面下の場面選択でサンプルを初期化します。架空のデータを使うデモで、保存・外部送信・実際の通知は行いません。</p>')}
+let s
+const open=()=>ids.filter(i=>!s.a[i])
+const ready=()=>open().filter(i=>s.until[i]<=s.now)
+const held=()=>open().filter(i=>s.until[i]>s.now).sort((a,b)=>s.until[a]-s.until[b])
+const result=i=>s.a[i]===1?data[i].rec:data[i].alt
+const runtime=[25,45,30]
+function state(i){
+ const k=of(i)
+ if(!s.a[k])return '回答待ち'
+ return s.now-s.at[k]>=runtime[i]?'完了':'実行中'
+}
+const built=()=>state(1)==='完了'
+const plan=()=>s.now<840?'14:00':s.now===840?'今から':'未確認'
+function start(scene){
+ el('scene').value=scene
+ s={view:scene,now:[582,600,840,1980][scene],a:scene?[1,1]:[0,0],at:[582,585],until:[0,0],checked:[582,576],selected:0,worker:0,receipt:'',filter:true,order:null,trial:false,review:scene===3,reviewAt:scene===3?850:null,feedback:!!s?.feedback}
+ render()
+}
+function go(view,index){
+ s.view=view
+ if(view===0)s.selected=index??ready()[0]??-1
+ if(view===1)s.worker=index??0
+ render()
+ if(innerWidth<=850)el('detail').scrollIntoView()
+}
+function jumpTarget(){
+ const times=held().map(i=>s.until[i])
+ if(s.now<840)times.push(840)
+ if(s.now<1980)times.push(1980)
+ for(const i of [0,1,2])if(state(i)==='実行中')times.push(s.at[of(i)]+runtime[i])
+ return Math.min(...times)
+}
+function jump(){
+ const next=jumpTarget()
+ if(!isFinite(next))return
+ const due=held().filter(i=>s.until[i]===next)
+ s.now=next;s.receipt=''
+ if(due.length){s.receipt=icon('clock')+' 再通知　'+due.map(i=>data[i].topic).join('・');go(0,due[0]);return}
+ if(next===1980)go(3)
+ else if(next===840)go(2)
+ else render()
+}
+function snooze(){
+ const i=s.selected,options=[s.now+30,s.now+60,780,960].filter((t,k,a)=>t>s.now&&a.indexOf(t)===k&&(i||s.now>=840||t<840)).sort((a,b)=>a-b)
+ show('いつ判断に戻りますか？','<p>'+data[i].topic+'の作業は停止したままです。画面下で時刻を進めると再表示します。</p>'+options.map(t=>btn(stamp(t)+(t===780?'　レビューの1時間前':t-s.now<=60?'　'+(t-s.now)+'分後':''),'defer('+t+')')).join('')+(options.length?'':'<p>14時のレビューが近いため、今の判断待ちに残します。</p>'))
+}
+function defer(t){
+ modal.close()
+ const i=s.selected;s.until[i]=t;s.receipt=icon('clock')+' '+data[i].topic+'を保留。'+stamp(t)+' にもう一度表示します。'
+ go(0)
+}
+function answer(i,x){
+ if(s.a[i]||s.selected!==i)return
+ s.a[i]=x;s.at[i]=s.now;s.until[i]=0
+ s.receipt=icon('check')+' '+data[i].topic+'は「'+result(i)+'」と回答しました。<small>'+ (i?'グラフの描画を再開しました。':'実装とテストを再開しました。')+'</small>'
+ go(0)
+}
+function render(){
+ const n=open().length,w=ready().length,h=held().length
+ const nav=views.map((v,i)=>`<button class="nav ${i===s.view?'on':''}" onclick="go(${i})">${icon(keys[i])}${v}</button>`).join('')
+ el('nav').innerHTML=nav
+ el('mobile').innerHTML=nav
+ const active=agents.filter((_,i)=>state(i)!=='完了').length
+ document.querySelector('.cap').textContent='ワーカー　'+active+' / 5'
+ el('workers').innerHTML=agents.map((a,i)=>state(i)==='完了'?'':`<button class="row worker" onclick="go(1,${i})">${brand(i)}${a}<span class="${state(i)==='実行中'?'green':'muted'}">${state(i)==='実行中'?'実行':'待ち'}</span></button>`).join('')||'<small class="pad">稼働なし</small>'
+ el('demoTime').textContent='デモ '+stamp(s.now%1440)
+ const jumpAt=jumpTarget()
+ el('jump').hidden=!isFinite(jumpAt)
+ el('jump').textContent=stamp(jumpAt)+' に進む'
+ const day=(s.now>=1440?'12/15 火 ':'12/14 月 ')+stamp(s.now%1440)
+ const [left,heading,right]=[today,work,review,handoff][s.view]()
+ el('inbox').innerHTML='<header>'+views[s.view]+'<small>'+day+'</small></header>'+left
+ el('detail').innerHTML='<header>'+heading+'</header><div class="body">'+right+'</div>'
+ if(s.view===0&&s.receipt&&s.selected>=0){
+  const panel=el('detail')
+  panel.querySelectorAll('.choice button').forEach(b=>b.disabled=true)
+  setTimeout(()=>{if(panel.querySelector('.receipt'))panel.querySelectorAll('.choice button').forEach(b=>b.disabled=false)},400)
+ }
+}
+const brief=(headline,text)=>`<div class="brief"><div class="row">${claude} manager</div><h2>${headline}</h2><p>${text}</p></div>`
+function reviewLink(){return `<button class="li split" style="display:flex" onclick="go(2)"><span class="row">${icon(s.review?'check':'square')}注文一覧のレビュー</span><small>${s.review?'確認済み':plan()}</small></button>`}
+function question(i){
+ const d=data[i],later=s.until[i]>s.now
+ return `<button class="li ${s.selected===i?'on':''}" onclick="go(0,${i})">
+ <div class="split"><b>${i?'今週の途中経過を載せるか':'一覧に戻ったときの絞り込み'}</b><time class="${i||later?'muted':'gold'}">${later?stamp(s.until[i])+' 再通知':i?'今日中':s.now<840?'14時前':'期限到来'}</time></div>
+ <div class="split"><small>${d.topic}　·　${2-i}件が停止中</small><small>更新 ${i?'09:32':'09:40'}</small></div>
+ <div class="trail">${(i?tasks.slice(2):tasks.slice(0,2)).map(t=>'<small>'+t+'</small>').join('')}</div></button>`
+}
+function history(includeReview=false){
+ const events=ids.filter(i=>s.a[i]).map(i=>[s.at[i],data[i].topic+'は「'+result(i)+'」','回答済み'])
+ if(includeReview&&s.review)events.push([s.reviewAt,'戻る操作を確認','レビュー済み'])
+ return events.sort((a,b)=>b[0]-a[0]).map(([t,name,status])=>line(stamp(t),name,status)).join('')
+}
+function ask(i){
+ show('この判断について manager に聞く','<p>対象の仕様と前回の合意を添えた質問例です。デモでは保存済みの説明を開きます。</p>'+[i?'今週を含める利点は？':'B を選ぶと何が変わる？', 'どの作業が止まっている？','前回どこまで決めた？'].map((q,k)=>'<details><summary>'+q+'</summary><p>'+[i?'今週の途中経過を見られます。比較するときは日数の違いに注意が必要です。':'戻るたびに全件が表示されます。未発送だけを確認し続けるには、そのつど選び直します。',i?'週次グラフの描画です。':'注文一覧の実装と戻る操作のテストです。',data[i].before][k]+'</p></details>').join(''))
+}
+function today(){
+ const list=ready(),later=held(),n=list.length,i=s.selected
+ const subtitle=n?((list.includes(0)?(s.now<840?'14時のレビューに備え、注文一覧から決めましょう。':'注文一覧のレビューに影響しています。'):'週次グラフの仕上げが止まっています。')+(later.length?'ほかに保留が'+later.length+'件あります。':'')):later.length?stamp(s.until[later[0]])+' に判断を再表示します。':s.review?'注文一覧のレビューも終わっています。':s.now<840?'次は14時の注文一覧レビューです。':'注文一覧のレビューが残っています。'
+ const left=brief(n?'今決めることは '+n+' 件です':later.length?'保留中の判断が '+later.length+' 件あります':'判断待ちはありません',subtitle)
+ +band('判断待ち',open().length+' 件の判断で '+open().reduce((a,i)=>a+2-i,0)+' 件が停止中').replace('0 件の判断で 0 件が停止中','回答済み')
+ +list.map(question).join('')+(later.length?band('あとで決める','保留中も未回答')+later.map(question).join(''):'')
+ +band('自分でやること',s.review?'完了':'1 件')+reviewLink()
+ +'<div class="extra">'+band('最近の変更')+'<div class="pad" style="padding-top:3px">'+history()+line('09:28','検索の不具合を修正','完了')+line('09:12','注文一覧の画面案を更新')+link('作業状況を確認','go(1)')+'</div></div>'
+ const receipt=s.receipt?'<div role="status" class="receipt">'+s.receipt+'</div>':''
+ if(i<0||s.a[i])return [left,'判断の記録',receipt+'<h1>'+(later.length?'保留した仕事が残っています':'すべて回答しました')+'</h1>'+open().map(k=>btn(data[k].topic+'　'+stamp(s.until[k])+' 再通知','go(0,'+k+')')).join('')+history()+'<div class="links">'+link('作業状況を見る','go(1)')+link('レビューの準備を見る','go(2)')+'</div>']
+ const d=data[i],due=i?'グラフの仕上げが止まります。集計自体は続けられます。':s.now>=840?'レビューの予定時刻です。実装とテストは停止中です。':'14時のレビューまでに、戻る操作を試す時間が減ります。'
+ const header=`<div class="row">${icon('inbox')} 判断　/　${d.topic}</div><button class="muted" onclick="refresh(${i})">${icon('refresh')}${stamp(s.checked[i])} 確認</button>`
+ const body=receipt+`<h1>${d.title}</h1><p class="lead">${i?d.lead:'「未発送」に絞って注文を開いても、戻ると全18件が表示されます。'}</p>
+ <dl class="note"><div><dt class="accent">おすすめ</dt><dd><b>${d.rec}。</b>${d.because}</dd></div>
+ <div><dt class="gold">保留すると</dt><dd>${due}</dd></div>
+ <div><dt>回答後</dt><dd>${i?'週次グラフの描画を再開します。':'実装とテストが再開します。選んだ動作がレビューの確認項目になります。'}</dd></div></dl>
+ <h3>${i?'グラフに載る期間':'詳細から戻った直後の画面'}</h3>
+ <div class="compare">${d.rows.map((r,j)=>`<div class="choice">
+ <div class="split"><h3>${j?'B　'+d.alt:'A　'+d.rec}</h3>${j?'':'<span class="pill">推奨</span>'}</div>
+ <div class="mock"><div class="split"><b>${i?'週次集計':'注文一覧'}</b><i class="${j?'':'accent'}">${r[0]}</i></div>
+ ${[1,2].map(k=>`<div class="split">${r[k]}<small>${i?(j&&k===2?'集計中 · 1日':'7日'):j&&k===1?'発送済み':'未発送'}</small></div>`).join('')}</div>
+ <p>${r[3]}</p>${btn((j?'B':'A')+' で回答','answer('+i+','+(j+1)+')',!j)}</div>`).join('')}</div>
+ <div class="commands row"><button onclick="snooze()">${icon('clock')}${s.until[i]>s.now?'再通知を変更':'時刻を選んで保留'}</button><button onclick="go(1,${i?2:0})">${icon('git')}関連する作業</button><button onclick="ask(${i})">${icon('chat')}manager に聞く</button></div>
+ <dl class="note"><div><dt>前回の合意</dt><dd>${i?'注文数は週ごとに比較する。':'「未発送」だけに絞れるようにする。戻ったときの動作は未決定。'}</dd></div></dl>
+ <details><summary>根拠と確認済みの範囲</summary><p>${d.evidence}</p></details>
+ <details><summary>${i?'どうして今週は少なく見える？':'翌日、一覧を開き直したらどうなる？'}</summary><p>${i?'今週は月曜だけの数字です。先週は7日間の合計なので、単純比較はできません。':'今回の判断は、詳細から戻ったときだけに適用します。新しく開くときの動作は変更しません。'}</p></details>`
+ if(s.feedback){
+  const start=body.indexOf('<dl class="note">'),comparison=body.indexOf('<h3>'),end=body.indexOf('<div class="commands')
+  return [left,header,body.slice(0,start)+body.slice(comparison,end)+body.slice(start,comparison)+body.slice(end)]
+ }
+ return [left,header,body]
+}
+function refresh(i){s.checked[i]=s.now;s.receipt='再確認しました。'+data[i].topic+'の条件に変更はありません。';render()}
+function work(){
+ const i=s.worker,k=of(i),done=state(i)==='完了',active=state(i)==='実行中'
+ const count=status=>agents.filter((_,j)=>state(j)===status).length
+ const left=brief(['実行中','完了','回答待ち'].filter(x=>count(x)).map(x=>x+' '+count(x)+' 件').join('、'),open().length?'返事を待っているのは '+open().map(j=>data[j].topic).join('と')+'です。':'追加の判断は不要です。'+(built()?'注文一覧を試せます。':'テストが終わるとレビューできます。'))
+ +band('担当と作業','サンプル時刻 '+stamp(s.now%1440))
+ +agents.map((name,j)=>`<button class="li ${i===j?'on':''}" onclick="go(1,${j})"><div class="split"><b>${tasks[j]}</b><span class="${state(j)==='完了'?'green':state(j)==='実行中'?'accent':'muted'}">${state(j)}</span></div><div class="row">${brand(j)}<small>${name}　/　${data[of(j)].topic}</small></div></button>`).join('')
+ +band('次の予定')+reviewLink()+'<div class="extra">'+band('回答の記録')+'<div class="pad">'+(history()||'まだ回答はありません。')+'</div></div>'
+ const body='<h1>'+tasks[i]+'</h1><p class="lead">'+(s.a[k]?'あなたの回答「'+result(k)+'」に沿って'+(done?'作業が完了しました。':'作業中です。'):'仕様が決まるまで停止しています。')+'</p>'+
+ '<dl class="note"><div><dt>担当</dt><dd class="row">'+brand(i)+agents[i]+'　/　'+(i===1?'Codex':'Claude')+'</dd></div><div><dt>確認する点</dt><dd>'+[!s.a[0]?'詳細から戻ったときの表示を決める。':s.a[0]===2?'詳細から戻ったら全件を表示する。':'詳細から戻っても未発送の2件だけが並ぶ。','戻る操作と、新しく開く操作の違いを確かめる。','週単位の合計とラベルの対応を確かめる。'][i]+'</dd></div></dl>'+
+ '<h3>作業時間</h3><p>色のついた部分は経過時間、灰色は残り時間の見込みです。</p><div class="chart">'+
+ agents.map((a,j)=>{
+ const start=s.at[of(j)],elapsed=Math.min(runtime[j],Math.max(0,s.now-start)),status=state(j)
+ const label=status==='回答待ち'?'未着手':status==='完了'?stamp(start+runtime[j])+' 完了':stamp(start+runtime[j])+' 完了見込み'
+ return '<div class="line"><div class="split">'+tasks[j]+'<small>'+label+'</small></div><div class="bar">'+(status==='回答待ち'?'':'<i class="'+(elapsed===runtime[j]?'done':'')+'" style="width:'+elapsed/45*100+'%"></i><i class="wait" style="width:'+(runtime[j]-elapsed)/45*100+'%"></i>')+'</div></div>'
+ }).join('')+'<div class="ticks"><span>0分</span><span>15分</span><span>30分</span><span>45分</span></div></div>'+
+ '<h3>作業の記録</h3>'+line(k?'09:32':'09:40','仕様について質問')+(s.a[k]?line(stamp(s.at[k]),'「'+result(k)+'」と回答')+line(stamp(s.at[k]),'実行を再開')+(done?line(stamp(s.at[k]+runtime[i]),i===1?'テスト完了':'変更を反映'):''):'')+
+ '<div class="links">'+(!s.a[k]?btn('判断を開く','go(0,'+k+')',true):'')+link('レビューの準備を見る','go(2)')+'</div>'
+ return [left,'作業状況　/　'+data[k].topic,body]
+}
+const orders=[[109,'発送済み','横浜'],[108,'未発送','大阪'],[107,'発送済み','東京'],[105,'未発送','札幌']]
+function review(){
+ const selected=s.a[0],can=built(),pass=s.trial&&s.filter===(selected===1)
+ const left=brief(s.review?'レビュー済み':can?'戻る操作を確認してください':selected?'テストの完了待ちです':'先に仕様を決めてください',s.review?'確認した結果を引き継ぎに残しました。':can?'注文108を開き、一覧に戻ったときの表示を確かめます。':selected?'完了見込みは '+stamp(s.at[0]+45)+' です。':'絞り込みの動作を決めると、実装とテストを開始できます。')+
+ band('自分でやること')+reviewLink()+band('レビューの準備')+'<div class="pad">'+line('仕様',selected?result(0):'未決定')+line('実装',state(0))+line('テスト',state(1))+link('詳細を見る','go(1,1)')+'</div>'+
+ band('今回の対象外')+'<div class="pad"><p>翌日の起動時や別タブで開く場合の動作は変更しません。</p></div>'
+ let body='<h1>注文一覧のレビュー</h1>'
+ if(!can)return [left,'レビュー　/　準備中',body+'<p>'+(selected?'テスト完了後に試せます。':'注文一覧の仕様が未決定です。')+'</p><div class="links">'+(selected?btn('次の時刻に進む','jump()',true):btn('判断する','go(0,0)',true))+'</div>']
+ body+='<p class="lead">選んだ仕様は「'+result(0)+'」です。戻ったときに'+(selected===1?'未発送の2件だけ':'全18件')+'が表示されれば確認完了です。</p>'
+ body+='<dl class="note"><div><dt>手順</dt><dd>「未発送」で注文108を開く　→　一覧に戻る　→　件数を確認</dd></div><div><dt>確認結果</dt><dd class="'+(pass||s.review?'green':'')+'">'+(s.review?'レビュー済み':pass?'期待どおりの件数です。':s.order?'一覧に戻ってください。':'まだ戻る操作を試していません。')+'</dd></div></dl>'
+ if(s.order)body+='<div class="box"><div class="split"><b>注文 '+s.order[0]+'</b><small>注文詳細</small></div><div class="pad">'+line('状態',s.order[1])+line('配送先',s.order[2])+'<div class="links">'+btn('← 一覧に戻る','backToList()',true)+'</div></div></div>'
+ else body+=`<div class="box"><div class="split"><b>注文一覧</b><small>操作プレビュー</small></div><div class="row"><button class="${!s.filter?'on':''}" onclick="filterList(false)">すべて　18</button><button class="${s.filter?'on':''}" onclick="filterList(true)">未発送　2</button></div>
+ ${orders.map((o,j)=>s.filter&&o[1]!=='未発送'?'':`<button class="order" onclick="s.order=orders[${j}];s.trial=false;render()"><b>注文 ${o[0]}</b><span>${o[2]}</span><span>${o[1]}</span>${icon('arrow')}</button>`).join('')}
+ <div class="row"><small>${s.filter?'2件を表示':'18件中4件を抜粋'}</small></div></div>`
+ body+='<div class="commands row">'+(s.review?link('引き継ぎを確認','go(3)'):'<button class="btn primary" '+(pass&&!s.order?'':'disabled')+' onclick="finishReview()">確認を完了する</button>')+btn('もう一度試す','filterList(true)')+'</div><p>デモ内の確認だけを記録します。マージや公開は行いません。</p>'
+ return [left,'レビュー　/　注文一覧',body]
+}
+function filterList(f){s.filter=f;s.order=null;s.trial=false;render()}
+function backToList(){s.trial=s.filter&&s.order[0]===108;s.order=null;s.filter=s.filter&&s.a[0]===1;render()}
+function finishReview(){if(s.trial&&built()&&!s.order){s.review=true;s.reviewAt=s.now;render()}}
+function handoff(){
+ const next=open().length?'判断が '+open().length+' 件残っています':!s.review?'注文一覧のレビューが残っています':'今は返事不要です'
+ const left=brief(next,open().length?open().map(i=>data[i].topic+(s.until[i]>s.now?'（'+stamp(s.until[i])+' に再通知）':'')).join('、'):!s.review?'作業の進み具合と確認手順をまとめました。':'新たに頼まれている作業はありません。')+band('再開する場所')+ids.map(i=>`<button class="li" onclick="${!s.a[i]?'go(0,'+i+')':i?'go(1,2)':'go(2)'}"><div class="split"><b>${data[i].topic}</b>${icon('arrow')}</div><p>${s.a[i]?result(i):'未回答'}　·　${!i&&s.review?'レビュー済み':state(i?2:1)}</p></button>`).join('')+
+ band('伝え方の好み')+'<div class="pad"><p>'+(s.feedback?'次回も、選択肢の違いを図で先に表示します。':'次回も表示例を並べると比較しやすいですか？')+'</p>'+link(s.feedback?'この指定を解除':'次も図で比較したい','s.feedback=!s.feedback;render()')+'<p><small>再び「朝の判断」を選ぶと比較を先に表示します。回答や許可には使いません。</small></p></div>'
+ const body='<h1>'+(s.now>=1440?'昨日からの引き継ぎ':'ここまでの記録')+'</h1><p class="lead">'+(s.review?'注文一覧は確認済みです。マージや公開は行っていません。':built()?'戻る操作を確認できる状態です。':'注文一覧のレビューはまだ終わっていません。')+'</p>'+
+ ids.map(i=>`<div class="note"><h3>${data[i].topic}</h3><div><dt>決めたこと</dt><dd>${s.a[i]?result(i):'まだ決めていません'}</dd></div><div><dt>理由</dt><dd>${!s.a[i]?'二つの案を比較できます。':s.a[i]===1?data[i].because:i?'集計途中の数字も確認できます。':'一覧に戻ると全体を見渡せます。'}</dd></div><div><dt>残り</dt><dd>${!s.a[i]?'仕様の判断':state(i?2:1)!=='完了'?'作業の完了待ち':!i&&!s.review?'戻る操作のレビュー':'依頼された範囲は完了'}</dd></div></div>`).join('')+
+ '<h3>判断と確認の記録</h3>'+history(true)+(!s.a.some(Boolean)?'<p>回答の記録はまだありません。</p>':'')+'<div class="links">'+link('今日の仕事を見る','go(0)')+'</div>'
+ return [left,'引き継ぎ　/　開発チーム',body]
+}
+document.addEventListener('keydown',e=>{
+ if(modal.open||e.target.tagName==='SELECT'||e.altKey||e.metaKey||e.ctrlKey||!['ArrowDown','ArrowUp'].includes(e.key))return
+ const list=s.view===0?[...ready(),...held()]:s.view===1?[0,1,2]:[]
+ if(!list.length)return
+ e.preventDefault()
+ const index=list.indexOf(s.view===0?s.selected:s.worker)
+ go(s.view,list[(index+(e.key==='ArrowDown'?1:-1)+list.length)%list.length])
+})
+start(0)
+</script></html>

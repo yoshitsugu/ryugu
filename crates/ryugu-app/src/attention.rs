@@ -83,7 +83,7 @@ pub fn needs_you_count(snap: &Value) -> usize {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|item| item["kind"] != "todo")
+        .filter(|item| item["kind"] != "todo" && item["remind_at"].is_null())
         .count();
     let stuck = snap["tasks"].as_array().map_or(0, |tasks| {
         tasks
@@ -332,7 +332,7 @@ fn watched(snap: &Value) -> (Vec<WatchedRequest>, Vec<WatchedTask>) {
         .as_array()
         .map_or(&[][..], Vec::as_slice)
         .iter()
-        .filter(|item| item["kind"] != "todo")
+        .filter(|item| item["kind"] != "todo" && item["remind_at"].is_null())
         .filter_map(|item| {
             Some(WatchedRequest {
                 request_id: item["request_id"].as_str()?.to_owned(),

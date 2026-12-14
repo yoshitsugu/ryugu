@@ -497,6 +497,7 @@ fn put_mark(square: &gtk4::Overlay, mark: &impl IsA<gtk4::Widget>) {
 /// Empties the panes for another space. The rows go without their
 /// selection being taken as the operator's.
 fn clear_space_view(ui: &Rc<Ui>) {
+    ui.daily.clear();
     {
         let mut st = ui.state.borrow_mut();
         st.rebuilding = true;
@@ -1177,6 +1178,9 @@ fn move_worker(ui: &Rc<Ui>, worker_id: &str, title: &str, space: &str, name: &st
 /// Sends the newest manager reply of the shown space as read, once the
 /// operator can see the bottom of its chat in the focused window.
 pub fn mark_read_if_shown(ui: &Rc<Ui>) {
+    if ui.daily.visible() {
+        return;
+    }
     if !ui.window.is_active() || !can_mutate(ui) {
         return;
     }

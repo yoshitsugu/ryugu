@@ -6,6 +6,7 @@
 //! button click (no keyboard shortcut, no voice) by design.
 
 mod attention;
+mod daily;
 mod provider;
 mod spaces;
 mod theme;
@@ -113,6 +114,7 @@ struct TerminalTab {
 }
 
 struct Ui {
+    daily: daily::Daily,
     window: adw::ApplicationWindow,
     header_title: gtk4::Label,
     inbox_title: gtk4::Label,
@@ -857,6 +859,7 @@ fn poll_connection(ui: &Rc<Ui>) {
 }
 
 fn clear_connection_view(ui: &Rc<Ui>) {
+    ui.daily.clear();
     withdraw_all_notices(ui);
     *ui.state.borrow_mut() = State::default();
     // Each connection has its own spaces; its rail comes with its first
@@ -1246,7 +1249,8 @@ fn build_ui(app: &adw::Application) {
     let body = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     body.append(&rail);
     root_paned.set_hexpand(true);
-    body.append(&root_paned);
+    let daily = daily::Daily::new(&root_paned, &header);
+    body.append(&daily.stack);
 
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     root.append(&header);
@@ -1256,6 +1260,7 @@ fn build_ui(app: &adw::Application) {
 
     let (initial_profile, initial_profile_error) = initial_profile();
     let ui = Rc::new(Ui {
+        daily,
         window: window.clone(),
         header_title,
         inbox_title,
@@ -1307,6 +1312,7 @@ fn build_ui(app: &adw::Application) {
         chat_title,
         chat_meta,
     });
+    daily::connect(&ui);
     spaces::connect(&ui, app, &settings_btn);
     let weak = Rc::downgrade(&ui);
     adw::StyleManager::default().connect_dark_notify(move |_| {
@@ -1429,6 +1435,7 @@ fn build_ui(app: &adw::Application) {
         let open_request = gio::SimpleAction::new("open-request", Some(target_ty));
         let ui2 = Rc::clone(&ui);
         open_request.connect_activate(move |_, target| {
+            ui2.daily.toggle.set_active(false);
             ui2.window.present();
             let Some((space, request_id)) = target.and_then(glib::Variant::get::<(String, String)>)
             else {
@@ -1448,6 +1455,7 @@ fn build_ui(app: &adw::Application) {
         let open_task = gio::SimpleAction::new("open-task", Some(target_ty));
         let ui2 = Rc::clone(&ui);
         open_task.connect_activate(move |_, target| {
+            ui2.daily.toggle.set_active(false);
             ui2.window.present();
             let Some((space, task_id)) = target.and_then(glib::Variant::get::<(String, String)>)
             else {
@@ -1876,7 +1884,7 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
     let ui2 = Rc::clone(ui);
     let asked = ui.state.borrow().space.clone();
     let sent = ui.state.borrow().manager_operation_id.clone();
-    let params = spaces::with_space(ui, json!({}));
+    let params = spaces::with_space(ui, json!({"workflow":ui.daily.visible()}));
     call_async(ui, "snapshot", params, SNAPSHOT_TIMEOUT, move |result| {
         *ui2.snapshot_inflight.borrow_mut() = false;
         let snap = match result {
@@ -1929,6 +1937,7 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
             st.last_json = text;
             st.snapshot = snap.clone();
         }
+        daily::refresh(&ui2);
         update_placement_selector(&ui2, &snap);
         spaces::show_space(&ui2, &snap);
         let unseen = attention::unseen_count(&snap);
@@ -2675,6 +2684,7 @@ fn fill_inbox(ui: &Rc<Ui>, snap: &Value) {
             continue;
         }
         let kind = match item["kind"].as_str() {
+            Some("decision") => "decision",
             Some("permission") => "permission",
             Some("question") => "question",
             _ => "reception",
@@ -2687,6 +2697,11 @@ fn fill_inbox(ui: &Rc<Ui>, snap: &Value) {
                     esc(&attention::format_wait(now - created))
                 )
             });
+        let waited = if item["remind_at"].is_number() {
+            " · 保留中".to_string()
+        } else {
+            waited
+        };
         let row = add_row(
             &ui.inbox_list,
             item["request_id"].as_str().unwrap_or(""),
@@ -2833,6 +2848,9 @@ fn withdraw_all_notices(ui: &Ui) {
 /// Records that the operator has seen the selected task's result: the
 /// window is focused and the detail pane shows that task.
 fn mark_selected_seen(ui: &Rc<Ui>) {
+    if ui.daily.visible() {
+        return;
+    }
     // The detail pane is page 0; a terminal or diff tab hides it.
     if !ui.window.is_active() || ui.notebook.current_page() != Some(0) || !can_mutate(ui) {
         return;
@@ -4296,8 +4314,17 @@ fn update_detail(ui: &Rc<Ui>) {
     let selected = attention::shown_request(snap, st.selected_request.as_deref());
     let todo = selected.is_some_and(|item| item["kind"] == "todo");
     ui.todo_done.set_visible(todo);
-    ui.answer_row.set_visible(!todo);
+    ui.answer_row
+        .set_visible(!todo && !selected.is_some_and(|i| i["kind"] == "decision"));
     if let Some(item) = selected {
+        if item["kind"] == "decision" {
+            set_detail(&format!(
+                "<b>{}</b>\n\n{}\n\n「今日」で対象の仕事と選択肢を確認してください。",
+                esc(item["payload"]["summary"].as_str().unwrap_or("")),
+                esc(item["payload"]["decision_needed"].as_str().unwrap_or(""))
+            ));
+            return;
+        }
         if todo {
             set_detail(&format!(
                 "<span foreground=\"@accent\" size=\"small\">TODO</span>\n{}",

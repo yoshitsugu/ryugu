@@ -32,7 +32,7 @@ Derived sizes:
 - Space rail: **48px** wide, darker than depth −1. Each space is a
   **36×36px** button with an **8px** radius at the lower left of a 40px
   square, 6px from either side of the rail. The squares are 8px apart, so
-  the buttons are 12px apart. A 2px white bar left of the button marks the
+  the buttons are 12px apart. A 2px contrasting bar left of the button marks the
   shown space. The square's top right corner holds a 16px
   amber count of what needs you, or a 10px blue dot for something new.
   A muted space's button is drawn at 45% opacity and shows no dot; its
@@ -67,6 +67,16 @@ Derived sizes:
 - Pane titles are 10px semibold uppercase with slight letter spacing.
   Hierarchy comes from size, weight, and color, not additional boxes.
 
+## Appearance
+
+Settings → Theme applies System (default), Light or Dark immediately.
+The choice persists as `theme` in `~/.config/ryugu/app.json`. System
+follows the desktop preference reported by libadwaita.
+
+The light and dark surfaces are based on the [Rex for Mac screenshots](https://www.superlogical.com/rex).
+Keep text, accents, and diff colors in the shared palette in
+`crates/ryugu-app/src/theme.rs` so GTK styles and Pango labels switch together.
+
 ## Emphasis and depth
 
 - Depth −1: detail/diff reading surface.
@@ -76,8 +86,8 @@ Derived sizes:
   Allow and Deny use semantic colors at secondary emphasis.
 - Ghost/inline actions have no border or fill until hover.
 - Attention cues use two colors outside the violet accent: amber
-  (`#f0a35e`) for what waits on the operator (a 2px left bar on the row and
-  the waiting time) and blue (`#5aa8ff`) for an unseen result. Selection
+  for what waits on the operator (a 2px left bar on the row and
+  the waiting time) and blue for an unseen result. Selection
   wins over the amber bar. A seen result is dimmed, except while selected.
 
 ## Clipping

@@ -18,6 +18,37 @@ visible while the manager has queued or running requests in this space.
 The chat follows new messages when you are at the bottom. Scroll up to
 read earlier messages and return to the bottom to resume following.
 
+## Usage limits
+
+The bottom bar shows the percentage of each 5-hour and 7-day allowance
+used by the local account. Small bars turn orange at 80% and red at 95%.
+The ↻ marker shows the next local reset time beside each percentage.
+Weekly limits also show the date (MM/DD). On narrow windows, hover for
+reset times. With both providers active, the bars also hide at small widths.
+Running workers share one entry per provider.
+When all workers stop, the bar shows the most recently active provider.
+Hover over a provider to see both usage bars, the percentage remaining,
+the next reset and time left for each window, and the timestamp of the
+local record. A tilde (~) marks
+records older than 15 minutes. Expired windows disappear and a dash (—)
+means no current limits are available.
+
+Ryugu reads local records on worker changes and every 30 seconds during
+work. Codex data comes from recent session logs under `$CODEX_HOME/sessions`
+(default `~/.codex/sessions`). Claude needs a status line that writes
+`$XDG_CACHE_HOME/claude-statusline/usage-api.json` (default under
+`~/.cache`). A headless worker may leave that cache unchanged. Ryugu
+makes no additional API calls and skips remote connections and workers.
+
+## Queue management
+
+Ask the manager to hold, resume, reprioritize, cancel or retry a task.
+Queued rows show dispatch order by priority and then arrival, subject
+to available workers and space limits. Done, failed and cancelled tasks
+move to the archive after 24 hours. Use **QUEUE → show archive** to see
+the latest 100 results. Ask the manager to archive a result early or
+restore it for another 24 hours without re-running the task.
+
 ## Flow 1: Start the day
 
 1. Open the app and check yesterday's remaining work from the marks in WORKERS.
@@ -37,7 +68,10 @@ read earlier messages and return to the bottom to resume following.
 In INBOX, click **+ TODO**, type a title and press Enter or click **Add**.
 The TODO stays in this space until you select it and click **Mark done**
 in DETAIL. Pending permissions and questions appear above TODOs.
-TODOs do not start workers, enter the manager prompt or trigger alerts.
+You can also ask the manager to add a TODO. A running worker can add a
+follow-up to its own space. The TODO stays after that worker exits.
+TODO cards are excluded from the manager's inbox context and do not
+start workers or trigger alerts. Requests made in chat remain in chat history.
 Finish open TODOs before archiving the space.
 
 The CLI supports the same flow. Use the ID and revision printed by `inbox`.
@@ -119,8 +153,7 @@ recommendation and impact.
 
 ## Flow 6: Review and integrate completed work
 
-1. A finished or failed worker you have not looked at shows a blue dot after its name and counts
-   in the WORKERS tab. Select it to see its result summary and the tail of
+1. Unread results have a blue dot in QUEUE. Select one to see its result summary and the tail of
    the worker log in DETAIL; that clears the mark on every GUI connected to
    the daemon.
 2. Artifacts remain in the worktree. Review the diff and commit or merge it
@@ -130,8 +163,14 @@ recommendation and impact.
 
 ## Flow 6.5: WORKERS, QUEUE, follow-ups, and DETAIL display
 
-- WORKERS lists agents, while QUEUE lists requests (tasks). Even if one
-  worker handles several requests in sequence, it has only one WORKERS row.
+- WORKERS shows active workers, workers needing attention, standby workers,
+  online adopted sessions and workers with open sidecars. Its counter shows
+  reserved slots and the daemon-wide limit. QUEUE lists all requests.
+  Select **Show all workers** to access earlier workers and their menus.
+- When the manager expects follow-up work, the worker stays on **standby**
+  after completion. This preserves its place in the list without holding
+  an execution slot. Use **⋮ → End standby** to dismiss it. Its results
+  remain in QUEUE and the manager can still reuse the worker.
 - Give each new worker a lowercase kebab-case name of two or three words,
   such as `haskell-fibonacci`. If the manager forgets to name it, the daemon
   creates a fallback name from the title.

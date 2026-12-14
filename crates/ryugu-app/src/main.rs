@@ -8,6 +8,9 @@
 mod attention;
 mod provider;
 mod spaces;
+mod theme;
+mod usage;
+use theme::Theme;
 
 use attention::Notice;
 use gtk4::prelude::*;
@@ -141,6 +144,8 @@ struct Ui {
     detail: gtk4::Label,
     connection_label: gtk4::Button,
     status: gtk4::Label,
+    usage_strip: gtk4::Box,
+    usage: RefCell<usage::Usage>,
     reconnect_btn: gtk4::Button,
     local_btn: gtk4::Button,
     allow_btn: gtk4::Button,
@@ -153,6 +158,7 @@ struct Ui {
     queue_list: gtk4::ListBox,
     wq_notebook: gtk4::Notebook,
     workers_page: gtk4::Box,
+    show_all_workers: gtk4::CheckButton,
     /// The space rail and the column of buttons inside it.
     rail: gtk4::ScrolledWindow,
     rail_box: gtk4::Box,
@@ -163,170 +169,202 @@ struct Ui {
 }
 
 const CSS: &str = r"
-/* Ryugu dark theme: neutral charcoal surfaces, one violet accent.
+/* Semantic colors come from theme.rs.
    Chrome uses the system sans; monospace is reserved for content. */
-window { background-color: #101216; color: #d8dae0; }
+window { background-color: @ryugu_frame; color: @ryugu_text; }
 headerbar {
-    background-color: #101216; color: #d8dae0;
+    background-color: @ryugu_frame; color: @ryugu_text;
     border-bottom: none; box-shadow: none;
     min-height: 0; padding: 0;
 }
 headerbar button {
-    background-color: transparent; color: #aeb4c0;
+    background-color: transparent; color: @ryugu_secondary;
     border: none; box-shadow: none; outline: none;
     min-height: 24px; min-width: 24px; padding: 2px 4px; margin: 0;
 }
-headerbar button:hover { background-color: #1d2027; color: #eceef2; }
+headerbar button:hover { background-color: @ryugu_hover; color: @ryugu_strong; }
 .header-title {
-    color: #c6cbd4; font-family: sans-serif; font-size: 13px; font-weight: 600;
+    color: @ryugu_secondary; font-family: sans-serif; font-size: 13px; font-weight: 600;
 }
-.pane { background-color: #12141a; }
-.pane-detail { background-color: #0f1116; }
+.pane { background-color: @ryugu_panel; }
+.pane-detail { background-color: @ryugu_surface; }
 .pane-title {
-    color: #7f8694; font-size: 10px; font-weight: 600;
+    color: @ryugu_muted; font-size: 10px; font-weight: 600;
     letter-spacing: 0.8px; font-family: sans-serif;
 }
 list { background-color: transparent; }
 row {
     border-radius: 4px; margin: 0; padding: 0;
     border-left: 2px solid transparent;
-    color: #d8dae0;
+    color: @ryugu_text;
 }
-row:hover { background-color: #1a1d24; }
-spinner.working { -gtk-icon-size: 12px; color: #78baff; }
-.status-dot { min-width: 6px; min-height: 6px; border-radius: 50%; background: #9299a8; }
-.status-dot.done { background: #76cd99; }
-.status-dot.waiting { background: #f0a35e; }
-.status-dot.failed { background: #ff737d; border-radius: 1px; }
-.status-dot.pending { background: transparent; box-shadow: inset 0 0 0 1px #9299a8; }
-.status-dot.held { background: #9299a8; border-radius: 1px; }
-row.needs-you { border-left: 2px solid #f0a35e; }
+row:hover { background-color: @ryugu_hover; }
+spinner.working { -gtk-icon-size: 12px; color: @ryugu_cyan; }
+.status-dot { min-width: 6px; min-height: 6px; border-radius: 50%; background: @ryugu_muted; }
+.status-dot.done { background: @ryugu_green; }
+.status-dot.waiting { background: @ryugu_orange; }
+.status-dot.failed { background: @ryugu_red; border-radius: 1px; }
+.status-dot.pending { background: transparent; box-shadow: inset 0 0 0 1px @ryugu_muted; }
+.status-dot.held { background: @ryugu_muted; border-radius: 1px; }
+row.needs-you { border-left: 2px solid @ryugu_orange; }
 row.seen-finished:not(:selected) { opacity: 0.62; }
 row:selected {
-    background-color: rgba(139, 124, 246, 0.14);
-    border-left: 2px solid #8b7cf6;
+    background-color: alpha(@ryugu_accent, 0.14);
+    border-left: 2px solid @ryugu_accent;
 }
 row label, .detail, .diff-code {
     font-family: FONT_FAMILY; font-size: FONT_SIZEpx; line-height: LINE_HEIGHTpx;
 }
-.detail { color: #d8dae0; }
+.detail { color: @ryugu_text; }
 entry {
-    background-color: #171a20; color: #e6e8ec;
-    border: 1px solid #2a2f39; border-radius: 4px; box-shadow: none;
+    background-color: @ryugu_control; color: @ryugu_text;
+    border: 1px solid @ryugu_border; border-radius: 4px; box-shadow: none;
     min-height: 22px; padding: 2px 8px; font-family: sans-serif; font-size: 13px;
 }
 entry:focus-within {
-    border-color: #8b7cf6; outline: none;
-    box-shadow: inset 0 0 0 1px rgba(139, 124, 246, 0.55);
+    border-color: @ryugu_accent; outline: none;
+    box-shadow: inset 0 0 0 1px alpha(@ryugu_accent, 0.55);
 }
 button {
-    background-color: #1b1e25; color: #c6cbd4;
-    border: 1px solid #2a2f39; border-radius: 4px; box-shadow: none;
+    background-color: @ryugu_control; color: @ryugu_secondary;
+    border: 1px solid @ryugu_border; border-radius: 4px; box-shadow: none;
     min-height: 22px; padding: 2px 8px; font-family: sans-serif; font-size: 13px;
 }
-button:hover { background-color: #22262f; color: #eceef2; }
-button:disabled { color: #565d69; background-color: #14171d; }
+button:hover { background-color: @ryugu_rule; color: @ryugu_strong; }
+button:disabled { color: @ryugu_disabled; background-color: @ryugu_panel; }
 button.suggested-action {
-    background-color: #6d5bd0; color: #ffffff; border-color: #6d5bd0;
+    background-color: #7142b5; color: #ffffff; border-color: #7142b5;
 }
-button.suggested-action:hover { background-color: #7a68d8; }
+button.suggested-action:hover { background-color: #8152c5; }
 button.allow-action {
-    background-color: #226552; color: #dcf5ec; border-color: #2b7a63;
+    background-color: #176b3a; color: #dcf5ec; border-color: #2b7a63;
 }
-button.allow-action:hover { background-color: #28755e; }
+button.allow-action:hover { background-color: #207d47; }
 button.destructive-action {
-    background-color: rgba(217, 92, 110, 0.12); color: #eda3ad;
-    border-color: rgba(217, 92, 110, 0.38);
+    background-color: alpha(@ryugu_red, 0.12); color: @ryugu_red;
+    border-color: alpha(@ryugu_red, 0.38);
 }
-button.destructive-action:hover { background-color: rgba(217, 92, 110, 0.2); }
-paned > separator { background-color: #22262f; min-width: 1px; }
+button.destructive-action:hover { background-color: alpha(@ryugu_red, 0.2); }
+paned > separator { background-color: @ryugu_rule; min-width: 1px; }
 scrollbar { background-color: transparent; }
-scrollbar slider { background-color: #303642; border-radius: 4px; min-width: 5px; }
-.reception { background-color: #12141a; border-top: 1px solid #22262f; }
+scrollbar slider { background-color: @ryugu_track; border-radius: 4px; min-width: 5px; }
+.reception { background-color: @ryugu_panel; border-top: 1px solid @ryugu_rule; }
 .status-bar {
-    color: #7f8694; font-family: sans-serif; font-size: 11px;
-    background-color: #0f1116;
+    color: @ryugu_muted; font-family: sans-serif; font-size: 11px;
+    background-color: @ryugu_frame;
+}
+progressbar.usage-meter, progressbar.usage-meter trough {
+    min-width: 36px; min-height: 4px;
+}
+progressbar.usage-meter trough, progressbar.usage-meter progress {
+    min-height: 4px; border-radius: 2px; border: none; box-shadow: none;
+    background-image: none;
+}
+progressbar.usage-meter trough { background-color: @ryugu_track; }
+progressbar.usage-meter progress { background-color: @ryugu_accent; min-width: 0; }
+progressbar.usage-meter.high progress { background-color: @ryugu_orange; }
+progressbar.usage-meter.critical progress { background-color: @ryugu_red; }
+tooltip { background-color: @ryugu_control; color: @ryugu_text; border: 1px solid @ryugu_border; }
+tooltip label { color: @ryugu_text; }
+.usage-percent { color: @ryugu_secondary; }
+.usage-card {
+    min-width: 244px; padding: 7px 9px; font-family: sans-serif;
+}
+.usage-card label { color: @ryugu_secondary; font-size: 11px; }
+.usage-card .usage-heading { color: @ryugu_strong; font-size: 13px; font-weight: 700; }
+.usage-card .usage-values { margin-top: 6px; }
+.usage-card .usage-values label { color: @ryugu_text; font-size: 12px; font-weight: 600; }
+.usage-card .usage-reset label:last-child { color: @ryugu_accent; }
+.usage-card .usage-footer { border-top: 1px solid @ryugu_rule; padding-top: 8px; margin-top: 6px; }
+.usage-card progressbar.usage-meter trough, .usage-card progressbar.usage-meter progress {
+    min-height: 6px; border-radius: 3px;
 }
 button.connection-status {
     background-color: transparent; border: none; box-shadow: none;
-    color: #aeb4c0; font-size: 11px; padding: 0 4px;
+    color: @ryugu_secondary; font-size: 11px; padding: 0 4px;
     min-height: 24px;
 }
-button.connection-status:hover { background-color: #1d2027; color: #eceef2; }
+button.connection-status:hover { background-color: @ryugu_hover; color: @ryugu_strong; }
 button.status-action {
     font-size: 11px; padding: 0 8px; min-height: 24px;
 }
 notebook { background-color: transparent; border: none; }
-notebook stack { background-color: #0f1116; border: none; }
+notebook stack { background-color: @ryugu_surface; border: none; }
 notebook header { background-color: transparent; border: none; }
 notebook tab {
-    background-color: transparent; color: #8a919e; border: none;
+    background-color: transparent; color: @ryugu_muted; border: none;
     border-bottom: 2px solid transparent; border-radius: 4px 4px 0 0;
     min-height: 22px; padding: 2px 8px; margin-right: 2px;
     font-family: sans-serif; font-size: 13px;
     box-shadow: none;
 }
-notebook tab:hover { background-color: #171a20; color: #c6cbd4; }
+notebook tab:hover { background-color: @ryugu_control; color: @ryugu_secondary; }
 notebook tab:checked {
-    background-color: #171a20; color: #eceef2;
-    border-bottom: 2px solid #8b7cf6;
-    box-shadow: inset 0 -2px #8b7cf6;
+    background-color: @ryugu_control; color: @ryugu_strong;
+    border-bottom: 2px solid @ryugu_accent;
+    box-shadow: inset 0 -2px @ryugu_accent;
 }
 button.inline-action {
     background-color: transparent; border: none; box-shadow: none;
     padding: 0 4px; min-height: 24px; min-width: 24px; font-size: 11px;
-    color: #8a919e;
+    color: @ryugu_muted;
 }
-button.inline-action:hover { color: #eceef2; background-color: #1d2027; }
+button.inline-action:hover { color: @ryugu_strong; background-color: @ryugu_hover; }
 button.worker-menu {
     background-color: transparent; border: none; box-shadow: none;
     padding: 0; min-height: 28px; min-width: 28px; font-size: 16px;
-    color: #8a919e;
+    color: @ryugu_muted;
 }
-button.worker-menu:hover { color: #eceef2; background-color: #1d2027; }
+button.worker-menu:hover { color: @ryugu_strong; background-color: @ryugu_hover; }
 button.menu-item {
     background-color: transparent; border: none; box-shadow: none;
-    padding: 2px 8px; min-height: 28px; color: #d8dae0;
+    padding: 2px 8px; min-height: 28px; color: @ryugu_text;
 }
-button.menu-item:hover { background-color: #22262f; color: #eceef2; }
-button.menu-item:disabled { background-color: transparent; color: #565d69; }
+button.menu-item:hover { background-color: @ryugu_rule; color: @ryugu_strong; }
+button.menu-item:disabled { background-color: transparent; color: @ryugu_disabled; }
 popover contents {
-    background-color: #171a20; color: #d8dae0;
-    border: 1px solid #2a2f39; border-radius: 4px;
+    background-color: @ryugu_control; color: @ryugu_text;
+    border: 1px solid @ryugu_border; border-radius: 4px;
 }
 .diff-list row { margin: 0; padding: 1px 0; border-radius: 0; }
 .diff-list row.diff-file {
-    background-color: #181b21; margin-top: 8px; padding: 5px 0;
+    background-color: @ryugu_control; margin-top: 8px; padding: 5px 0;
 }
-.diff-list row.diff-add { background-color: rgba(88, 196, 140, 0.07); }
-.diff-list row.diff-del { background-color: rgba(217, 92, 110, 0.07); }
-.diff-list row:selected { background-color: rgba(139, 124, 246, 0.18); }
+.diff-list row.diff-add { background-color: @ryugu_added; }
+.diff-list row.diff-del { background-color: @ryugu_removed; }
+.diff-list row:selected { background-color: alpha(@ryugu_accent, 0.18); }
+.diff-code.added { color: @ryugu_green; }
+.diff-code.removed { color: @ryugu_red; }
+.diff-code.hunk { color: @ryugu_accent; }
+.diff-code.filename { color: @ryugu_strong; font-weight: bold; }
+.diff-code.context { color: @ryugu_secondary; }
+.diff-code.meta { color: @ryugu_muted; }
 .diff-gutter {
-    color: #596170; font-family: FONT_FAMILY; font-size: 11px;
+    color: @ryugu_muted; font-family: FONT_FAMILY; font-size: 11px;
 }
-.diff-anchor { color: #a99bf8; font-family: FONT_FAMILY; font-size: 11px; }
+.diff-anchor { color: @ryugu_accent; font-family: FONT_FAMILY; font-size: 11px; }
 button.linklike {
     background-color: transparent; border: none; box-shadow: none;
-    color: #7f8694; font-size: 11px; padding: 2px 4px; min-height: 24px;
+    color: @ryugu_muted; font-size: 11px; padding: 2px 4px; min-height: 24px;
 }
 button.tab-close {
     background-color: transparent; border: none; box-shadow: none;
     padding: 0 2px; min-height: 20px; min-width: 20px; font-size: 10px;
-    color: #7f8694;
+    color: @ryugu_muted;
 }
-button.tab-close:hover { color: #eceef2; background-color: transparent; }
-button.linklike:hover { color: #a99bf8; background-color: transparent; }
-spinbutton { background-color: #1b1e25; color: #c6cbd4; border-radius: 4px; min-height: 22px; padding: 2px 8px; }
+button.tab-close:hover { color: @ryugu_strong; background-color: transparent; }
+button.linklike:hover { color: @ryugu_accent; background-color: transparent; }
+spinbutton { background-color: @ryugu_control; color: @ryugu_secondary; border-radius: 4px; min-height: 22px; padding: 2px 8px; }
 dropdown > button {
-    background-color: #171a20; color: #e6e8ec;
-    border: 1px solid #2a2f39; border-radius: 4px; box-shadow: none;
+    background-color: @ryugu_control; color: @ryugu_text;
+    border: 1px solid @ryugu_border; border-radius: 4px; box-shadow: none;
     min-height: 22px; padding: 2px 8px; font-family: sans-serif; font-size: 13px;
 }
-dropdown > button:hover { background-color: #1d2027; color: #eceef2; }
+dropdown > button:hover { background-color: @ryugu_hover; color: @ryugu_strong; }
 /* Spaces: the rail at the far left, one 36px button per space. */
-.space-rail { background-color: #0b0c10; border-right: 1px solid #1a1d24; }
+.space-rail { background-color: @ryugu_frame; border-right: 1px solid @ryugu_hover; }
 .space-sel { border-radius: 0 2px 2px 0; background-color: transparent; }
-.space-sel.selected { background-color: #eceef2; }
+.space-sel.selected { background-color: @ryugu_strong; }
 button.space-btn {
     min-height: 36px; min-width: 36px; padding: 0; border: none;
     border-radius: 8px; box-shadow: none; color: #ffffff;
@@ -346,40 +384,40 @@ button.space-pink { background-color: #8a4f7d; }
 button.space-purple { background-color: #6f5fe0; }
 button.space-gray { background-color: #2a2d38; color: #9aa0ad; }
 button.space-add {
-    background-color: transparent; color: #7f8694;
-    border: 1px dashed #3a404c; font-weight: 400; font-size: 13px;
+    background-color: transparent; color: @ryugu_muted;
+    border: 1px dashed @ryugu_border; font-weight: 400; font-size: 13px;
 }
-button.space-add:hover { color: #eceef2; border-color: #7f8694; }
-.space-rule { background-color: #22262f; }
+button.space-add:hover { color: @ryugu_strong; border-color: @ryugu_muted; }
+.space-rule { background-color: @ryugu_rule; }
 .space-count {
-    background-color: #f0a35e; color: #101216;
-    border: 2px solid #0b0c10; border-radius: 8px;
+    background-color: @ryugu_orange; color: @ryugu_frame;
+    border: 2px solid @ryugu_frame; border-radius: 8px;
     min-width: 12px; min-height: 12px; padding: 0;
     font-family: sans-serif; font-size: 10px; font-weight: 700;
 }
 .space-dot {
-    background-color: #5aa8ff; border: 2px solid #0b0c10; border-radius: 6px;
+    background-color: @ryugu_blue; border: 2px solid @ryugu_frame; border-radius: 6px;
     min-width: 6px; min-height: 6px;
 }
 button.space-swatch {
     min-height: 24px; min-width: 24px; padding: 0; border: none;
     border-radius: 4px; box-shadow: none;
 }
-button.space-swatch:checked { box-shadow: 0 0 0 2px #eceef2; }
+button.space-swatch:checked { box-shadow: 0 0 0 2px @ryugu_strong; }
 button.pane-title-button {
     background-color: transparent; border: none; box-shadow: none;
-    color: #7f8694; font-size: 10px; font-weight: 600; letter-spacing: 0.8px;
+    color: @ryugu_muted; font-size: 10px; font-weight: 600; letter-spacing: 0.8px;
     padding: 0; min-height: 20px;
 }
-button.pane-title-button:hover { color: #eceef2; background-color: #1d2027; }
-button.pane-title-button:disabled { color: #7f8694; background-color: transparent; }
-.pane-meta { color: #7f8694; font-family: sans-serif; font-size: 11px; }
-.field-label { color: #aeb4c0; font-family: sans-serif; font-size: 11px; font-weight: 600; }
-.hint { color: #7f8694; font-family: sans-serif; font-size: 11px; }
-.command-text { color: #c6cbd4; font-family: monospace; font-size: 11px; }
-.error-text { color: #eda3ad; font-family: sans-serif; font-size: 13px; }
-.text-area { border: 1px solid #2a2f39; border-radius: 4px; }
-.text-area textview, .text-area text { background-color: #171a20; color: #e6e8ec; }
+button.pane-title-button:hover { color: @ryugu_strong; background-color: @ryugu_hover; }
+button.pane-title-button:disabled { color: @ryugu_muted; background-color: transparent; }
+.pane-meta { color: @ryugu_muted; font-family: sans-serif; font-size: 11px; }
+.field-label { color: @ryugu_secondary; font-family: sans-serif; font-size: 11px; font-weight: 600; }
+.hint { color: @ryugu_muted; font-family: sans-serif; font-size: 11px; }
+.command-text { color: @ryugu_secondary; font-family: monospace; font-size: 11px; }
+.error-text { color: @ryugu_red; font-family: sans-serif; font-size: 13px; }
+.text-area { border: 1px solid @ryugu_border; border-radius: 4px; }
+.text-area textview, .text-area text { background-color: @ryugu_control; color: @ryugu_text; }
 ";
 
 const MIN_LINE_HEIGHT: f64 = 1.1;
@@ -387,6 +425,7 @@ const MAX_LINE_HEIGHT: f64 = 2.0;
 
 #[derive(Clone)]
 struct AppSettings {
+    theme: Theme,
     font_family: String,
     font_size: u32,
     line_height: f64,
@@ -399,6 +438,7 @@ struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            theme: Theme::System,
             font_family: "monospace".into(),
             font_size: 13,
             line_height: 1.30,
@@ -418,6 +458,7 @@ fn load_settings() -> AppSettings {
     if let Ok(body) = std::fs::read_to_string(settings_path())
         && let Ok(v) = serde_json::from_str::<Value>(&body)
     {
+        st.theme = Theme::parse(v["theme"].as_str());
         if let Some(f) = v["font_family"].as_str() {
             st.font_family = f.to_string();
         }
@@ -448,6 +489,7 @@ fn save_settings(st: &AppSettings) {
     let _ = std::fs::write(
         path,
         json!({
+            "theme": st.theme.key(),
             "font_family": st.font_family,
             "font_size": st.font_size,
             "line_height": st.line_height,
@@ -503,10 +545,11 @@ fn apply_css(st: &AppSettings) {
     } else {
         format!("\"{}\", monospace", st.font_family.replace('"', ""))
     };
-    let css = CSS
-        .replace("LINE_HEIGHT", &line_height_px(st).to_string())
-        .replace("FONT_FAMILY", &family)
-        .replace("FONT_SIZE", &st.font_size.to_string());
+    let css = theme::definitions(adw::StyleManager::default().is_dark())
+        + &CSS
+            .replace("LINE_HEIGHT", &line_height_px(st).to_string())
+            .replace("FONT_FAMILY", &family)
+            .replace("FONT_SIZE", &st.font_size.to_string());
     CSS_PROVIDER.with(|p| {
         if let Some(provider) = p.borrow().as_ref() {
             provider.load_from_string(&css);
@@ -517,6 +560,7 @@ fn apply_css(st: &AppSettings) {
 fn load_css() {
     let provider = gtk4::CssProvider::new();
     let st = load_settings();
+    st.theme.apply();
     SETTINGS.with(|s| *s.borrow_mut() = Some(st.clone()));
     CSS_PROVIDER.with(|p| *p.borrow_mut() = Some(provider.clone()));
     apply_css(&st);
@@ -820,6 +864,8 @@ fn clear_connection_view(ui: &Rc<Ui>) {
     spaces::forget_rail(ui);
     spaces::restore_last_space(ui);
     update_attention_titles(ui, 0);
+    ui.usage_strip.set_visible(false);
+    ui.usage.replace(usage::Usage::default());
     ui.inbox_title.set_text("INBOX");
     ui.todo_done.set_visible(false);
     ui.answer_row.set_visible(true);
@@ -903,7 +949,6 @@ fn show_connection_popover(ui: &Rc<Ui>, anchor: &gtk4::Button) {
 }
 
 fn build_ui(app: &adw::Application) {
-    adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
     load_css();
     let window = adw::ApplicationWindow::builder()
         .application(app)
@@ -1107,6 +1152,7 @@ fn build_ui(app: &adw::Application) {
     let workers_page_holder: std::cell::RefCell<Option<gtk4::Box>> = std::cell::RefCell::new(None);
     let archive_check_holder: std::cell::RefCell<Option<gtk4::CheckButton>> =
         std::cell::RefCell::new(None);
+    let show_all_workers = gtk4::CheckButton::with_label("Show all workers");
     let workers_pane = {
         let b = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         let scroll = gtk4::ScrolledWindow::new();
@@ -1119,6 +1165,7 @@ fn build_ui(app: &adw::Application) {
         wq_notebook.set_vexpand(true);
         let workers_page = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         workers_page.append(&scroll);
+        workers_page.append(&show_all_workers);
         workers_page_holder.replace(Some(workers_page.clone()));
         wq_holder.replace(Some(wq_notebook.clone()));
         wq_notebook.append_page(&workers_page, Some(&gtk4::Label::new(Some("WORKERS"))));
@@ -1188,6 +1235,10 @@ fn build_ui(app: &adw::Application) {
     status_row.add_css_class("status-bar");
     status_row.append(&connection_label);
     status_row.append(&status);
+    let usage_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+    usage_strip.add_css_class("status-bar");
+    usage_strip.set_visible(false);
+    status_row.append(&usage_strip);
     status_row.append(&reconnect_btn);
     status_row.append(&local_btn);
 
@@ -1236,6 +1287,8 @@ fn build_ui(app: &adw::Application) {
         detail,
         connection_label,
         status,
+        usage_strip,
+        usage: RefCell::default(),
         reconnect_btn,
         local_btn,
         allow_btn,
@@ -1248,13 +1301,26 @@ fn build_ui(app: &adw::Application) {
         queue_list,
         wq_notebook: wq_holder.borrow().clone().unwrap(),
         workers_page: workers_page_holder.borrow().clone().unwrap(),
+        show_all_workers,
         rail,
         rail_box,
         chat_title,
         chat_meta,
     });
     spaces::connect(&ui, app, &settings_btn);
+    let weak = Rc::downgrade(&ui);
+    adw::StyleManager::default().connect_dark_notify(move |_| {
+        if let Some(ui) = weak.upgrade() {
+            apply_css(&current_settings());
+            update_detail(&ui);
+        }
+    });
 
+    {
+        let ui2 = Rc::clone(&ui);
+        ui.show_all_workers
+            .connect_toggled(move |_| force_refresh(&ui2));
+    }
     // Selection handlers
     {
         let ui2 = Rc::clone(&ui);
@@ -1290,9 +1356,7 @@ fn build_ui(app: &adw::Application) {
                         ws.iter()
                             .find(|w| w["worker_id"] == wid.as_str())
                             .and_then(|w| {
-                                w["latest_task_id"]
-                                    .as_str()
-                                    .map(std::string::ToString::to_string)
+                                attention::worker_task_id(w).map(std::string::ToString::to_string)
                             })
                     })
             });
@@ -1840,6 +1904,7 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
             return;
         }
         spaces::take_shown_space(&ui2, &snap);
+        usage::update(&ui2, &snap);
         // A snapshot requested before Send must not stop the new spinner.
         if sent == ui2.state.borrow().manager_operation_id {
             show_manager_busy(&ui2, snap["reception_busy"] == true);
@@ -1867,15 +1932,18 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
         update_placement_selector(&ui2, &snap);
         spaces::show_space(&ui2, &snap);
         let unseen = attention::unseen_count(&snap);
-        let unseen_text = if unseen > 0 {
-            format!(" · {unseen} unseen")
+        let queue = if unseen == 0 {
+            "QUEUE".to_string()
         } else {
-            String::new()
+            format!("QUEUE · {unseen} unseen")
         };
+        if let Some(page) = ui2.wq_notebook.nth_page(Some(1)) {
+            ui2.wq_notebook.set_tab_label_text(&page, &queue);
+        }
         ui2.wq_notebook.set_tab_label_text(
             &ui2.workers_page,
             &format!(
-                "WORKERS ({}/{}){unseen_text}",
+                "WORKERS ({}/{})",
                 snap["reserved_slots"].as_i64().unwrap_or(0),
                 snap["worker_limit"].as_i64().unwrap_or(0)
             ),
@@ -2005,7 +2073,7 @@ fn clipped_lines(
         .take(usize::try_from(max_lines.max(1)).unwrap_or(1))
     {
         let label = gtk4::Label::new(None);
-        label.set_markup(line);
+        theme::bind_markup(&label, line);
         label.set_selectable(true);
         label.set_xalign(0.0);
         label.set_wrap(false);
@@ -2090,13 +2158,18 @@ fn add_worker_row(
 ) -> gtk4::ListBoxRow {
     let worker_id = worker["worker_id"].as_str().unwrap_or("");
     let title = worker["title"].as_str().unwrap_or("");
-    let latest_task_id = worker["latest_task_id"]
-        .as_str()
-        .map(std::string::ToString::to_string);
-    let mark = StatusMark::task(
-        worker["latest_task_status"].as_str().unwrap_or(""),
-        worker["agent_state"].as_str().unwrap_or(""),
-    );
+    let latest_task_id = attention::worker_task_id(worker).map(std::string::ToString::to_string);
+    let mark = if worker["standby"] == true {
+        StatusMark {
+            name: "Waiting for follow-up",
+            style: "pending",
+        }
+    } else {
+        StatusMark::task(
+            attention::worker_status(worker),
+            worker["agent_state"].as_str().unwrap_or(""),
+        )
+    };
     let label = clipped_lines(markup, 2, mark, icon);
     label.set_hexpand(true);
     let menu_btn = gtk4::Button::with_label("⋮");
@@ -2303,16 +2376,16 @@ fn rebuild_chat(ui: &Rc<Ui>, snap: &Value) {
     for m in messages {
         let is_manager = m["role"] == "reception";
         let (who, color) = match m["role"].as_str() {
-            Some("user") => ("❯ you", "#5ee0b8"),
+            Some("user") => ("❯ you", "@cyan"),
             Some("reception") => {
                 let label = snap["reception_label"].as_str().unwrap_or("manager");
                 let name = match (label, &icon) {
                     ("manager (claude)" | "manager (codex)", Some(_)) => "manager",
                     _ => label,
                 };
-                (name, "#a99bf8")
+                (name, "@accent")
             }
-            _ => ("system", "#f08a5e"),
+            _ => ("system", "@orange"),
         };
         let message = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         message.set_margin_start(8);
@@ -2322,10 +2395,13 @@ fn rebuild_chat(ui: &Rc<Ui>, snap: &Value) {
         let heading = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         let author = gtk4::Label::new(None);
         author.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        author.set_markup(&format!(
-            r#"<span foreground="{color}" size="small">{}</span>"#,
-            esc(who)
-        ));
+        theme::bind_markup(
+            &author,
+            &format!(
+                r#"<span foreground="{color}" size="small">{}</span>"#,
+                esc(who)
+            ),
+        );
         heading.append(&author);
         if is_manager && let Some((provider, texture)) = &icon {
             let image = provider.image(texture);
@@ -2384,7 +2460,7 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
             &ui.schedules_list,
             sc["schedule_id"].as_str().unwrap_or(""),
             &format!(
-                "{} <span foreground=\"#7f8694\" size=\"small\">{when}</span>",
+                "{} <span foreground=\"@muted\" size=\"small\">{when}</span>",
                 esc(sc["title"].as_str().unwrap_or(""))
             ),
             1,
@@ -2420,6 +2496,12 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
             "held" => 3,
             _ => 4,
         };
+        if a["status"] == "queued" && b["status"] == "queued" {
+            return b["priority"]
+                .as_i64()
+                .cmp(&a["priority"].as_i64())
+                .then_with(|| a["enqueue_seq"].as_i64().cmp(&b["enqueue_seq"].as_i64()));
+        }
         rank(a).cmp(&rank(b)).then_with(|| {
             b["enqueue_seq"]
                 .as_i64()
@@ -2444,14 +2526,22 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
             .as_str()
             .and_then(|worker_id| worker_names.get(worker_id))
             .map_or("unassigned", String::as_str);
+        let mut title = esc(t["title"].as_str().unwrap_or(""));
+        if attention::task_unseen(t) {
+            title = format!(r#"<span foreground="@blue">•</span> <b>{title}</b>"#);
+        }
+        let status = if t["status"] == "queued" {
+            format!("queued · priority {}", t["priority"])
+        } else {
+            esc(t["status"].as_str().unwrap_or(""))
+        };
         add_row(
             &ui.queue_list,
             t["task_id"].as_str().unwrap_or(""),
             &format!(
-                "{}\n<span foreground=\"#7f8694\" size=\"small\">{} · {}</span>",
-                esc(t["title"].as_str().unwrap_or("")),
+                "{title}\n<span foreground=\"@muted\" size=\"small\">{} · {}</span>",
                 esc(worker_name),
-                esc(t["status"].as_str().unwrap_or(""))
+                status
             ),
             2,
             StatusMark::task(
@@ -2465,6 +2555,9 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
         let claude = std::cell::OnceCell::new();
         let codex = std::cell::OnceCell::new();
         for w in snap["workers"].as_array().cloned().unwrap_or_default() {
+            if !ui.show_all_workers.is_active() && !attention::visible_worker(&w) {
+                continue;
+            }
             let queued_n = w["queued"].as_i64().unwrap_or(0);
             let sidecar_n = w["blocks"].as_array().map_or(0, |blocks| {
                 blocks.iter().filter(|b| b["kind"] == "sidecar").count()
@@ -2492,7 +2585,10 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
             // The mark sits on the first line, which a long task title on
             // the second line cannot push out of view.
             let unseen = attention::worker_unseen(&w);
-            let title = esc(w["title"].as_str().unwrap_or(""));
+            let mut title = esc(w["title"].as_str().unwrap_or(""));
+            if w["standby"] == true {
+                title.push_str(r#" <span foreground="@accent" size="small">standby</span>"#);
+            }
             let icon = provider::Provider::worker(&w, snap).and_then(|provider| {
                 let cache = match provider {
                     provider::Provider::Claude => &claude,
@@ -2509,18 +2605,21 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
                 icon.as_ref(),
                 &format!(
                     "{}
-<span foreground=\"#7f8694\" size=\"small\">{}{badges}</span>",
+<span foreground=\"@muted\" size=\"small\">{}{badges}</span>",
                     if unseen {
-                        format!("<b>{title}</b> <span foreground=\"#5aa8ff\">•</span>")
+                        format!("<b>{title}</b> <span foreground=\"@blue\">•</span>")
                     } else {
                         title
                     },
-                    esc(w["latest_task_title"].as_str().unwrap_or(""))
+                    esc(w["active_task_title"]
+                        .as_str()
+                        .or_else(|| w["latest_task_title"].as_str())
+                        .unwrap_or(""))
                 ),
             );
             if attention::worker_needs_you(&w) {
                 row.add_css_class("needs-you");
-            } else if attention::worker_seen(&w) {
+            } else if w["standby"] != true && attention::worker_seen(&w) {
                 row.add_css_class("seen-finished");
             }
         }
@@ -2564,7 +2663,7 @@ fn fill_inbox(ui: &Rc<Ui>, snap: &Value) {
                 &ui.inbox_list,
                 item["request_id"].as_str().unwrap_or(""),
                 &format!(
-                    "<span foreground=\"#a99bf8\" size=\"small\">TODO</span>  {}",
+                    "<span foreground=\"@accent\" size=\"small\">TODO</span>  {}",
                     esc(title.lines().next().unwrap_or(""))
                 ),
                 1,
@@ -2584,7 +2683,7 @@ fn fill_inbox(ui: &Rc<Ui>, snap: &Value) {
             .as_i64()
             .map_or_else(String::new, |created| {
                 format!(
-                    " · <span foreground=\"#f0a35e\">waiting {}</span>",
+                    " · <span foreground=\"@orange\">waiting {}</span>",
                     esc(&attention::format_wait(now - created))
                 )
             });
@@ -2592,7 +2691,7 @@ fn fill_inbox(ui: &Rc<Ui>, snap: &Value) {
             &ui.inbox_list,
             item["request_id"].as_str().unwrap_or(""),
             &format!(
-                "{}\n<span foreground=\"#7f8694\" size=\"small\"><span foreground=\"#c6cbd4\">{}</span>{waited} · {kind}</span>",
+                "{}\n<span foreground=\"@muted\" size=\"small\"><span foreground=\"@secondary\">{}</span>{waited} · {kind}</span>",
                 // First line only: the row shows two lines, and the
                 // second one carries the owner and the waiting time.
                 esc(item["payload"]["summary"]
@@ -2905,20 +3004,20 @@ fn parse_diff_lines(status: &str, diff: &str) -> Vec<DiffLine> {
     lines
 }
 
-fn diff_line_color(line: &DiffLine) -> &'static str {
+fn diff_line_class(line: &DiffLine) -> &'static str {
     let text = &line.text;
     if line.selectable && text.starts_with('+') {
-        "#7ee2a8"
+        "added"
     } else if line.selectable && text.starts_with('-') {
-        "#f2a0ac"
+        "removed"
     } else if text.starts_with("@@") {
-        "#a99bf8"
+        "hunk"
     } else if text.starts_with("diff ") {
-        "#e8e8f4"
+        "filename"
     } else if line.selectable {
-        "#b8b8cc"
+        "context"
     } else {
-        "#9a9ab8"
+        "meta"
     }
 }
 
@@ -3113,16 +3212,8 @@ fn add_diff_tab(ui: &Rc<Ui>, worker_id: &str, name: &str) {
                             line.text.clone()
                         };
                         let code = gtk4::Label::new(None);
-                        code.set_markup(&format!(
-                            "<span foreground=\"{}\"{}>{}</span>",
-                            diff_line_color(line),
-                            if is_file_header {
-                                " weight=\"bold\""
-                            } else {
-                                ""
-                            },
-                            esc(&display_text)
-                        ));
+                        code.set_text(&display_text);
+                        code.add_css_class(diff_line_class(line));
                         code.set_selectable(true);
                         code.set_xalign(0.0);
                         code.set_wrap(false);
@@ -3630,6 +3721,31 @@ fn show_worker_menu(
         });
     }
 
+    if let Some(task_id) = latest_task_id
+        && worker_by_id(ui, Some(worker_id)).is_some_and(|w| w["standby"] == true)
+    {
+        let end = add_item("End standby", can_mutate(ui));
+        let ui = Rc::clone(ui);
+        let task_id = task_id.to_owned();
+        let menu = popover.clone();
+        end.connect_clicked(move |_| {
+            menu.popdown();
+            let ui2 = Rc::clone(&ui);
+            call_async(
+                &ui,
+                "end_standby",
+                json!({"task_id":task_id}),
+                MUTATION_TIMEOUT,
+                move |result| {
+                    if let Err(error) = result {
+                        mark_request_error(&ui2, &error);
+                        set_status(&ui2, &error.to_string());
+                    }
+                    force_refresh(&ui2);
+                },
+            );
+        });
+    }
     popover.set_child(Some(&content));
     popover.popup();
 }
@@ -4162,6 +4278,7 @@ fn ensure_detail_log(ui: &Rc<Ui>) {
 fn update_detail(ui: &Rc<Ui>) {
     update_terminal_tabs(ui);
     ensure_detail_log(ui);
+    let set_detail = |text: &str| ui.detail.set_markup(&theme::markup(text));
     let st = ui.state.borrow();
     let snap = &st.snapshot;
     // Inbox selection takes precedence in the detail pane.
@@ -4171,8 +4288,8 @@ fn update_detail(ui: &Rc<Ui>) {
     ui.answer_row.set_visible(!todo);
     if let Some(item) = selected {
         if todo {
-            ui.detail.set_markup(&format!(
-                "<span foreground=\"#a99bf8\" size=\"small\">TODO</span>\n{}",
+            set_detail(&format!(
+                "<span foreground=\"@accent\" size=\"small\">TODO</span>\n{}",
                 esc(item["payload"]["summary"].as_str().unwrap_or(""))
             ));
             return;
@@ -4180,12 +4297,12 @@ fn update_detail(ui: &Rc<Ui>) {
         let p = &item["payload"];
         let sec = |label: &str, body: &str| {
             format!(
-                "\n\n<span foreground=\"#7f8694\" size=\"small\">{label}</span>\n{}",
+                "\n\n<span foreground=\"@muted\" size=\"small\">{label}</span>\n{}",
                 esc(body)
             )
         };
         let mut text = format!(
-            "<span foreground=\"#e8e8f4\" weight=\"bold\">{}</span>{}{}{}{}",
+            "<span foreground=\"@strong\" weight=\"bold\">{}</span>{}{}{}{}",
             esc(p["summary"].as_str().unwrap_or("")),
             sec(
                 "DECISION NEEDED",
@@ -4202,12 +4319,12 @@ fn update_detail(ui: &Rc<Ui>) {
         {
             let _ = write!(
                 text,
-                "\n\n<span foreground=\"#7f8694\">task: {} ({})</span>",
+                "\n\n<span foreground=\"@muted\">task: {} ({})</span>",
                 esc(t["title"].as_str().unwrap_or("")),
                 esc(t["status"].as_str().unwrap_or(""))
             );
         }
-        ui.detail.set_markup(&text);
+        set_detail(&text);
         let is_permission = item["kind"] == "permission";
         ui.allow_btn.set_sensitive(is_permission && can_mutate(ui));
         ui.deny_btn.set_sensitive(is_permission && can_mutate(ui));
@@ -4274,7 +4391,7 @@ fn update_detail(ui: &Rc<Ui>) {
         for section in &configured_sections {
             let part = match section.as_str() {
                 "summary" => Some(format!(
-                    "<span foreground=\"#e8e8f4\" weight=\"bold\">{}</span>\n<span foreground=\"#7f8694\">{} · priority {}{}</span>",
+                    "<span foreground=\"@strong\" weight=\"bold\">{}</span>\n<span foreground=\"@muted\">{} · priority {}{}</span>",
                     esc(t["title"].as_str().unwrap_or("")),
                     StatusMark::task(
                         t["status"].as_str().unwrap_or(""),
@@ -4298,16 +4415,10 @@ fn update_detail(ui: &Rc<Ui>) {
                     esc(attempt["agent_state"].as_str().unwrap_or(""))
                 )),
                 "worktree" => attempt["worktree_path"].as_str().map(|path| {
-                    format!(
-                        "<span foreground=\"#7f8694\">worktree:</span> {}",
-                        esc(path)
-                    )
+                    format!("<span foreground=\"@muted\">worktree:</span> {}", esc(path))
                 }),
                 "branch" => attempt["branch"].as_str().map(|branch| {
-                    format!(
-                        "<span foreground=\"#7f8694\">branch:</span> {}",
-                        esc(branch)
-                    )
+                    format!("<span foreground=\"@muted\">branch:</span> {}", esc(branch))
                 }),
                 "worker_log" => attempt["attempt_id"].as_str().and_then(|attempt_id| {
                     if st.detail_log_attempt.as_deref() == Some(attempt_id)
@@ -4315,7 +4426,7 @@ fn update_detail(ui: &Rc<Ui>) {
                         && !log.is_empty()
                     {
                         Some(format!(
-                            "<span foreground=\"#7f8694\" size=\"small\">WORKER LOG</span>\n{}",
+                            "<span foreground=\"@muted\" size=\"small\">WORKER LOG</span>\n{}",
                             esc(log)
                         ))
                     } else {
@@ -4324,7 +4435,7 @@ fn update_detail(ui: &Rc<Ui>) {
                 }),
                 "rex_session" => worker.map(|worker| {
                     format!(
-                        "<span foreground=\"#7f8694\">rex session:</span> {} · {} · {}{}",
+                        "<span foreground=\"@muted\">rex session:</span> {} · {} · {}{}",
                         esc(worker["rex_session_label"].as_str().unwrap_or("")),
                         esc(worker["host"].as_str().unwrap_or("local")),
                         esc(worker["rex_state"].as_str().unwrap_or("unknown")),
@@ -4353,7 +4464,7 @@ fn update_detail(ui: &Rc<Ui>) {
                             None => String::new(),
                         };
                         lines.push(format!(
-                            "{} {} <span foreground=\"#7f8694\">{}{}</span>",
+                            "{} {} <span foreground=\"@muted\">{}{}</span>",
                             if block["kind"] == "sidecar" {
                                 "▦"
                             } else {
@@ -4366,7 +4477,7 @@ fn update_detail(ui: &Rc<Ui>) {
                         if let Some(records) = block["resume"].as_array() {
                             for record in records {
                                 lines.push(format!(
-                                    "  <span foreground=\"#7f8694\">resume:</span> {}{}{}",
+                                    "  <span foreground=\"@muted\">resume:</span> {}{}{}",
                                     esc(record["program"].as_str().unwrap_or("")),
                                     if record["chosen"] == true {
                                         " · chosen"
@@ -4403,11 +4514,10 @@ fn update_detail(ui: &Rc<Ui>) {
                 parts.push(part);
             }
         }
-        ui.detail.set_markup(&parts.join("\n\n"));
+        set_detail(&parts.join("\n\n"));
         return;
     }
-    ui.detail
-        .set_markup("<span foreground=\"#55556e\">Select an item</span>");
+    set_detail("<span foreground=\"@muted\">Select an item</span>");
 }
 
 fn monospace_fonts() -> Vec<String> {
@@ -4449,6 +4559,14 @@ fn open_settings(parent: &adw::ApplicationWindow) {
         .modal(true)
         .default_width(420)
         .build();
+    let appearance = gtk4::DropDown::from_strings(&["System", "Light", "Dark"]);
+    appearance.set_selected(st.theme as u32);
+    appearance.connect_selected_notify(|dropdown| {
+        if let Some(&theme) = Theme::ALL.get(dropdown.selected() as usize) {
+            update_settings(|st| st.theme = theme);
+            theme.apply();
+        }
+    });
     let fonts = monospace_fonts();
     let font_list = gtk4::StringList::new(
         &fonts
@@ -4508,19 +4626,17 @@ Run tests · 12 passed
     grid.set_margin_end(16);
     grid.set_margin_top(16);
     grid.set_margin_bottom(16);
-    let font_label = gtk4::Label::new(Some("Font"));
-    font_label.set_xalign(0.0);
-    let size_label = gtk4::Label::new(Some("Size"));
-    size_label.set_xalign(0.0);
-    grid.attach(&font_label, 0, 0, 1, 1);
-    grid.attach(&font_dropdown, 1, 0, 1, 1);
-    grid.attach(&size_label, 0, 1, 1, 1);
-    grid.attach(&size_spin, 1, 1, 1, 1);
-    let height_label = gtk4::Label::new(Some("Line height (×)"));
-    height_label.set_xalign(0.0);
-    grid.attach(&height_label, 0, 2, 1, 1);
-    grid.attach(&height_spin, 1, 2, 1, 1);
-    grid.attach(&preview, 0, 3, 2, 1);
+    let add_setting = |row: i32, title: &str, control: &gtk4::Widget| {
+        let label = gtk4::Label::new(Some(title));
+        label.set_xalign(0.0);
+        grid.attach(&label, 0, row, 1, 1);
+        grid.attach(control, 1, row, 1, 1);
+    };
+    add_setting(0, "Theme", appearance.upcast_ref());
+    add_setting(1, "Font", font_dropdown.upcast_ref());
+    add_setting(2, "Size", size_spin.upcast_ref());
+    add_setting(3, "Line height (×)", height_spin.upcast_ref());
+    grid.attach(&preview, 0, 4, 2, 1);
     dialog.set_child(Some(&grid));
     let key = gtk4::EventControllerKey::new();
     let dialog2 = dialog.clone();

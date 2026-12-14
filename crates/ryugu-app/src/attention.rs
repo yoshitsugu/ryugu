@@ -17,6 +17,33 @@ pub fn task_unseen(task: &Value) -> bool {
     has_result(task["status"].as_str().unwrap_or("")) && task["seen"] == false
 }
 
+/// A worker can have a newer queued follow-up while it still owns a slot.
+pub fn visible_worker(worker: &Value) -> bool {
+    worker["active_task_id"].is_string()
+        || worker["standby"] == true
+        || matches!(
+            worker["latest_task_status"].as_str(),
+            Some("active" | "cancelling" | "needs_attention")
+        )
+        || (worker["adopted"] == true && worker["rex_state"] == "online")
+        || worker["blocks"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|b| b["kind"] == "sidecar"))
+}
+
+pub fn worker_task_id(worker: &Value) -> Option<&str> {
+    worker["active_task_id"]
+        .as_str()
+        .or_else(|| worker["latest_task_id"].as_str())
+}
+
+pub fn worker_status(worker: &Value) -> &str {
+    worker["active_task_status"]
+        .as_str()
+        .or_else(|| worker["latest_task_status"].as_str())
+        .unwrap_or("")
+}
+
 /// Whether the latest task of `worker` (a snapshot worker) has an unseen
 /// result.
 pub fn worker_unseen(worker: &Value) -> bool {
@@ -33,7 +60,7 @@ pub fn worker_seen(worker: &Value) -> bool {
 
 /// Whether `worker` is blocked until the operator answers or acts.
 pub fn worker_needs_you(worker: &Value) -> bool {
-    match worker["latest_task_status"].as_str().unwrap_or("") {
+    match worker_status(worker) {
         "needs_attention" => true,
         "active" => matches!(
             worker["agent_state"].as_str().unwrap_or(""),
@@ -453,6 +480,29 @@ mod tests {
                 {"worker_id": "w2", "title": "csv-import"},
             ],
         })
+    }
+
+    #[test]
+    fn workers_list_tracks_live_work_and_explicit_standby() {
+        for status in ["done", "failed", "cancelled", "queued", "held"] {
+            assert!(!visible_worker(
+                &json!({"latest_task_status":status,"latest_task_seen":false})
+            ));
+        }
+        let active = json!({"active_task_id":"one","active_task_status":"active","latest_task_id":"two","latest_task_status":"queued","agent_state":"waiting_permission"});
+        assert!(visible_worker(&active));
+        assert!(worker_needs_you(&active));
+        assert_eq!(worker_task_id(&active), Some("one"));
+        assert!(visible_worker(
+            &json!({"standby":true,"latest_task_status":"done"})
+        ));
+        assert!(visible_worker(
+            &json!({"adopted":true,"rex_state":"online"})
+        ));
+        assert!(visible_worker(&json!({"blocks":[{"kind":"sidecar"}]})));
+        assert!(!visible_worker(
+            &json!({"blocks":[{"kind":"agent"}],"latest_task_status":"done"})
+        ));
     }
 
     #[test]

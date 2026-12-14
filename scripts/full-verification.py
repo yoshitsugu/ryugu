@@ -261,14 +261,20 @@ if "You are the Ryugu manager agent" in prompt:
     latest_task = tasks[-1]["task_id"] if tasks else ""
     latest_worker = workers[-1]["worker_id"] if workers else ""
     actions = []
-    if "mock enqueue" in body:
+    if body == "mock todo":
+        actions = [{"type": "add_todo", "title": "Manager reminder"}]
+    elif "mock enqueue" in body:
         actions = [{
             "type": "enqueue",
             "title": "Haskell fibonacci",
             "brief": "Create Fib.hs and report the result.",
             "worker_name": "haskell-fibonacci",
+            "keep_worker": True,
         }]
     elif "previous code" in body:
+        assert tasks[-1]["changed_files"] == "ryugu-result.txt"
+        assert tasks[-1]["tests_run"] == "mock tests passed"
+        assert tasks[-1]["open_issues"] == "none"
         actions = [{
             "type": "enqueue",
             "title": "Report the full Haskell fibonacci source code",
@@ -299,6 +305,13 @@ if "You are the Ryugu manager agent" in prompt:
         actions = [{"type": "pause", "paused": True}]
     elif "mock resume scheduler" in body:
         actions = [{"type": "pause", "paused": False}]
+    elif "mock task priority" in body:
+        actions = [{"type": "task_op", "op": "priority", "priority": tasks[-1]["priority"] + 7, "task_id": latest_task}]
+    elif "mock task archive" in body:
+        actions = [{"type": "task_op", "op": "archive", "task_id": latest_task}]
+    elif "mock task restore" in body:
+        target = next(t for t in data["archived_tasks"] if t["title"] == "manager ops task")
+        actions = [{"type": "task_op", "op": "restore", "task_id": target["task_id"]}]
     elif "mock task hold" in body:
         actions = [{"type": "task_op", "op": "hold", "task_id": latest_task}]
     elif "mock task resume" in body:
@@ -356,6 +369,8 @@ if "You are the Ryugu manager agent" in prompt:
     raise SystemExit(0)
 
 if "You are a Ryugu worker" in prompt:
+    if "Create Fib.hs and report the result." in prompt:
+        subprocess.run(["ryugu-cli","todo-add","--title","Worker reminder"],check=True)
     subprocess.run(["ryugu-cli", "progress", "--state", "busy"], check=True)
     hook = subprocess.run(
         ["ryugu-cli", "permission-hook"],
@@ -431,6 +446,10 @@ def main() -> int:
             h.cli("detail-config", "--reset").startswith("summary,result,brief,attempt"),
         )
 
+        h.cli("chat", "--text", "mock todo")
+        snap = h.snapshot()
+        check("manager TODO without worker", not snap["workers"] and snap["inbox"][0]["payload"]["summary"] == "Manager reminder")
+        h.cli("todo-done", "--request", snap["inbox"][0]["request_id"], "--revision", "1")
         h.cli("chat", "--text", "mock enqueue", "--operation-id", "op_full_manager_123")
         snap = h.snapshot()
         check("manager enqueue", len(snap["tasks"]) == 1, snap["tasks"])
@@ -489,6 +508,12 @@ def main() -> int:
         h.answer_next("question", {"text": "mock answer"})
         first_done = h.wait_task_status(first["task_id"], "done")
         check("Claude worker + permission hook + question", True)
+        h.wait_for("standby", lambda: h.snapshot()["workers"][0]["standby"])
+        snap = h.snapshot()
+        check("standby releases capacity", snap["reserved_slots"] == 0)
+        todo = snap["inbox"][0]
+        check("worker TODO survives completion", todo["task_id"] is None and todo["payload"]["summary"] == "Worker reminder")
+        h.cli("todo-done", "--request", todo["request_id"], "--revision", "1")
         check(
             "attempt log tail",
             "note" in h.ipc("attempt_log_tail", {"attempt_id": attempt_id}),
@@ -504,7 +529,8 @@ def main() -> int:
             snap["workers"],
         )
         h.complete_mock_worker(second["task_id"])
-        check("continuation completes", True)
+        h.wait_for("continuation exits", lambda: h.snapshot()["reserved_slots"] == 0)
+        check("final continuation ends standby", not h.snapshot()["workers"][0]["standby"])
 
         h.cli("chat", "--text", "DETAIL custom")
         check(
@@ -694,12 +720,18 @@ def main() -> int:
             "--worker-name",
             "manager-ops",
         )
+        h.cli("chat", "--text", "mock task priority")
+        check("manager changes queue priority", h.task(manager_task)["priority"] == 7)
         h.cli("chat", "--text", "mock task hold")
         check("manager task hold", h.task(manager_task)["status"] == "held")
         h.cli("chat", "--text", "mock task resume")
         check("manager task resume", h.task(manager_task)["status"] == "queued")
         h.cli("chat", "--text", "mock task cancel")
         check("manager task cancel", h.task(manager_task)["status"] == "cancelled")
+        h.cli("chat", "--text", "mock task archive")
+        check("manager archives result", any(t["task_id"] == manager_task for t in h.snapshot()["archived_tasks"]))
+        h.cli("chat", "--text", "mock task restore")
+        check("manager restores without retry", h.task(manager_task)["status"] == "cancelled")
         h.cli("chat", "--text", "mock task retry")
         check("manager task retry", h.task(manager_task)["status"] == "queued")
         h.cli("chat", "--text", "mock limit")

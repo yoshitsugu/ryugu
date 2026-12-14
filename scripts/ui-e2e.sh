@@ -117,6 +117,9 @@ shot ui-queue-archive
 DISPLAY=:99 xdotool mousemove 430 67 click 1
 sleep 0.5
 
+# Show the finished worker before using its row menu.
+DISPLAY=:99 xdotool mousemove 425 423 click 1
+sleep 1
 # Rename the auth worker through its row menu.
 DISPLAY=:99 xdotool mousemove 686 147 click 1
 sleep 1

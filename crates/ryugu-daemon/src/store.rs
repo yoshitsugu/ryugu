@@ -801,6 +801,16 @@ impl Store {
             // Checked rather than inferred from a failed ALTER, so any
             // other failure stops the start-up instead of leaving the
             // column out.
+            if !conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='keep_worker')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )? {
+                conn.execute(
+                    "ALTER TABLE tasks ADD COLUMN keep_worker INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+            }
             let present: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='seen_revision')",
                 [],
@@ -1687,7 +1697,7 @@ impl Store {
     }
 
     pub fn enqueue_request(&mut self, req: EnqueueRequest) -> StoreResult<Value> {
-        self.enqueue_request_with_cmd(req, None, None)
+        self.enqueue_request_with_cmd(req, None, None, false)
     }
 
     /// Enqueue with an optional worker command override, stored in the
@@ -1703,6 +1713,7 @@ impl Store {
         req: EnqueueRequest,
         worker_cmd: Option<&[String]>,
         space: Option<&SpaceId>,
+        keep_worker: bool,
     ) -> StoreResult<Value> {
         let EnqueueRequest {
             title,
@@ -1827,8 +1838,8 @@ impl Store {
         tx.execute(
             "INSERT INTO tasks(id, title, brief, repo_path, priority, enqueue_seq, status,
                                idempotency_key, origin_request_id, worker_id, created_at, updated_at,
-                               worker_cmd_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?10, ?10, ?11)",
+                               worker_cmd_json, keep_worker)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?10, ?10, ?11, ?12)",
             params![
                 id,
                 title,
@@ -1840,7 +1851,7 @@ impl Store {
                 origin_request_id,
                 worker_id,
                 now,
-                worker_cmd.map(|cmd| json!(cmd).to_string())
+                worker_cmd.map(|cmd| json!(cmd).to_string()), keep_worker
             ],
         )?;
         Self::event(
@@ -2304,6 +2315,19 @@ impl Store {
         )
     }
 
+    pub fn add_worker_todo(
+        &mut self,
+        attempt: &str,
+        capability: &str,
+        title: &str,
+    ) -> StoreResult<Value> {
+        let task = self.verify_capability(attempt, capability)?;
+        let Some(space) = self.task_space(&task)? else {
+            return rejected("not_found", "worker task not found");
+        };
+        self.add_todo(&space, title)
+    }
+
     pub fn add_todo(&mut self, space: &SpaceId, title: &str) -> StoreResult<Value> {
         let title = title.trim();
         if title.is_empty() {
@@ -2628,7 +2652,7 @@ impl Store {
         }
         // Re-check inside the transaction to avoid TOCTOU.
         let changed = tx.execute(
-            "UPDATE tasks SET status=?2, revision=revision+1, updated_at=?3
+            "UPDATE tasks SET status=?2, archived=0, revision=revision+1, updated_at=?3
              WHERE id=?1 AND status=?4",
             params![task_id, to.as_str(), now_secs(), cur.as_str()],
         )?;
@@ -3328,8 +3352,12 @@ impl Store {
                 idempotency_key: Some(&key),
                 ..UnvalidatedEnqueueRequest::default()
             })?;
-            let v =
-                self.enqueue_request_with_cmd(req, None, Some(&SpaceId::from_generated(space)))?;
+            let v = self.enqueue_request_with_cmd(
+                req,
+                None,
+                Some(&SpaceId::from_generated(space)),
+                false,
+            )?;
             let task_id = v["task_id"].as_str().unwrap_or("").to_string();
             self.conn.execute(
                 "UPDATE schedules SET last_task_id=?2, last_fired_at=?3 WHERE id=?1",
@@ -3342,6 +3370,31 @@ impl Store {
             fired.push(task_id);
         }
         Ok(fired)
+    }
+
+    pub fn archive_expired(&mut self, now: i64) -> StoreResult<usize> {
+        Ok(self.conn.execute(
+            "UPDATE tasks SET archived=1
+             WHERE archived=0 AND status IN ('done','failed','cancelled') AND updated_at<=?1",
+            [now.saturating_sub(86_400)],
+        )?)
+    }
+
+    pub fn set_task_archived(&mut self, task_id: &str, archived: bool) -> StoreResult<()> {
+        // Restoring a result gives it another day in the queue without
+        // changing its revision, read state or execution status.
+        let changed = self.conn.execute(
+            "UPDATE tasks SET archived=?2, updated_at=CASE WHEN ?2 THEN updated_at ELSE ?3 END
+             WHERE id=?1 AND archived<>?2 AND status IN ('done','failed','cancelled')",
+            params![task_id, archived, now_secs()],
+        )?;
+        if changed == 0 {
+            return rejected(
+                "conflict",
+                "expected a finished task in the opposite archive state",
+            );
+        }
+        Ok(())
     }
 
     /// Archive finished tasks beyond the most recent `keep`.
@@ -3372,7 +3425,7 @@ impl Store {
             "SELECT t.id, t.title, t.status, t.updated_at, t.worker_id FROM tasks t
              LEFT JOIN workers w ON w.id=t.worker_id
              WHERE t.archived=1 AND COALESCE(w.space_id, 'space_default')=?1
-             ORDER BY t.updated_at DESC LIMIT 100",
+             ORDER BY t.updated_at DESC, t.enqueue_seq DESC LIMIT 100",
         )?;
         let rows = stmt
             .query_map([space.as_str()], |r| {
@@ -3714,24 +3767,38 @@ impl Store {
         Ok(rows.into_iter().skip(keep).collect())
     }
 
+    pub fn end_standby(&mut self, task_id: &str) -> StoreResult<Value> {
+        let tx = self.conn.transaction()?;
+        if tx.execute(
+            "UPDATE tasks SET keep_worker=0 WHERE id=?1 AND keep_worker=1 AND status='done'",
+            [task_id],
+        )? == 0
+        {
+            return rejected("conflict", "task is not waiting for follow-up");
+        }
+        Self::event(&tx, "worker_standby_ended", &json!({"task_id":task_id}))?;
+        tx.commit()?;
+        Ok(json!({"ok":true}))
+    }
+
     pub fn list_workers(&self, space: &SpaceId) -> StoreResult<Value> {
         let mut stmt = self.conn.prepare(
             "SELECT w.id, w.title, w.repo_path, w.updated_at, w.host, w.rex_session_label,
                     w.rex_session_id, w.rex_state, w.adopted, w.client_count, w.last_seen_at, w.restored_at,
-                    (SELECT t.id FROM tasks t WHERE t.worker_id=w.id
-                     ORDER BY t.enqueue_seq DESC LIMIT 1),
-                    (SELECT t.title FROM tasks t WHERE t.worker_id=w.id
-                     ORDER BY t.enqueue_seq DESC LIMIT 1),
-                    (SELECT t.status FROM tasks t WHERE t.worker_id=w.id
-                     ORDER BY t.enqueue_seq DESC LIMIT 1),
+                    latest.id, latest.title, latest.status,
                     (SELECT COUNT(*) FROM tasks t WHERE t.worker_id=w.id AND t.status='queued'),
                     (SELECT a.agent_state FROM attempts a JOIN tasks t ON t.id=a.task_id
-                     WHERE t.worker_id=w.id ORDER BY t.enqueue_seq DESC, a.attempt_no DESC LIMIT 1),
-                    (SELECT t.seen_revision >= t.revision OR t.archived FROM tasks t
-                     WHERE t.worker_id=w.id ORDER BY t.enqueue_seq DESC LIMIT 1),
-                    (SELECT t.worker_cmd_json FROM tasks t WHERE t.worker_id=w.id
-                     ORDER BY t.enqueue_seq DESC LIMIT 1)
-             FROM workers w WHERE w.archived=0 AND w.space_id=?1 ORDER BY w.updated_at DESC",
+                     WHERE t.worker_id=w.id ORDER BY a.slot_released_at IS NULL DESC, t.enqueue_seq DESC, a.attempt_no DESC LIMIT 1),
+                    latest.seen_revision >= latest.revision OR latest.archived,
+                    CASE WHEN live.id IS NULL THEN latest.worker_cmd_json ELSE live.worker_cmd_json END,
+                    live.id, latest.keep_worker AND latest.status='done' AND NOT latest.archived AND live.id IS NULL,
+                    live.title, live.status
+             FROM workers w
+             LEFT JOIN tasks latest ON latest.id=(SELECT t.id FROM tasks t WHERE t.worker_id=w.id
+                 ORDER BY t.enqueue_seq DESC LIMIT 1)
+             LEFT JOIN tasks live ON live.id=(SELECT t.id FROM tasks t JOIN attempts a ON a.task_id=t.id
+                 WHERE t.worker_id=w.id AND a.slot_released_at IS NULL LIMIT 1)
+             WHERE w.archived=0 AND w.space_id=?1 ORDER BY w.updated_at DESC",
         )?;
         let rows = stmt
             .query_map([space.as_str()], |r| {
@@ -3752,6 +3819,10 @@ impl Store {
                         let argv = serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default();
                         crate::worker_provider(&argv)
                     }),
+                    "active_task_id": r.get::<_, Option<String>>(19)?,
+                    "active_task_title": r.get::<_, Option<String>>(21)?,
+                    "active_task_status": r.get::<_, Option<String>>(22)?,
+                    "standby": r.get::<_, Option<bool>>(20)?.unwrap_or(false),
                     "latest_task_id": r.get::<_, Option<String>>(12)?,
                     "latest_task_title": r.get::<_, Option<String>>(13)?,
                     "latest_task_status": r.get::<_, Option<String>>(14)?,
@@ -4785,6 +4856,65 @@ mod tests {
     }
 
     #[test]
+    fn worker_todos_are_independent_and_bound_to_the_live_attempt_space() {
+        let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
+        enqueue_in(&mut s, &work, "check");
+        let c = s.claim_next().unwrap().unwrap();
+        assert!(s.add_worker_todo(&c.attempt_id, "wrong", "no").is_err());
+        s.add_worker_todo(&c.attempt_id, &c.capability, "Review notes")
+            .unwrap();
+        s.report_result(&c.attempt_id, &c.capability, &json!({"summary":"ok"}))
+            .unwrap();
+        s.worker_exited(&c.attempt_id, 0).unwrap();
+        assert!(
+            s.add_worker_todo(&c.attempt_id, &c.capability, "too late")
+                .is_err()
+        );
+        assert_eq!(s.snapshot(&d()).unwrap()["inbox"], json!([]));
+        let snap = s.snapshot(&work).unwrap();
+        let todo = &snap["inbox"][0];
+        assert_eq!(todo["payload"]["summary"], "Review notes");
+        assert!(todo["task_id"].is_null() && todo["attempt_id"].is_null());
+        assert_eq!(snap["workers"][0]["standby"], false);
+    }
+
+    #[test]
+    fn standby_waits_for_exit_and_preserves_the_worker_without_a_slot() {
+        let mut s = Store::open_in_memory().unwrap();
+        let req = EnqueueRequest::parse(UnvalidatedEnqueueRequest {
+            title: "draft",
+            brief: "write",
+            ..UnvalidatedEnqueueRequest::default()
+        })
+        .unwrap();
+        s.enqueue_request_with_cmd(req, None, None, true).unwrap();
+        let c = s.claim_next().unwrap().unwrap();
+        s.report_result(&c.attempt_id, &c.capability, &json!({"summary":"ok"}))
+            .unwrap();
+        let workers = s.list_workers(&d()).unwrap();
+        assert_eq!(workers[0]["active_task_id"], c.task_id);
+        assert_eq!(workers[0]["standby"], false);
+        s.worker_exited(&c.attempt_id, 0).unwrap();
+        let snap = s.snapshot(&d()).unwrap();
+        assert_eq!(snap["reserved_slots"], 0);
+        assert_eq!(snap["workers"][0]["standby"], true);
+        s.end_standby(&c.task_id).unwrap();
+        assert_eq!(s.list_workers(&d()).unwrap()[0]["standby"], false);
+        let follow = EnqueueRequest::parse(UnvalidatedEnqueueRequest {
+            title: "revise",
+            brief: "edit",
+            continuation_of_task_id: Some(&c.task_id),
+            ..UnvalidatedEnqueueRequest::default()
+        })
+        .unwrap();
+        let next = s
+            .enqueue_request_with_cmd(follow, None, None, false)
+            .unwrap();
+        assert_eq!(next["worker_id"], snap["workers"][0]["worker_id"]);
+    }
+
+    #[test]
     fn report_then_exit_is_done() {
         let mut s = Store::open_in_memory().unwrap();
         enqueue(&mut s, "t");
@@ -5108,6 +5238,32 @@ mod tests {
     }
 
     #[test]
+    fn archive_after_a_day_preserves_live_tasks_and_restores_without_running() {
+        let mut s = Store::open_in_memory().unwrap();
+        let queued = enqueue(&mut s, "queued");
+        let cancelled = enqueue(&mut s, "cancelled");
+        s.cancel_task(&cancelled).unwrap();
+        let now = now_secs();
+        s.conn
+            .execute("UPDATE tasks SET updated_at=?1", [now - 86_400])
+            .unwrap();
+        assert!(s.set_task_archived(&queued, true).is_err());
+        assert_eq!(s.archive_expired(now - 1).unwrap(), 0);
+        assert_eq!(s.archive_expired(now).unwrap(), 1);
+        assert_eq!(s.archive_expired(now).unwrap(), 0);
+        assert_eq!(s.archived_tasks(&d()).unwrap()[0]["task_id"], cancelled);
+        s.set_task_archived(&cancelled, false).unwrap();
+        assert_eq!(s.archive_expired(now).unwrap(), 0);
+        assert_eq!(s.task_status(&cancelled).unwrap(), TaskStatus::Cancelled);
+        s.set_task_archived(&cancelled, true).unwrap();
+        s.retry_task(&cancelled).unwrap();
+        assert_eq!(
+            s.snapshot(&d()).unwrap()["tasks"].as_array().unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
     fn finished_tasks_are_archived_per_space() {
         let mut s = Store::open_in_memory().unwrap();
         let work = space(&mut s, "Work");
@@ -5154,10 +5310,10 @@ mod tests {
         };
         let first_cmd = vec!["/bin/ryugu-cli".to_string(), "codex-worker".to_string()];
         let second_cmd = vec!["second".to_string()];
-        s.enqueue_request_with_cmd(request(), Some(&first_cmd), None)
+        s.enqueue_request_with_cmd(request(), Some(&first_cmd), None, false)
             .unwrap();
         let again = s
-            .enqueue_request_with_cmd(request(), Some(&second_cmd), None)
+            .enqueue_request_with_cmd(request(), Some(&second_cmd), None, false)
             .unwrap();
         assert_eq!(again["deduplicated"], true);
         let claim = s.claim_next().unwrap().unwrap();
@@ -5824,7 +5980,8 @@ mod tests {
             ..UnvalidatedEnqueueRequest::default()
         })
         .unwrap();
-        s.enqueue_request_with_cmd(req, None, Some(space)).unwrap()
+        s.enqueue_request_with_cmd(req, None, Some(space), false)
+            .unwrap()
     }
 
     fn reception_payload() -> Value {
@@ -6156,7 +6313,7 @@ mod tests {
                 ..UnvalidatedEnqueueRequest::default()
             })
             .unwrap();
-            s.enqueue_request_with_cmd(req, None, space)
+            s.enqueue_request_with_cmd(req, None, space, false)
         };
         let err = follow_up(Some(&d()), &mut s).unwrap_err();
         assert!(matches!(err, StoreError::Rejected("not_found", _)));

@@ -1588,6 +1588,7 @@ fn handle_method(
                     worker_name: text("worker_name"),
                     continuation_of_task_id: text("continuation_of_task_id"),
                     worker_cmd: params.get("worker_cmd"),
+                    keep_worker: params["keep_worker"] == true,
                 },
             )
         }
@@ -2248,10 +2249,29 @@ fn handle_method(
                 )
                 .map_err(store_err)
         }
-        "add_todo" => {
+        "end_standby" => {
             require(role, &[Role::Operator])?;
-            let space = param_space(daemon, params)?;
+            daemon
+                .lock_store()
+                .end_standby(param_str(params, "task_id")?)
+                .map_err(store_err)
+        }
+        "add_todo" => {
+            require(role, &[Role::Operator, Role::Reception, Role::Worker])?;
             let title = param_str(params, "title")?;
+            if *role == Role::Worker {
+                if params.get("space").is_some() {
+                    return Err((
+                        "invalid_argument",
+                        "worker TODOs use the worker's space".into(),
+                    ));
+                }
+                return daemon
+                    .lock_store()
+                    .add_worker_todo(param_str(params, "attempt_id")?, worker_token, title)
+                    .map_err(store_err);
+            }
+            let space = param_space(daemon, params)?;
             daemon
                 .lock_store()
                 .add_todo(&space, title)
@@ -2479,6 +2499,7 @@ struct EnqueueFields<'a> {
     worker_name: Option<&'a str>,
     continuation_of_task_id: Option<&'a str>,
     worker_cmd: Option<&'a Value>,
+    keep_worker: bool,
 }
 
 /// Shared by the socket handler and the manager's enqueue action. A
@@ -2533,7 +2554,7 @@ fn enqueue_task(daemon: &Daemon, f: &EnqueueFields) -> MethodResult {
     .map_err(|e| ("invalid_argument", e.to_string()))?;
     daemon
         .lock_store()
-        .enqueue_request_with_cmd(request, worker_cmd.as_deref(), f.space)
+        .enqueue_request_with_cmd(request, worker_cmd.as_deref(), f.space, f.keep_worker)
         .map_err(store_err)
 }
 
@@ -2545,7 +2566,7 @@ fn enqueue_task(daemon: &Daemon, f: &EnqueueFields) -> MethodResult {
 //   {"type":"reply","body":"..."}
 //   {"type":"enqueue","title":"...","brief":"...","repo_path":"..."?}
 //   {"type":"reset","body":"..."}   (close the current request thread)
-//   {"type":"task_op","op":"cancel|hold|resume|retry|resolve_fail|resolve_requeue","task_id":"..."}
+//   {"type":"task_op","op":"cancel|hold|resume|retry|priority|archive|restore|resolve_fail|resolve_requeue","task_id":"..."}
 //   {"type":"schedule","title":"...","brief":"...","kind":"interval","interval_secs":3600}
 //   {"type":"schedule","title":"...","brief":"...","kind":"daily","daily_hhmm":"09:00"}
 //   {"type":"schedule_op","op":"disable|enable|delete","schedule_id":"..."}
@@ -2593,6 +2614,42 @@ fn manager_loop(daemon: &Daemon) {
             }
         }
     }
+}
+
+// Preserve enqueue order for follow-ups. Bound additional evidence because
+// the Claude wrapper passes the entire turn as a single command argument.
+fn manager_tasks(tasks: &[Value]) -> Vec<Value> {
+    let mut rows: Vec<_> = tasks
+        .iter()
+        .map(|t| {
+            json!({
+                "priority": t["priority"],
+                "enqueue_seq": t["enqueue_seq"],
+                "updated_at": t["updated_at"],
+                "task_id": t["task_id"],
+                "worker_id": t["worker_id"],
+                "title": t["title"],
+                "status": t["status"],
+                "result_summary": t["result"]["summary"],
+            })
+        })
+        .collect();
+    let mut reports: Vec<_> = tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t["result"].is_object())
+        .collect();
+    reports.sort_unstable_by_key(|(i, t)| std::cmp::Reverse((t["updated_at"].as_i64(), *i)));
+    for (i, task) in reports.into_iter().take(5) {
+        for key in ["changed_files", "tests_run", "open_issues"] {
+            if let Some(value) = task["result"][key].as_str() {
+                let end = value.floor_char_boundary(512);
+                let suffix = if end < value.len() { "…" } else { "" };
+                rows[i][key] = json!(format!("{}{suffix}", &value[..end]));
+            }
+        }
+    }
+    rows
 }
 
 fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String> {
@@ -2656,13 +2713,11 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
             "hosts": daemon.cfg.rex_hosts.iter().filter(|h| h.name != "local").map(|h| json!({"name": h.name, "allowed_roots": h.allowed_roots})).collect::<Vec<_>>(),
             "worker_cmds": daemon.cfg.worker_cmds.keys().collect::<Vec<_>>(),
             "sidecar_presets": daemon.cfg.sidecar_cmds,
-            "tasks": tasks.iter().map(|t| json!({
-                "task_id": t["task_id"],
-                "worker_id": t["worker_id"],
-                "title": t["title"],
-                "status": t["status"],
-                "result_summary": t["result"]["summary"],
+            "archived_tasks": snap["archived_tasks"].as_array().into_iter().flatten().map(|t| json!({
+                "task_id": t["task_id"], "title": t["title"], "status": t["status"],
+                "updated_at": t["updated_at"],
             })).collect::<Vec<_>>(),
+            "tasks": manager_tasks(&tasks),
         })
     };
     let argv = &daemon.cfg.reception_argv;
@@ -2732,6 +2787,15 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
             }
             Some("enqueue") => {
                 let title = action["title"].as_str().unwrap_or("Untitled task");
+                let Some(priority) = action.get("priority").map_or(Some(0), Value::as_i64) else {
+                    let _ = daemon.lock_store().add_reception_message(
+                        space,
+                        "reception",
+                        "Could not enqueue: priority must be an integer",
+                        None,
+                    );
+                    continue;
+                };
                 let result = enqueue_task(
                     daemon,
                     &EnqueueFields {
@@ -2740,13 +2804,14 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                         brief: action["brief"].as_str().unwrap_or(""),
                         repo_path: action["repo_path"].as_str(),
                         host: manager_enqueue_host(&action, &turn.placement_host),
-                        priority: 0,
+                        priority,
                         idempotency_key: Some(&action_key),
                         origin_request_id: None,
                         worker_id: action["worker_id"].as_str(),
                         worker_name: action["worker_name"].as_str(),
                         continuation_of_task_id: action["continuation_of_task_id"].as_str(),
                         worker_cmd: action.get("worker_cmd"),
+                        keep_worker: action["keep_worker"] == true,
                     },
                 );
                 let mut store = daemon.lock_store();
@@ -2772,6 +2837,15 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                     ),
                 };
             }
+            Some("add_todo") => {
+                let title = action["title"].as_str().unwrap_or("").trim();
+                let mut store = daemon.lock_store();
+                let body = match store.add_todo(space, title) {
+                    Ok(_) => format!("TODO added: {title}"),
+                    Err(e) => format!("Could not add TODO: {e}"),
+                };
+                let _ = store.add_reception_message(space, "reception", &body, None);
+            }
             Some("task_op") => {
                 let op = action["op"].as_str().unwrap_or("");
                 let task_id = action["task_id"].as_str().unwrap_or("");
@@ -2779,6 +2853,24 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                     let mut store = daemon.lock_store();
                     owned_by(store.task_space(task_id), space, "task").map_err(|(_, e)| e)?;
                     let inner: Result<String, String> = match op {
+                        "priority" => {
+                            let n = action["priority"]
+                                .as_i64()
+                                .ok_or("priority must be an integer")?;
+                            let priority = Priority::new(n).map_err(|e| e.to_string())?;
+                            store
+                                .set_priority(task_id, priority)
+                                .map(|_| format!("priority set to {n}"))
+                                .map_err(|e| e.to_string())
+                        }
+                        "archive" | "restore" => store
+                            .set_task_archived(task_id, op == "archive")
+                            .map(|()| format!("{op}d"))
+                            .map_err(|e| e.to_string()),
+                        "end_standby" => store
+                            .end_standby(task_id)
+                            .map(|_| "standby ended".into())
+                            .map_err(|e| e.to_string()),
                         "hold" => store
                             .hold_task(task_id)
                             .map(|_| "held".into())
@@ -3084,8 +3176,9 @@ fn scheduler_loop(daemon: &Daemon) {
     loop {
         {
             let mut store = daemon.lock_store();
-            let keep = i64::from(store.worker_limit().get()) + 3;
-            let _ = store.archive_finished(keep);
+            if let Err(e) = store.archive_expired(store::now_secs()) {
+                eprintln!("ryugu-daemon: automatic archive failed: {e}");
+            }
             let _ = store.manager_alerts();
             if let Err(e) = store.fire_due_schedules(store::now_secs()) {
                 eprintln!("ryugu-daemon: schedule fire failed: {e}");
@@ -3667,6 +3760,27 @@ fn prepare_remote_and_spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manager_keeps_task_order_and_limits_recent_evidence() {
+        let tasks = (0..6)
+            .map(|i| {
+                json!({
+                    "task_id": i, "updated_at": 6-i,
+                    "result": {"summary":"ok", "tests_run":"passed", "changed_files":"a.rs",
+                               "open_issues":"未".repeat(200), "extra":"private"}
+                })
+            })
+            .collect::<Vec<_>>();
+        let rows = manager_tasks(&tasks);
+        assert_eq!(rows[0]["task_id"], 0);
+        assert_eq!(rows[0]["tests_run"], "passed");
+        assert_eq!(rows[0]["changed_files"], "a.rs");
+        assert_eq!(rows[0]["open_issues"], format!("{}…", "未".repeat(170)));
+        assert!(rows[0].get("extra").is_none());
+        assert_eq!(rows[5]["result_summary"], "ok");
+        assert!(rows[5].get("tests_run").is_none());
+    }
 
     #[test]
     fn worker_limit_request_is_a_number_in_range_or_auto() {

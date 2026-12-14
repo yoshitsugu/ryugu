@@ -18,7 +18,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,6 +28,48 @@ const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const ASYNC_WORKERS: usize = 4;
 const ASYNC_QUEUE: usize = 64;
+const SSH_STDERR_CAP: usize = 4096;
+
+/// Lock a client mutex, recovering from poisoning instead of
+/// cascading the panic into every later caller.
+///
+/// The only mutex locked through this helper guards the
+/// `AsyncClient` job receiver, which workers hold only while
+/// blocking in `recv`. The channel's internal state stays
+/// consistent if that panics, and the worst case is one job whose
+/// response never arrives; it is not resent automatically. Without
+/// recovery, one poisoned lock would kill all workers and leave a
+/// client that accepts submissions but never answers. This mirrors
+/// `lock_unpoisoned` in ryugu-daemon and rex-adapter; the crates
+/// share no dependency that could hold one copy.
+fn lock_unpoisoned<'a, T>(mutex: &'a Mutex<T>, what: &str) -> MutexGuard<'a, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            eprintln!("ryugu-client: {what} lock was poisoned by a panicked thread; recovering");
+            let guard = poisoned.into_inner();
+            mutex.clear_poison();
+            guard
+        }
+    }
+}
+
+/// Append `text` to `captured`, keeping only the last `cap` bytes.
+///
+/// The cut point is advanced to the next char boundary: draining
+/// at an arbitrary byte offset panics when it splits a multi-byte
+/// character, which would kill the SSH stderr capture thread and
+/// poison its lock.
+fn append_capped(captured: &mut String, text: &str, cap: usize) {
+    captured.push_str(text);
+    if captured.len() > cap {
+        let mut excess = captured.len() - cap;
+        while !captured.is_char_boundary(excess) {
+            excess += 1;
+        }
+        captured.drain(..excess);
+    }
+}
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -481,11 +523,7 @@ impl SshTunnel {
                         Ok(read) => {
                             let text = String::from_utf8_lossy(&chunk[..read]);
                             if let Ok(mut captured) = captured.lock() {
-                                captured.push_str(&text);
-                                if captured.len() > 4096 {
-                                    let excess = captured.len() - 4096;
-                                    captured.drain(..excess);
-                                }
+                                append_capped(&mut captured, &text, SSH_STDERR_CAP);
                             }
                         }
                     }
@@ -773,7 +811,7 @@ impl AsyncClient {
                 thread::spawn(move || {
                     loop {
                         let job = {
-                            let guard = receiver.lock().expect("client receiver lock");
+                            let guard = lock_unpoisoned(&receiver, "client receiver");
                             guard.recv()
                         };
                         let Ok(job) = job else {
@@ -933,6 +971,46 @@ mod tests {
         assert_eq!(result["pong"], true);
         server.join().unwrap();
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn append_capped_never_splits_a_character() {
+        // 2000 three-byte characters: the naive cut at
+        // len - 4096 = 1904 is not a char boundary and panics.
+        let mut captured = String::new();
+        append_capped(&mut captured, &"あ".repeat(2000), SSH_STDERR_CAP);
+        assert!(captured.len() <= SSH_STDERR_CAP);
+        assert!(captured.chars().all(|c| c == 'あ'));
+
+        // ASCII input is kept to exactly the cap, newest last.
+        let mut captured = "x".repeat(SSH_STDERR_CAP);
+        append_capped(&mut captured, "tail", SSH_STDERR_CAP);
+        assert_eq!(captured.len(), SSH_STDERR_CAP);
+        assert!(captured.ends_with("tail"));
+
+        // Under the cap nothing is dropped.
+        let mut captured = String::from("short");
+        append_capped(&mut captured, " text", SSH_STDERR_CAP);
+        assert_eq!(captured, "short text");
+    }
+
+    #[test]
+    fn poisoned_lock_is_recovered_once() {
+        let mutex = Arc::new(Mutex::new(41));
+        let holder = Arc::clone(&mutex);
+        let panicked = thread::spawn(move || {
+            let _guard = holder.lock().unwrap();
+            panic!("simulated panic while holding the lock");
+        });
+        assert!(panicked.join().is_err());
+        assert!(mutex.is_poisoned());
+
+        // Recovery returns the guarded value and clears the poison, so
+        // the next acquisition is an ordinary lock again.
+        assert_eq!(*lock_unpoisoned(&mutex, "test"), 41);
+        assert!(!mutex.is_poisoned());
+        *lock_unpoisoned(&mutex, "test") += 1;
+        assert_eq!(*mutex.lock().unwrap(), 42);
     }
 
     #[test]

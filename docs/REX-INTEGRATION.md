@@ -175,6 +175,24 @@ workspace):
 - A missing block or session makes `rex block inspect` exit 3 with
   `not found`; only that counts as already closed.
 - Claude Code accepts a `StopFailure` hook in `--settings`.
-- Not yet checked: whether the Artifact tool is available in an
-  interactive worker (no dummy HTML was tried, and nothing was published),
-  and the timing from `report-result` to the block closing on real Rex.
+- Checked 2026-12-14 on a real interactive worker: the Artifact tool
+  was not available in that session. No Artifact, ArtifactCheck,
+  ArtifactData or ArtifactComments tool was listed, and ToolSearch
+  found no matching deferred tool. The session showed no reason, so
+  whether authentication, organization policy or settings caused it
+  is unknown. Nothing was published. Interactive mode therefore does
+  not by itself make Artifacts available in this setup.
+- Checked 2026-12-14 on real Rex: about eight seconds from the result
+  report appearing as done to the agent block closing, which the
+  operator found acceptable. The roughly five-second sweep interval
+  needs no change for now.
+- Checked 2026-12-14: a kept worker in standby held no slot
+  and its block closed on `end-standby`. Its DETAIL
+  terminal showed nothing, so typing into the standby terminal and
+  where its permission prompts land remain unchecked on real
+  hardware.
+- Checked 2026-12-14: enqueueing against a brand-new git repository
+  started immediately with no trust screen and no warning, because
+  the worker runs in a worktree. The 60-second unstarted warning
+  therefore remains unexercised on real hardware; it is covered by
+  unit tests only.

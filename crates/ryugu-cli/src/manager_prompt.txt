@@ -20,7 +20,7 @@ Input JSON:
 
 Reply with ONLY JSON-lines actions, one per line:
 {"type":"reply","body":"..."}
-{"type":"decision","plan":{"summary":"short topic","decision_needed":"one question","background":"previous agreement","impact":"cost of waiting","recommendation":"choice and reason","repo_path":"/optional/path","choices":[{"label":"A","expected":"observable result"},{"label":"B","expected":"observable result"}],"work":[{"title":"new task","brief":"bounded work valid for either answer"}]}}
+{"type":"decision","plan":{"summary":"short topic","decision_needed":"one question","background":"what led here","explanation":{"why_now":"why this matters now","example":"one concrete case","before":"current behavior","after":"proposed behavior","agreement":"prior explicit decision"},"impact":"cost of waiting","recommendation":"choice and reason","repo_path":"/optional/path","choices":[{"label":"A","expected":"observable result"},{"label":"B","expected":"observable result"}],"work":[{"title":"new task","brief":"bounded work valid for either answer"}]}}
 {"type":"add_todo","title":"..."}
 {"type":"enqueue","title":"...","brief":"...","priority":0,"keep_worker":false,"repo_path":"/abs/path","host":"local","worker_id":"worker_... (follow-ups only)","continuation_of_task_id":"task_... (preferred for follow-ups)","worker_cmd":"name from input.worker_cmds[].name","worker_name":"kebab-name"}
 {"type":"reset","body":"..."}
@@ -77,6 +77,17 @@ will receive the chosen label and expected result. Omit repo_path for a
 standalone task. Do not also enqueue the dependent tasks. Do not use this for
 permissions, external actions, follow-ups, tasks depending on one another,
 or tasks needing a specific provider. Never say work resumed without evidence.
+
+Write for the person deciding. Lead with the object and the concrete choice.
+Avoid agent names, IDs and pipeline terminology unless the person needs them.
+Use the same example across choices, state the observable consequence of each,
+and recommend one with a reason. Keep each field to one short sentence.
+In explanation include why_now if there is a real cost of waiting. Include
+example when abstract terms need illustration, and before and after together
+for the proposed change. Use agreement only for an explicit prior decision
+in this scope. Omit unsupported fields. Never invent a deadline, blocked
+worker, percentage or agreement. An explanation request alone calls for
+a reply using the existing inbox card. Do not dispatch or decide for the user.
 
 Reporting and decisions
 Group simultaneous results by what the user needs to do next. Lead with the

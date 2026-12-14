@@ -2332,6 +2332,19 @@ impl Store {
         if !matches!(kind, "permission" | "question" | "reception_question") {
             return rejected("invalid_argument", "bad kind");
         }
+        if let Some(details) = payload.get("explanation") {
+            if kind == "permission" {
+                return rejected(
+                    "invalid_argument",
+                    "permission cards use the original request",
+                );
+            }
+            let details: ryugu_core::Explanation = serde_json::from_value(details.clone())
+                .map_err(|_| {
+                    StoreError::Rejected("invalid_argument", "invalid explanation".into())
+                })?;
+            details.validate()?;
+        }
         if let Some(choices) = payload.get("choices") {
             if kind == "permission" {
                 return rejected("invalid_argument", "permissions use allow and deny");

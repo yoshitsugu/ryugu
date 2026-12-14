@@ -465,6 +465,39 @@ mod tests {
         serde_json::from_value(json!({"summary":"export","decision_needed":"Which format?","recommendation":"CSV","impact":"two tasks","background":"data export","choices":[{"label":"CSV","expected":"comma separated"},{"label":"TSV","expected":"tab separated"}],"work":[{"title":"write","brief":"write exporter"},{"title":"test","brief":"add tests"}],"host":"local"})).unwrap()
     }
     #[test]
+    fn supporting_text_round_trips_without_permission_or_partial_comparisons() {
+        let mut s = Store::open_in_memory().unwrap();
+        let space = SpaceId::default_space();
+        let mut value = json!(example());
+        value["explanation"] = json!({"before":"one","after":"two","example":"a < b","agreement":"prior","why_now":"needed for export"});
+        let plan: DecisionPlan = serde_json::from_value(value.clone()).unwrap();
+        s.plan(&space, "context", &plan).unwrap();
+        let snap = s.snapshot(&space).unwrap();
+        assert_eq!(
+            snap["inbox"][0]["payload"]["explanation"],
+            value["explanation"]
+        );
+        let mut question = json!({"summary":"s","decision_needed":"d","background":"b","impact":"i","recommendation":"r","explanation":value["explanation"]});
+        assert!(
+            s.ask_human(None, None, "permission", &question, None)
+                .is_err()
+        );
+        s.ask_human(None, None, "question", &question, None)
+            .unwrap();
+        for bad in [
+            json!({"before":"one"}),
+            json!({"example":"a".repeat(501)}),
+            json!({"html":"x"}),
+        ] {
+            question["explanation"] = bad;
+            assert!(
+                s.ask_human(None, None, "question", &question, None)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn one_choice_releases_work_exactly_once() {
         let mut s = Store::open_in_memory().unwrap();
         let space = SpaceId::default_space();

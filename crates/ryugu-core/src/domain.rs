@@ -657,6 +657,47 @@ mod tests {
     }
 }
 
+/// Optional, plain text context saved with a question. Omit unknown facts.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Explanation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why_now: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub example: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agreement: Option<String>,
+}
+
+impl Explanation {
+    pub fn validate(&self) -> DomainResult<()> {
+        if self.before.is_some() != self.after.is_some() {
+            return Err(DomainError::new("before and after must be paired"));
+        }
+        for text in [
+            &self.why_now,
+            &self.example,
+            &self.before,
+            &self.after,
+            &self.agreement,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if text.trim().is_empty() || text.chars().count() > 500 || text.contains('\0') {
+                return Err(DomainError::new(
+                    "explanation fields must contain 1–500 characters",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// An immutable specification question. Work listed here is not runnable
 /// until the operator chooses an alternative. No permission semantics.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -667,6 +708,8 @@ pub struct DecisionPlan {
     pub background: String,
     pub impact: String,
     pub recommendation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<Explanation>,
     pub choices: Vec<Alternative>,
     pub work: Vec<PlannedWork>,
     pub host: String,
@@ -729,6 +772,9 @@ impl DecisionPlan {
             return Err(DomainError::new(
                 "decision fields must contain 1–1000 characters",
             ));
+        }
+        if let Some(explanation) = &self.explanation {
+            explanation.validate()?;
         }
         Alternative::validate_all(&self.choices)?;
         for work in &self.work {

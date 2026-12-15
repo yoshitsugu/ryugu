@@ -22,6 +22,9 @@ fn compare(ui: &Rc<Ui>, row: &Value, base: &Value) {
     let p = &ui.daily.detail;
     let plan = row["kind"] == "decision";
     let count = items(&q["work"]).len();
+    if items(&q["choices"]).iter().any(|c| c["preview"].is_array()) {
+        label(p, "操作後の表示例　·　手順の番号で切り替え", "brief-note");
+    }
     for (pair_index, pair) in items(&q["choices"]).chunks(2).enumerate() {
         let columns = Panel::new(gtk4::Orientation::Horizontal, 16);
         columns.set_homogeneous(true);
@@ -44,8 +47,11 @@ fn compare(ui: &Rc<Ui>, row: &Value, base: &Value) {
                 &title,
                 if recommended { "brief-head" } else { "heading" },
             );
+            super::evidence::preview(&card, &choice["preview"]);
             let effect = Panel::new(Vertical, 0);
-            effect.add_css_class("comparison");
+            if !choice["preview"].is_array() {
+                effect.add_css_class("comparison");
+            }
             effect.set_vexpand(true);
             label(&effect, field(choice, "expected"), "");
             card.append(&effect);

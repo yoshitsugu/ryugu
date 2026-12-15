@@ -2,6 +2,7 @@
 //! Buttons bind the revision that was displayed, even while polling.
 mod briefing;
 mod card;
+mod evidence;
 mod layout;
 use super::{
     MUTATION_TIMEOUT, Rc, RefCell, Ui, Value, adw, attention, call_async, force_refresh, glib,
@@ -394,6 +395,7 @@ pub fn refresh(ui: &Rc<Ui>) {
         s["space"]["name"],
         s["space"]["space_id"],
         s["worker_limit"],
+        (page == 1 && s["reserved_slots"].as_i64().unwrap_or(0) > 0).then(|| now_unix() / 60),
         s["inbox"],
         s["tasks"],
         s["workers"],
@@ -514,6 +516,9 @@ pub fn refresh(ui: &Rc<Ui>) {
             );
         }
     }
+    if matches!(page, 1 | 2) {
+        evidence::overview(&d.list, s, page);
+    }
     let rows = match page {
         0 => inbox,
         1 => {
@@ -600,6 +605,24 @@ pub fn refresh(ui: &Rc<Ui>) {
         });
         layout::item(&b, page, row, title, &tag, selected);
     }
+    if page == 2 {
+        let running = tasks
+            .iter()
+            .filter(|t| matches!(field(t, "status"), "queued" | "active" | "held"))
+            .collect::<Vec<_>>();
+        if !running.is_empty() {
+            label(&d.list, "レビューの準備", "pane-title");
+            for t in running.iter().take(8) {
+                jump(
+                    ui,
+                    &d.list,
+                    &format!("{}　{}", status(t), field(t, "title")),
+                    1,
+                    &t["task_id"],
+                );
+            }
+        }
+    }
     if page == 0 {
         layout::recent(ui, w);
     }
@@ -628,6 +651,15 @@ pub fn refresh(ui: &Rc<Ui>) {
             current.is_some_and(|r| briefing::waiting(s, r)),
             current.map(|r| briefing::recipients(s, r)),
             current.map(|r| briefing::owner(s, r))
+        ])
+    } else if page == 2 && current.is_some() {
+        json!([
+            page,
+            current,
+            s["workers"].as_array().map(|ws| ws
+                .iter()
+                .map(|w| (&w["worker_id"], &w["latest_task_id"], &w["title"]))
+                .collect::<Vec<_>>())
         ])
     } else {
         Value::Null
@@ -921,24 +953,10 @@ fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
 fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
     let p = &ui.daily.detail;
     let w = &s["workflow"];
+    layout::bar(p, PAGES[page], &time(&row["updated_at"]));
     label(p, field(row, "title"), "title-3");
     if page == 1 {
         label(p, status(row), "heading");
-        label(
-            p,
-            &format!(
-                "{}　更新 {}",
-                attention::inbox_owner(s, row),
-                time(&row["updated_at"])
-            ),
-            "dim-label",
-        );
-        if let Some(a) = items(&w["answers"]).iter().find(|a| {
-            a["attempt_id"].is_string() && a["attempt_id"] == row["attempt"]["attempt_id"]
-        }) {
-            label(p, &receipt(a), "heading");
-            section(p, "回答", &a["text"]);
-        }
         for i in items(&s["inbox"])
             .iter()
             .filter(|i| i["task_id"] == row["task_id"])
@@ -956,18 +974,67 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
                 },
             );
         }
-        section(p, "依頼", &row["brief"]);
+        if let Some(r) = items(&w["reviews"])
+            .iter()
+            .find(|r| r["task_id"] == row["task_id"])
+        {
+            jump(ui, p, "完了報告をレビューする →", 2, &r["task_id"]);
+        }
+        evidence::work(p, s, row);
+        if row["status"] == "active" && row["attempt"]["attempt_id"].is_string() {
+            let id = field(row, "task_id").to_owned();
+            let name = field(row, "title").to_owned();
+            button(ui, p, "ワーカー端末を開く", false, move |ui| {
+                ui.daily.toggle.set_active(false);
+                super::add_terminal_tab(ui, &id, &name);
+            });
+        }
+        if row["decision_id"].is_string() {
+            let brief = card::expandable(p, "依頼全文と決定事項");
+            label(&brief, field(row, "brief"), "");
+        } else {
+            section(p, "依頼", &row["brief"]);
+        }
         section(p, "結果", &row["result"]["summary"]);
     } else {
-        for (name, key) in [
-            ("選んだ仕様", "choice"),
-            ("期待した結果", "expected"),
-            ("完了報告", "summary"),
-            ("変更", "changed"),
-            ("テスト", "tests"),
-            ("未解決", "issues"),
-        ] {
-            section(p, name, &row[key]);
+        label(
+            p,
+            match field(row, "outcome") {
+                "changes" => "要修正として記録済み",
+                "accepted" => "報告を確認済み",
+                _ => "報告は未確認",
+            },
+            "brief-note",
+        );
+        if let Some(answer) = row["last_answer"]["text"].as_str() {
+            label(
+                p,
+                &format!(
+                    "作業中の最終回答　{}",
+                    field(&row["last_answer"], "question")
+                ),
+                "dim-label",
+            );
+            label(p, answer, "heading");
+        }
+        if let Some(choice) = row["choice"].as_str() {
+            label(p, &format!("選んだ仕様　{choice}"), "brief-head");
+        }
+        evidence::review(p, row);
+        if row["decision_id"].is_string() {
+            let related = evidence::related(s, row);
+            if related.len() > 1 {
+                label(p, "同じ判断に基づく作業", "heading");
+                for task in related {
+                    jump(
+                        ui,
+                        p,
+                        &format!("{}　{}", status(task), field(task, "title")),
+                        1,
+                        &task["task_id"],
+                    );
+                }
+            }
         }
         if row["diff_checked_at"].is_number() {
             label(
@@ -995,22 +1062,45 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
                 },
             );
         }
+        if row["outcome"] == "changes" {
+            let prompt = format!(
+                "「{}」を要修正にしました。完了報告と期待結果を比較し、修正方針を提案して。まだ着手しないでください。",
+                field(row, "title")
+            );
+            button(
+                ui,
+                p,
+                "修正方針を Manager に相談（下書き）",
+                false,
+                move |ui| {
+                    draft(ui, &prompt);
+                },
+            );
+        }
         if row["outcome"].is_null() {
             label(
                 p,
                 "この完了報告への評価を記録します。再実行やマージは行いません。",
                 "dim-label",
             );
+            let controls = Panel::new(gtk4::Orientation::Horizontal, 8);
+            p.append(&controls);
             for (text, outcome) in [
                 ("報告を確認済みにする", "accepted"),
                 ("要修正として記録", "changes"),
             ] {
-                action(
+                let btn = action_in(
                     ui,
+                    &controls,
                     text,
                     "check_result",
                     json!({"task_id":row["task_id"],"expected_revision":row["revision"],"outcome":outcome}),
                 );
+                btn.set_hexpand(true);
+                if outcome == "accepted" {
+                    btn.remove_css_class("flat");
+                    btn.add_css_class("suggested-action");
+                }
             }
         }
     }

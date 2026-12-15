@@ -48,3 +48,11 @@
 .daily .daily-content button.utility { border-color: transparent; background: transparent; }
 .daily .daily-content button.utility:hover { background: @ryugu_daily_control; }
 .daily .section { padding: 10px 0 2px; border-top: 1px solid @ryugu_daily_rule; }
+.daily .preview { background: @ryugu_daily_panel; border: 1px solid @ryugu_daily_border; border-radius: 5px; }
+.daily label.step-title { background: @ryugu_daily_control; font-weight: bold; padding: 6px 10px; }
+.daily .preview-row, .daily .steps { border-top: 1px solid @ryugu_daily_rule; padding: 5px 10px; }
+.daily .steps button { min-width: 24px; min-height: 22px; padding: 0; }
+.daily .steps button:checked { background: @ryugu_daily_selected; border-color: @ryugu_accent; }
+.daily progressbar.elapsed trough { min-height: 6px; background: @ryugu_daily_control; border-radius: 3px; }
+.daily progressbar.elapsed progress { min-height: 6px; background: @ryugu_accent; border-radius: 3px; }
+.daily progressbar.elapsed.complete progress { background: @ryugu_green; }

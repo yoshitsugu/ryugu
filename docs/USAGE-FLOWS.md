@@ -1,20 +1,16 @@
 # Ryugu daily usage flows
 
-This document separates flows that work with the current implementation
-(simulated reception and simulated or local-process workers) from flows
-expected after connecting a real agent.
+For current controls and shortcuts, see [Daily controls](../README.md#daily-controls).
+Some examples below use older panel names. Open **Manager と会話** with Alt+M
+for reception and **ワーカーとキュー** with Alt+5 for the full inbox and queue.
 
-## Assumptions
+## Daily setup
 
-- The daemon stays running (preferably under `systemd --user`). Open the app
-  only when needed.
-- Enter every request in natural language in RECEPTION on the left.
-- INBOX at the lower center holds requests for decisions and personal TODOs.
-- Apart from Allow, Deny, and comment replies, operate Ryugu through
-  natural-language instructions to reception.
+- Keep the daemon running. Open the app when you need it.
+- Send requests to the manager. The animated dots above the input show
+  when a message is sending or waiting for a reply.
+- Open **今日** with Alt+1 for questions, permissions, failed tasks and TODOs.
 
-A spinner next to MANAGER appears when you send a message and stays
-visible while the manager has queued or running requests in this space.
 The chat follows new messages when you are at the bottom. Scroll up to
 read earlier messages and return to the bottom to resume following.
 

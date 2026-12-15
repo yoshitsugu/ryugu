@@ -1006,16 +1006,14 @@ fn build_ui(app: &adw::Application) {
     let chat_entry = gtk4::Entry::new();
     chat_entry.set_placeholder_text(Some("Ask manager…"));
     chat_entry.set_hexpand(true);
-    chat_entry.set_height_request(28);
     let placement_dropdown = gtk4::DropDown::from_strings(&["⌂ local"]);
-    placement_dropdown.set_height_request(28);
     placement_dropdown.set_width_request(128);
     placement_dropdown.set_tooltip_text(Some("New worker placement"));
     let chat_send = gtk4::Button::with_label("➤");
     chat_send.add_css_class("suggested-action");
-    chat_send.set_height_request(28);
     chat_send.set_width_request(28);
     let chat_input_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    chat_input_row.set_height_request(34);
     chat_input_row.append(&placement_dropdown);
     chat_input_row.append(&chat_entry);
     chat_input_row.append(&chat_send);

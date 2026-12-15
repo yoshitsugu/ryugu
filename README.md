@@ -85,6 +85,20 @@ for Inbox permission prompts. Install it manually for a source build.
 The manager sends conversation and task context to Claude. Workers may
 send file contents, so review permissions before granting access.
 
+For new reports, the built-in Claude manager makes one additional background
+call when a summary exceeds 240 characters, has at least three nonempty lines,
+or mentions multiple `PR #` references. It sends the title, summary and open
+issues to Claude, with tools disabled. The daily view shows the main point,
+up to three actions and context alongside an expandable original. This
+best-effort step skips inputs over 16 KiB and may be dropped on restart or
+overload. The original report remains available even if summarization fails.
+Summaries cannot approve work or enqueue tasks.
+
+After completion, use **同じワーカーに追加質問** in the work or review view
+to submit a continuation to that worker. Ryugu records the follow-up as
+a task and resumes the session when available. Process workers expose a
+read-only log instead of a terminal.
+
 With the Rex backend (`"backend": "rex"`), a worker can instead run Claude
 Code interactively in its Rex block, so its terminal can be followed from
 DETAIL: `"worker_cmd": ["ryugu-cli", "claude-worker", "--interactive"]`.

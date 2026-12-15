@@ -232,34 +232,35 @@ pub(super) fn work(p: &Panel, s: &Value, row: &Value) {
 }
 
 pub(super) fn review(p: &Panel, row: &Value) {
-    let comparison = Panel::new(Horizontal, 12);
-    comparison.set_homogeneous(true);
-    for (caption, text, key) in [
-        ("選んだ案の期待結果", "expected", "expected_preview"),
-        ("ワーカーの完了報告", "summary", "reported_preview"),
-    ] {
-        let side = Panel::new(Vertical, 7);
-        label(&side, caption, "heading");
-        if row[text].is_string() {
-            label(&side, field(row, text), "");
-        } else {
-            label(&side, "記録なし", "brief-note");
-        }
-        if row[key].is_array() {
-            preview(&side, &row[key]);
-        }
-        comparison.append(&side);
+    let expected = field(row, "expected").trim();
+    let summary = field(row, "summary");
+    let planned = !items(&row["expected_preview"]).is_empty();
+    let observed = !items(&row["reported_preview"]).is_empty();
+    if !expected.is_empty() {
+        label(p, "選んだ案の期待結果", "heading");
+        label(p, expected, "");
     }
-    p.append(&comparison);
-    label(
-        p,
-        if row["reported_preview"].is_array() {
-            "右側はワーカーが報告した観測結果です。"
-        } else {
-            "実際の表示例は未報告です。テスト結果や差分を確認してください。"
-        },
-        "brief-note",
-    );
+    super::report::render(p, summary, &row["digest"]);
+    if planned || observed {
+        let comparison = Panel::new(Horizontal, 12);
+        comparison.set_homogeneous(true);
+        for (caption, key) in [
+            ("期待した表示", "expected_preview"),
+            ("ワーカーが確認した表示", "reported_preview"),
+        ] {
+            if items(&row[key]).is_empty() {
+                continue;
+            }
+            let side = Panel::new(Vertical, 7);
+            label(&side, caption, "heading");
+            preview(&side, &row[key]);
+            comparison.append(&side);
+        }
+        p.append(&comparison);
+        if !observed {
+            label(p, "実際の表示例は未報告です。", "brief-note");
+        }
+    }
     section(p, "テスト", &row["tests"]);
     section(p, "未解決", &row["issues"]);
     section(p, "変更", &row["changed"]);

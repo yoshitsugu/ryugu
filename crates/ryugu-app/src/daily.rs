@@ -4,6 +4,7 @@ mod briefing;
 mod card;
 mod evidence;
 mod layout;
+mod report;
 use super::{
     MUTATION_TIMEOUT, Rc, RefCell, Ui, Value, adw, attention, call_async, force_refresh, glib,
     json, mark_request_error, mark_selected_seen, now_unix, select_row, select_task, set_status,
@@ -1100,7 +1101,10 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
         } else {
             section(p, "依頼", &row["brief"]);
         }
-        section(p, "結果", &row["result"]["summary"]);
+        if let Some(summary) = row["result"]["summary"].as_str() {
+            label(p, "結果", "heading");
+            report::render(p, summary, &row["digest"]);
+        }
     } else {
         label(
             p,

@@ -159,6 +159,7 @@ pub(super) fn item(
     }
     body.append(&top);
     let subtitle = match page {
+        1 | 2 if row["digest"]["lead"].is_string() => field(&row["digest"], "lead"),
         1 if row["topic"].is_string() => field(row, "topic"),
         1 => field(row, "brief").lines().next().unwrap_or(""),
         2 => field(row, "summary"),

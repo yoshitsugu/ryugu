@@ -135,7 +135,10 @@ struct Ui {
     last_success_clock: RefCell<Option<String>>,
     last_error: RefCell<Option<String>>,
     snapshot_inflight: RefCell<bool>,
-    chat_spinner: gtk4::Spinner,
+    chat_activity: gtk4::Box,
+    chat_activity_label: gtk4::Label,
+    chat_sending: std::cell::Cell<bool>,
+    chat_revision: std::cell::Cell<u64>,
     chat_position: Rc<std::cell::Cell<spaces::ChatAt>>,
     callbacks: RefCell<HashMap<u64, Callback>>,
     chat_list: gtk4::ListBox,
@@ -210,6 +213,18 @@ row {
     color: @ryugu_text;
 }
 row:hover { background-color: @ryugu_hover; }
+@keyframes reply-pulse {
+    0%, 70%, 100% { opacity: 0.3; }
+    30% { opacity: 1; }
+}
+.reply-activity { margin: 4px 8px; color: @ryugu_secondary; }
+.reply-activity .reply-dot {
+    min-width: 5px; min-height: 5px; border-radius: 50%;
+    background: @ryugu_accent;
+    animation: reply-pulse 1.2s ease-in-out infinite;
+}
+.reply-activity .reply-dot:nth-child(2) { animation-delay: 150ms; }
+.reply-activity .reply-dot:nth-child(3) { animation-delay: 300ms; }
 spinner.working { -gtk-icon-size: 12px; color: @ryugu_cyan; }
 .status-dot { min-width: 6px; min-height: 6px; border-radius: 50%; background: @ryugu_muted; }
 .status-dot.done { background: @ryugu_green; }
@@ -1103,17 +1118,24 @@ fn build_ui(app: &adw::Application) {
     let chat_head = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     // Pane titles start 16px from the column edge.
     chat_head.set_margin_start(8);
-    let chat_spinner = gtk4::Spinner::new();
-    chat_spinner.add_css_class("working");
-    chat_spinner.set_visible(false);
-    chat_spinner.set_tooltip_text(Some("Waiting for manager reply"));
-    let heading = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    heading.append(&chat_title);
-    heading.append(&chat_spinner);
-    chat_head.append(&heading);
+    let chat_activity = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    chat_activity.add_css_class("reply-activity");
+    chat_activity.set_visible(false);
+    for _ in 0..3 {
+        let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        dot.set_valign(gtk4::Align::Center);
+        dot.add_css_class("reply-dot");
+        chat_activity.append(&dot);
+    }
+    let chat_activity_label = gtk4::Label::new(None);
+    chat_activity_label.set_margin_start(4);
+    chat_activity_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    chat_activity.append(&chat_activity_label);
+    chat_head.append(&chat_title);
     chat_head.append(&chat_meta);
     chat_pane.append(&chat_head);
     chat_pane.append(&chat_scroll);
+    chat_pane.append(&chat_activity);
     chat_pane.append(&chat_input_row);
     chat_pane.set_margin_start(8);
     chat_pane.set_margin_end(8);
@@ -1329,7 +1351,10 @@ fn build_ui(app: &adw::Application) {
         last_success_clock: RefCell::new(None),
         last_error: RefCell::new(None),
         snapshot_inflight: RefCell::new(false),
-        chat_spinner,
+        chat_activity,
+        chat_activity_label,
+        chat_sending: std::cell::Cell::default(),
+        chat_revision: std::cell::Cell::default(),
         chat_position,
         callbacks: RefCell::new(HashMap::new()),
         chat_list,
@@ -1653,7 +1678,7 @@ fn build_ui(app: &adw::Application) {
         let entry = chat_entry.clone();
         let send = move || {
             let text = entry.text().to_string();
-            if text.trim().is_empty() {
+            if text.trim().is_empty() || ui2.chat_sending.get() {
                 return;
             }
             let operation_id = {
@@ -1668,7 +1693,9 @@ fn build_ui(app: &adw::Application) {
             // The answer may come back after the operator moved to another
             // space; it then belongs to the space the text was typed in.
             let sent_in = ui2.state.borrow().space.clone();
-            show_manager_busy(&ui2, true);
+            ui2.chat_sending.set(true);
+            ui2.chat_activity_label.set_text("送信中");
+            ui2.chat_activity.set_visible(true);
             call_async(
                 &ui2,
                 "reception_send",
@@ -1688,7 +1715,10 @@ fn build_ui(app: &adw::Application) {
                         }
                         ui3.state.borrow_mut().manager_operation_id = None;
 
-                        entry2.set_text("");
+                        show_manager_busy(&ui3, true);
+                        if entry2.text().as_str() == text {
+                            entry2.set_text("");
+                        }
                         force_refresh(&ui3);
                     }
                     Err(error) => {
@@ -1939,7 +1969,7 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
     *ui.snapshot_inflight.borrow_mut() = true;
     let ui2 = Rc::clone(ui);
     let asked = ui.state.borrow().space.clone();
-    let sent = ui.state.borrow().manager_operation_id.clone();
+    let revision = ui.chat_revision.get();
     let params = spaces::with_space(ui, json!({"workflow":true}));
     call_async(ui, "snapshot", params, SNAPSHOT_TIMEOUT, move |result| {
         *ui2.snapshot_inflight.borrow_mut() = false;
@@ -1969,8 +1999,9 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
         }
         spaces::take_shown_space(&ui2, &snap);
         usage::update(&ui2, &snap);
-        // A snapshot requested before Send must not stop the new spinner.
-        if sent == ui2.state.borrow().manager_operation_id {
+        // Ignore polls started before acknowledgement, even when the
+        // operation ID has already returned to None.
+        if !ui2.chat_sending.get() && revision == ui2.chat_revision.get() {
             show_manager_busy(&ui2, snap["reception_busy"] == true);
         }
         let text = snap.to_string();
@@ -2424,8 +2455,13 @@ fn select_row(list: &gtk4::ListBox, id: Option<&String>) {
 }
 
 fn show_manager_busy(ui: &Ui, busy: bool) {
-    ui.chat_spinner.set_visible(busy);
-    ui.chat_spinner.set_spinning(busy);
+    if ui.chat_sending.replace(false) {
+        ui.chat_revision.set(ui.chat_revision.get() + 1);
+    }
+    if busy {
+        ui.chat_activity_label.set_text("受付済み・返信待ち");
+    }
+    ui.chat_activity.set_visible(busy);
 }
 
 fn rebuild_chat(ui: &Rc<Ui>, snap: &Value) {

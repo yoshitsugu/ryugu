@@ -213,6 +213,9 @@ pub trait WorkerBackend: Send + Sync {
     fn capture_block(&self, _handle: &str) -> Result<String, String> {
         Err("block capture requires the rex backend".into())
     }
+    fn send_block_key(&self, _handle: &str, _key: &str) -> Result<(), String> {
+        Err("terminal keys require the rex backend".into())
+    }
     fn send_block(&self, _handle: &str, _text: &str) -> Result<(), String> {
         Err("block input requires the rex backend".into())
     }
@@ -1032,6 +1035,18 @@ impl WorkerBackend for RexBackend {
                 String::from_utf8_lossy(&out.stderr).trim()
             ))
         }
+    }
+
+    fn send_block_key(&self, handle: &str, key: &str) -> Result<(), String> {
+        let target = Self::parse_handle(handle).ok_or("missing worker block target")?;
+        let output = self.run_rex_on(
+            target.server.as_deref(),
+            &["send-key", "-s", &target.session, "-b", &target.block, key],
+        )?;
+        if !output.status.success() {
+            return Err(format!("rex send-key exited {}", output.status));
+        }
+        Ok(())
     }
 
     fn send_block(&self, handle: &str, text: &str) -> Result<(), String> {

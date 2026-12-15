@@ -2208,10 +2208,19 @@ fn handle_method(
                 })),
             }
         }
-        "send_worker_input" => {
+        "send_worker_input" | "send_worker_key" => {
             require(role, &[Role::Operator])?;
             let task_id = param_str(params, "task_id")?;
-            let text = param_str(params, "text")?;
+            let key = method == "send_worker_key";
+            let text = if key {
+                param_str(params, "attempt_id")?;
+                match param_str(params, "key")? {
+                    k @ ("up" | "down" | "left" | "right" | "enter" | "escape") => k,
+                    _ => return Err(("invalid_argument", "unsupported terminal key".into())),
+                }
+            } else {
+                param_str(params, "text")?
+            };
             let target = daemon
                 .lock_store()
                 .worker_handle_for_attempt(
@@ -2226,11 +2235,13 @@ fn handle_method(
                 ));
             }
             match target["handle"].as_str() {
-                Some(handle) if daemon.cfg.backend_kind == "rex" => daemon
-                    .backend
-                    .send_block(handle, text)
-                    .map(|()| json!({"ok": true, "attempt_id": target["attempt_id"]}))
-                    .map_err(|e| ("internal", e)),
+                Some(handle) if daemon.cfg.backend_kind == "rex" => if key {
+                    daemon.backend.send_block_key(handle, text)
+                } else {
+                    daemon.backend.send_block(handle, text)
+                }
+                .map(|()| json!({"ok": true, "attempt_id": target["attempt_id"]}))
+                .map_err(|e| ("internal", e)),
                 _ => Err(("invalid_argument", "no rex worker for task".into())),
             }
         }

@@ -489,6 +489,23 @@ def main() -> int:
             },
         )
         check("terminal send", True)
+        target = {"task_id": first["task_id"], "attempt_id": attempt_id}
+        for key in ("down", "enter", "escape"):
+            h.ipc("send_worker_key", {**target, "key": key})
+        sent = [line.split() for line in (h.state / "fake-rex.log").read_text().splitlines()
+                if line.startswith("send-key ")]
+        check("worker navigation keys", [line[-1] for line in sent[-3:]] == ["down", "enter", "escape"])
+        check("keys pinned to worker", all(line[1] == "-s" and line[3] == "-b" and line[4].startswith("agent-")
+                                           for line in sent[-3:]))
+        for overrides, code in [({"key": "ctrl+c"}, "invalid_argument"),
+                                ({"key": "enter", "attempt_id": "old"}, "stale_target"),
+                                ({"key": "down", "attempt_id": None}, "invalid_argument")]:
+            try:
+                h.ipc("send_worker_key", {**target, **overrides})
+            except AssertionError as e:
+                check("invalid worker key or target rejected", code in str(e))
+            else:
+                raise AssertionError("accepted invalid terminal key request")
         h.cli(
             "answer",
             "--request",

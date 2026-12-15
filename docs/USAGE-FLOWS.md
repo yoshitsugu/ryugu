@@ -1,13 +1,13 @@
 # Ryugu daily usage flows
 
 For current controls and shortcuts, see [Daily controls](../README.md#daily-controls).
-Some examples below use older panel names. Open **Chat with manager** with Alt+M
+Some examples below use older panel names. Open **Chat with Chief** with Alt+M
 for reception and **Workers & queue** with Alt+5 for the full inbox and queue.
 
 ## Daily setup
 
 - Keep the daemon running. Open the app when you need it.
-- Send requests to the manager. The animated dots above the input show
+- Send requests to Chief. The animated dots above the input show
   when a message is sending or waiting for a reply.
 - Open **Today** with Alt+1 for questions, permissions, failed tasks and TODOs.
 
@@ -38,11 +38,11 @@ makes no additional API calls and skips remote connections and workers.
 
 ## Queue management
 
-Ask the manager to hold, resume, reprioritize, cancel or retry a task.
+Ask Chief to hold, resume, reprioritize, cancel or retry a task.
 Queued rows show dispatch order by priority and then arrival, subject
 to available workers and space limits. Done, failed and cancelled tasks
 move to the archive after 24 hours. Use **QUEUE → show archive** to see
-the latest 100 results. Ask the manager to archive a result early or
+the latest 100 results. Ask Chief to archive a result early or
 restore it for another 24 hours without re-running the task.
 
 ## Flow 1: Start the day
@@ -64,9 +64,9 @@ restore it for another 24 hours without re-running the task.
 In INBOX, click **+ TODO**, type a title and press Enter or click **Add**.
 The TODO stays in this space until you select it and click **Mark done**
 in DETAIL. Pending permissions and questions appear above TODOs.
-You can also ask the manager to add a TODO. A running worker can add a
+You can also ask Chief to add a TODO. A running worker can add a
 follow-up to its own space. The TODO stays after that worker exits.
-TODO cards are excluded from the manager's inbox context and do not
+TODO cards are excluded from Chief's inbox context and do not
 start workers or trigger alerts. Requests made in chat remain in chat history.
 Finish open TODOs before archiving the space.
 
@@ -82,9 +82,9 @@ ryugu-cli todo-done --request REQUEST_ID --revision 1
 
 1. Write the request in RECEPTION. Example:
    "Add tests for authentication."
-2. The Claude manager infers the target and completion criteria from
+2. Chief running on Claude Code infers the target and completion criteria from
    context. It asks a focused question only if an important detail is missing.
-3. Clear requests enter the queue immediately. The simulated manager
+3. Clear requests enter the queue immediately. The simulated Chief
    treats ordinary messages as separate tasks without inference.
 4. When a slot opens, a worker starts automatically (blue spinner). If a repository is
    specified, it works in a dedicated worktree and branch,
@@ -93,7 +93,7 @@ ryugu-cli todo-done --request REQUEST_ID --revision 1
    the request thread closes.
 
 For example, ask "Read ~/current/TODO.org and recommend what to do next."
-The Claude manager should preserve the path and omit the repository.
+Chief running on Claude Code should preserve the path and omit the repository.
 The worker uses a scratch directory. Check the host and file in the Inbox
 before approving an external read. The path refers to the worker's home,
 even when the GUI runs on a different computer. The worker should put
@@ -163,18 +163,18 @@ recommendation and impact.
   online adopted sessions and workers with open sidecars. Its counter shows
   reserved slots and the daemon-wide limit. QUEUE lists all requests.
   Select **Show all workers** to access earlier workers and their menus.
-- When the manager expects follow-up work, the worker stays on **standby**
+- When Chief expects follow-up work, the worker stays on **standby**
   after completion. This preserves its place in the list without holding
   an execution slot. Use **⋮ → End standby** to dismiss it. Its results
-  remain in QUEUE and the manager can still reuse the worker.
+  remain in QUEUE and Chief can still reuse the worker.
 - Give each new worker a lowercase kebab-case name of two or three words,
-  such as `haskell-fibonacci`. If the manager forgets to name it, the daemon
+  such as `haskell-fibonacci`. If Chief forgets to name it, the daemon
   creates a fallback name from the title.
 - Follow-ups such as "Show the code you just created" and "Fix that result"
   normally return to the most recent relevant worker. Even when phrased as a
   new request, do not create another worker if the work depends on an
   existing artifact or context.
-- Ask the manager to change the DETAIL sections and their order.
+- Ask Chief to change the DETAIL sections and their order.
   Examples: "Show only result, summary, and brief in DETAIL" and
   "Reset DETAIL to the defaults."
   Available sections are summary, brief, attempt, worktree, branch,
@@ -212,8 +212,8 @@ Submit the same task definition as a normal worker on a schedule.
 With the Rex backend, use `▦` at the upper right of the selected worker to
 start a sidecar in the same persistent session and worktree. You can view or
 stop existing sidecars, use the shell and git presets, or start an arbitrary
-command. You can also ask the manager, for example, to "Run the tests beside
-this worker." The manager can start only the presets named under
+command. You can also ask Chief, for example, to "Run the tests beside
+this worker." Chief can start only the presets named under
 `sidecar_cmds` in `~/.config/ryugu/config.json`; arbitrary commands are
 started from the GUI or `ryugu-cli sidecar --command`. A preset runs in the
 worker's worktree, so a test preset also runs whatever code the worker wrote
@@ -236,7 +236,7 @@ popover to stop the block.
 - Use ⇲ at the upper right of the UI to choose a host (local or a configured
   remote host) and adopt an existing Rex session as a worker. From the CLI,
   use `ryugu-cli rex-sessions` and `ryugu-cli adopt --session LABEL`.
-- For remote placement, choose the host in the selector beside the manager
+- For remote placement, choose the host in the selector beside the chat
   input before sending the request. The selection is sent as structured
   data and is authoritative for new workers; follow-ups stay on their
   existing worker's host. From the CLI, use `ryugu-cli chat --host build
@@ -249,16 +249,16 @@ popover to stop the block.
 
 ## Flow 10.5: Spaces
 
-A space keeps one area of work apart: its own manager conversation,
+A space keeps one area of work apart: its own conversation with Chief,
 workers, INBOX and schedules. Everything from before spaces is in the
 `default` space. Worker slots and the worker limit are shared by all
 spaces.
 
 1. Add a space: `ryugu-cli space-add --name work [--icon I] [--color C]
    [--repo PATH] [--host H] [--instructions TEXT] [--cap N]`. New workers that
-   the space's manager starts run on its host, and the manager uses its
+   Chief starts in this space run on its host, and Chief uses its
    repository when a request is about it. `enqueue` and schedules do not
-   use them. The instructions go to its manager on every turn.
+   use them. The instructions go to Chief on every turn.
 2. Work in it with `--space work` on `chat`, `chat-log`, `status`,
    `inbox`, `enqueue`, `adopt`, `schedule` and `schedules`, or set
    `RYUGU_SPACE=work` for a shell. Without either, commands use
@@ -282,7 +282,7 @@ spaces.
    with its tasks and what it asked you, to another space.
    `ryugu-cli space-archive --space N` takes a space off the rail once
    none of its tasks is queued, held, running or waiting on you, its
-   manager has no turn queued or running, and no sidecar is open; the
+   Chief has no turn queued or running, and no sidecar is open; the
    default space cannot be archived. Its workers, tasks and chat are
    kept. Its schedules wait, and enqueueing to its workers, opening a
    sidecar on one, or retrying or resuming its tasks is refused until it
@@ -303,7 +303,7 @@ spaces.
    archive it; with the keyboard, focus it and press the Menu key or
    Shift+F10. A muted space is drawn faded. A worker's ⋮ menu moves it
    to another space.
-7. MANAGER's title also opens a menu of the spaces, with the shown
+7. Chief's title also opens a menu of the spaces, with the shown
    space's Edit, Mute, Mark all as read and Archive. Hide the rail from
    the ⚙ menu (Show spaces) or with Ctrl+Shift+S; the status bar then
    adds what needs you in the other spaces. Notifications come from every
@@ -312,7 +312,7 @@ spaces.
 
 ## Flow 11: Move the control device from desktop to laptop
 
-1. Leave the daemon and manager state running normally on the desktop.
+1. Leave the daemon and Chief state running normally on the desktop.
 2. Start `ryugu-app --profile desktop` on the laptop. The GUI starts SSH Unix
    socket forwarding and becomes Connected after an authenticated handshake
    and snapshot retrieval.
@@ -323,7 +323,7 @@ spaces.
    becomes Disconnected and changes are disabled. Use `Reconnect` when
    needed, or explicitly switch to `⌂ Local`. Local is a separate state on
    the laptop daemon; desktop state is not synchronized to it.
-5. If the response to a manager message or diff comment is lost, retry with
+5. If the response to a message to Chief or diff comment is lost, retry with
    the same operation ID to avoid duplicate execution. Inbox answers and
    terminal input are not resent automatically; refresh and check the state.
 

@@ -3,11 +3,11 @@
 [![CI](https://github.com/yoshitsugu/ryugu/actions/workflows/ci.yml/badge.svg)](https://github.com/yoshitsugu/ryugu/actions/workflows/ci.yml)
 
 Ryugu (竜宮) is a Linux desktop app for managing coding agents.
-Give the manager a request, then open **Today** to see which workers
-need your input. You can answer a question, review a result and ask the
-same worker to continue without repeating the task.
+Your **Chief of Staff** (Chief) delegates work, summarizes reports and
+brings decisions to **Today**. Answer a question, review a result or ask
+the same worker to continue without repeating the task.
 
-[Try the demo](#try-the-demo) · [Set up Claude Code](docs/RUNNING-RYUGU.md#use-claude-code-for-real-requests) · [Daily controls](#daily-controls) · [Connect over SSH](docs/RUNNING-RYUGU.md#connect-to-another-manager)
+[Try the demo](#try-the-demo) · [Set up Claude Code](docs/RUNNING-RYUGU.md#use-claude-code-for-real-requests) · [Daily controls](#daily-controls) · [Connect over SSH](docs/RUNNING-RYUGU.md#connect-to-another-chief)
 
 ![Today shows a worker asking for an export format, with CSV and JSON choices and a personal TODO in the list.](docs/ui.png)
 
@@ -62,7 +62,7 @@ Workers run as your user. Use trusted repositories and review the
 
 | I want to… | Open | Shortcut |
 | --- | --- | --- |
-| Ask the manager to start work | Chat with manager | Alt+M |
+| Ask Chief to start work | Chat with Chief | Alt+M |
 | Answer a question, retry a failure or manage TODOs | Today | Alt+1 |
 | Check progress or inspect a worker | Work | Alt+2 |
 | Review a report or a diff | Review | Alt+3 |
@@ -91,7 +91,7 @@ Workers run as your user. Use trusted repositories and review the
 - [Usage flows](docs/USAGE-FLOWS.md) · [Daily workflow plan](docs/DAILY-WORKFLOW-PLAN.md)
 - [Worker limits](docs/RUNNING-RYUGU.md#worker-limits) · [Local state and worktrees](docs/RUNNING-RYUGU.md#local-state-and-worktrees) · [Usage limits](docs/USAGE-FLOWS.md#usage-limits)
 - [Rex integration](docs/REX-INTEGRATION.md) · [Remote GUI](docs/REMOTE-GUI-DESIGN.md) · [Windows and WSL2](docs/WSL2-WINDOWS.md)
-- [Manager design](docs/MANAGER.md) · [Domain model](docs/DOMAIN-MODEL.md) · [UI design rules](docs/UI-DESIGN-RULES.md) · [UI research](docs/UI-COGNITIVE-LOAD.md)
+- [Chief of Staff](docs/MANAGER.md) · [Domain model](docs/DOMAIN-MODEL.md) · [UI design rules](docs/UI-DESIGN-RULES.md) · [UI research](docs/UI-COGNITIVE-LOAD.md)
 
 <details>
 <summary>Architecture and development checks</summary>

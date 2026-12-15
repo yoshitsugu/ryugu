@@ -1,10 +1,10 @@
 # Running Ryugu
 
-[First run](../README.md#try-the-demo) · [Claude Code](#use-claude-code-for-real-requests) · [Interactive terminals](#interactive-terminals) · [Remote manager](#connect-to-another-manager) · [Worker limits](#worker-limits) · [Safety](#safety-model)
+[First run](../README.md#try-the-demo) · [Claude Code](#use-claude-code-for-real-requests) · [Interactive terminals](#interactive-terminals) · [Remote Chief](#connect-to-another-chief) · [Worker limits](#worker-limits) · [Safety](#safety-model)
 
 ## Use Claude Code for real requests
 
-**Use trusted repositories.** Workers run as your user. The manager sends
+**Use trusted repositories.** Workers run as your user. Chief sends
 conversation and task context to Claude, and workers may send file contents.
 Read the [safety model](#safety-model) before granting access.
 
@@ -39,7 +39,7 @@ connection, worker command and Claude settings.
 
 ### What gets sent for report summaries
 
-For new reports, the built-in Claude manager makes one additional background
+For new reports, Chief running on Claude Code makes one additional background
 call when a summary exceeds 240 characters, has at least three nonempty lines,
 or mentions multiple `PR #` references. It sends the title, summary and open
 issues to Claude, with tools disabled. The daily view shows the main point,
@@ -57,7 +57,7 @@ whether to trust a repository, review the prompt in the terminal yourself.
 Ryugu reports a worker that has not started after a minute. See
 [Rex integration](REX-INTEGRATION.md#implemented-interactive-claude-code-workers).
 
-To keep print mode as the default and let the manager choose interactive
+To keep print mode as the default and let Chief choose interactive
 mode per task, configure both commands in `worker_cmds`.
 
 ```json
@@ -72,7 +72,7 @@ mode per task, configure both commands in `worker_cmds`.
 }
 ```
 
-The manager picks the interactive command only for work the user will
+Chief picks the interactive command only for work the user will
 intervene in midway or wants to follow in the terminal. Code changes,
 investigation, review and unattended work stay on the default.
 
@@ -86,9 +86,11 @@ trust prompt automatically. Older local daemons without key support can
 use the local Rex CLI when the live block is uniquely identified.
 Use **Back to overview** to return to the task without closing its terminal.
 
-## Connect to another manager
+<a id="connect-to-another-manager"></a>
 
-Each daemon has one manager. Add a connection profile per daemon and
+## Connect to another Chief
+
+Each daemon has one Chief. Add a connection profile per daemon and
 switch using the GUI connection menu. Follow the
 [SSH and token setup](WSL2-WINDOWS.md#6-place-the-operator-token-and-connection-profile)
 on the client. Copy [the profile template](../packaging/profile.example.json)
@@ -127,10 +129,10 @@ automatically.
   a remote host must be under that host's `rex_hosts[].allowed_roots`. A host
   without them accepts no `repo_path`. A config file with unknown keys or
   wrong types stops the daemon instead of being ignored.
-- The manager agent can run commands only by name. It uses worker commands from
+- Chief can run commands only by name. It uses worker commands from
   `worker_cmds` and sidecars from `sidecar_cmds` in the config file.
   Arbitrary commands need the operator (GUI or `ryugu-cli`). A preset such
-  as `cargo test` still runs code in the worker's worktree, and the manager
+  as `cargo test` still runs code in the worker's worktree, and Chief
   can start it without a permission card, so add presets with that in mind.
 - Remote GUI access uses SSH-forwarded Unix sockets, not a public TCP port.
 

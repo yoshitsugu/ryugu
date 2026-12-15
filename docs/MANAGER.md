@@ -1,9 +1,16 @@
-# Manager role
+# Chief of Staff
 
-The manager is Ryugu's single point of contact when many workers run
-behind it: it keeps the human's cognitive load bounded.
+**Chief** is the user's single point of contact in each Ryugu space.
+One agent coordinates the workers and acts as a secretary. Chief decides
+what to delegate, keeps track of prior decisions and summarizes what
+needs the user's attention.
 
-Responsibilities:
+The UI calls this role Chief. Configuration keys such as `manager_cmd`,
+the `claude-manager` command and the daemon protocol keep their existing
+names for compatibility.
+
+## Responsibilities
+
 - Manage resources: workers, queue, schedules, worker limit, pause.
 - Keep work flowing: delegate, follow up on existing workers (context
   continuity), retry/hold/cancel when appropriate.
@@ -39,9 +46,9 @@ Responsibilities:
   their attempt is active.
 - Name every new worker with a short lowercase kebab-case
   `worker_name` (2-3 words). Never use the task title as the worker
-  name. The daemon also enforces a fallback name if the manager omits
+  name. The daemon also enforces a fallback name if Chief omits
   one.
-- Customize DETAIL only when the user asks. The manager may set the
+- Customize DETAIL only when the user asks. Chief may set the
   ordered visible sections from the daemon's bounded section list, or
   reset them to defaults.
 - Treat `placement_host` as the user's authoritative structured choice
@@ -49,8 +56,8 @@ Responsibilities:
   host.
 - Select worker and sidecar commands only by name from the configured
   `worker_cmds` and `sidecar_cmds`. The daemon rejects arbitrary
-  manager-supplied argv and shell commands. The manager input lists
-  each worker command as `{name, interactive}`; the manager picks an
+  arguments and shell commands supplied by Chief. The input to Chief lists
+  each worker command as `{name, interactive}`; Chief picks an
   interactive command per task only when the user will intervene
   midway or wants to follow the terminal, and otherwise leaves the
   configured default (print mode) in place. Follow-ups keep their
@@ -60,7 +67,7 @@ Responsibilities:
 
 ## Delegation and reporting
 
-The built-in Claude manager uses [the embedded prompt](../crates/ryugu-cli/src/manager_prompt.txt).
+Chief running on Claude Code uses [the embedded prompt](../crates/ryugu-cli/src/manager_prompt.txt).
 On each turn, reconstruct pending work and decisions from the space snapshot.
 Answer status questions directly. Give workers the goal, scope, constraints,
 acceptance checks and exact permissions up front. Parallel tasks need
@@ -71,13 +78,13 @@ the daemon includes up to 512 bytes each of changes, tests and outstanding
 issues alongside the summary. An ellipsis indicates truncation. Attribute
 evidence to the worker and flag missing verification. Ask the same worker
 for a targeted check when necessary. Use INBOX for pending decisions and
-a single TODO for a concrete later action. The manager runs on user turns
+a single TODO for a concrete later action. Chief runs on user turns
 and cannot independently inspect worktrees or watch CI.
 
 Spaces:
-- Each space has its own manager conversation, and a turn sees only its
+- Each space has its own conversation with Chief, and a turn sees only its
   space: the conversation, workers, tasks, schedules and INBOX of that
-  space (`input.space` names it). The manager never refers to or acts
+  space (`input.space` names it). Chief never refers to or acts
   on another space. The daemon rejects a follow-up, task operation,
   sidecar, handoff or schedule operation aimed at another space's
   worker, task or schedule, and reports it as not found.
@@ -89,11 +96,11 @@ Spaces:
   `pause`, `limit` and `detail_config` actions change every space.
 - `input.space.worker_cap`, when set, is how many of the space's tasks
   run at once; the rest wait in the queue while other spaces' tasks
-  start. The operator sets it; the manager cannot change it.
+  start. The operator sets it; Chief cannot change it.
 - Alerts go to the space of the task's worker and are paced per space.
-- The boundary holds only for the manager's actions. Calls made with the
+- The boundary holds only for Chief's actions. Calls made with the
   reception token are not bound to a space. The daemon does not pass
-  that token to the manager, and the manager must not read it from the
+  that token to Chief, and Chief must not read it from the
   state directory.
 
 Operating lessons:
@@ -124,5 +131,5 @@ Operating lessons:
   intentions into the system (queue, schedules, alerts) instead of
   asking the user to remember.
 - Autonomy: preserve the user's agency; explain consequential
-  choices, make manager actions auditable and reversible where
+  choices, make actions by Chief auditable and reversible where
   possible, and calibrate trust by reporting uncertainty plainly.

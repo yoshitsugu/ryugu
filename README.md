@@ -36,6 +36,10 @@ Use **Alt+1** through **Alt+4** for Today, work status, reviews and handoff.
 **Alt+↑** and **Alt+↓** move between items. In a question, **A** to **D**
 focus a choice and Enter sends it; permission requests have no such key.
 Failed tasks stay in Today until you retry or dismiss them.
+Use **あとで** to defer a question, a decision or a personal TODO. Times are
+shown in your local time zone. A deferred TODO returns to the list without
+a notification. Deferring a question does not free its worker slot.
+Open **元の依頼** on a question or review to check the task brief when available.
 **Alt+M** focuses the manager. Drag the left edge of the chat to resize it.
 The divider also accepts Left, Right and Home (reset).
 

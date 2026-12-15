@@ -87,6 +87,10 @@ pub(super) fn operator(daemon: &Daemon, method: &str, p: &Value) -> MethodResult
                 .decide(&space, id, revision()?, choice)
                 .map_err(store_err)
         }
+        "answer_questions" => daemon
+            .lock_store()
+            .answer_questions(&space, &p["targets"], param_str(p, "text")?)
+            .map_err(store_err),
         "set_reminder" => daemon
             .lock_store()
             .remind(&space, request()?, revision()?, number("until")?)

@@ -2894,6 +2894,18 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::answer_inbox_in(&tx, request_id, expected_revision, answer, actor)?;
+        tx.commit()?;
+        Ok(json!({"ok": true}))
+    }
+
+    fn answer_inbox_in(
+        tx: &rusqlite::Transaction<'_>,
+        request_id: &str,
+        expected_revision: i64,
+        answer: &Value,
+        actor: &str,
+    ) -> StoreResult<()> {
         let row = tx
             .query_row(
                 "SELECT status, revision, attempt_id, kind FROM inbox_items WHERE request_id=?1",
@@ -2960,12 +2972,11 @@ impl Store {
             )?;
         }
         Self::event(
-            &tx,
+            tx,
             "inbox_answered",
             &json!({"request_id": request_id, "actor": actor}),
         )?;
-        tx.commit()?;
-        Ok(json!({"ok": true}))
+        Ok(())
     }
 
     fn task_status(&self, task_id: &str) -> StoreResult<TaskStatus> {
@@ -5136,6 +5147,102 @@ mod tests {
         enqueue(&mut s, "t");
         s.set_paused(true).unwrap();
         assert!(s.claim_next().unwrap().is_none());
+    }
+
+    #[test]
+    fn batch_answer_is_atomic_and_each_worker_acknowledges_separately() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.set_worker_limit(WorkerLimitSetting::Manual(WorkerLimit::new(4).unwrap()))
+            .unwrap();
+        let other = space(&mut s, "other");
+        let mut targets = vec![];
+        let mut claims = vec![];
+        for title in ["export", "test", "unrelated", "permission"] {
+            enqueue(&mut s, title);
+            let c = s.claim_next().unwrap().unwrap();
+            let card = json!({"summary":"format","decision_needed":"choose","background":"export","impact":"files","recommendation":"csv"});
+            let r = s
+                .ask_human(
+                    Some(&c.attempt_id),
+                    Some(&c.capability),
+                    if title == "permission" {
+                        "permission"
+                    } else {
+                        "question"
+                    },
+                    &card,
+                    None,
+                )
+                .unwrap();
+            targets.push(json!({"request_id":r["request_id"],"attempt_id":c.attempt_id,"expected_revision":1}));
+            claims.push(c);
+        }
+        let permission = targets.pop().unwrap();
+        // Even a late state update cannot turn a permission into a question.
+        s.progress(
+            &claims[3].attempt_id,
+            &claims[3].capability,
+            "waiting_question",
+        )
+        .unwrap();
+        assert!(
+            s.answer_questions(&d(), &json!([targets[0], permission]), "csv")
+                .is_err()
+        );
+        let pair = json!(&targets[..2]);
+        assert!(s.answer_questions(&other, &pair, "csv").is_err());
+        assert!(s.answer_questions(&d(), &pair, " ").is_err());
+        assert!(
+            s.answer_questions(&d(), &json!([targets[0], targets[0]]), "csv")
+                .is_err()
+        );
+        for (k, v) in [
+            ("attempt_id", json!("gone")),
+            ("expected_revision", json!(2)),
+        ] {
+            let mut bad = pair.clone();
+            bad[1][k] = v;
+            assert!(s.answer_questions(&d(), &bad, "csv").is_err());
+        }
+        s.remind(
+            &d(),
+            targets[2]["request_id"].as_str().unwrap(),
+            1,
+            now_secs() + 60,
+        )
+        .unwrap();
+        targets[2]["expected_revision"] = json!(2);
+        assert!(s.answer_questions(&d(), &json!(&targets), "csv").is_err());
+        assert_eq!(s.recent_answers(&d(), 30).unwrap(), Vec::<Value>::new());
+        s.answer_questions(&d(), &pair, "csv").unwrap();
+        assert!(s.answer_questions(&d(), &pair, "json").is_err());
+        s.received(
+            targets[0]["request_id"].as_str().unwrap(),
+            &claims[0].attempt_id,
+            &claims[0].capability,
+        )
+        .unwrap();
+        let a = s.recent_answers(&d(), 30).unwrap();
+        assert_eq!(a.len(), 2);
+        assert!(
+            a.iter()
+                .all(|r| r["text"] == "csv" && r["group_id"] == targets[0]["request_id"])
+        );
+        assert_eq!(a.iter().filter(|r| r["received_at"].is_number()).count(), 1);
+        s.report_result(
+            &claims[0].attempt_id,
+            &claims[0].capability,
+            &json!({"summary":"exported"}),
+        )
+        .unwrap();
+        assert_eq!(
+            s.workflow_snapshot(&d()).unwrap()["reviews"][0]["last_answer"],
+            json!({"question":"format","text":"csv"})
+        );
+        assert_eq!(
+            s.snapshot(&d()).unwrap()["inbox"].as_array().unwrap().len(),
+            2
+        );
     }
 
     #[test]

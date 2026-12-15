@@ -9,6 +9,10 @@ use ryugu_core::DecisionPlan;
 pub(super) const SCHEMA: &str = "
 CREATE INDEX IF NOT EXISTS answered_questions_by_attempt
     ON inbox_items(attempt_id, answered_at DESC) WHERE kind='question' AND status='answered';
+CREATE TABLE IF NOT EXISTS answer_groups(
+    request_id TEXT PRIMARY KEY REFERENCES inbox_items(request_id) ON DELETE CASCADE,
+    group_id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS decision_work(
     task_id TEXT PRIMARY KEY REFERENCES tasks(id),
     request_id TEXT NOT NULL REFERENCES inbox_items(request_id),
@@ -342,12 +346,72 @@ impl Store {
         Ok(json!({"ok":true}))
     }
 
+    // Only the operator can declare that these particular outstanding
+    // questions have the same answer. Nothing is inferred from their wording.
+    pub fn answer_questions(
+        &mut self,
+        space: &SpaceId,
+        targets: &Value,
+        text: &str,
+    ) -> StoreResult<Value> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Target {
+            request_id: String,
+            attempt_id: String,
+            expected_revision: i64,
+        }
+        if !targets
+            .as_array()
+            .is_some_and(|v| (2..=8).contains(&v.len()))
+            || text.trim().is_empty()
+            || text.chars().count() > 4000
+        {
+            return rejected(
+                "invalid_argument",
+                "2〜8件を選び、4000文字以内で回答してください。",
+            );
+        }
+        let Ok(targets) = serde_json::from_value::<Vec<Target>>(targets.clone()) else {
+            return rejected("invalid_argument", "invalid question targets");
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let answer = json!({"text":text});
+        Self::require_space(&tx, space)?;
+        let group = &targets[0].request_id;
+        for t in &targets {
+            let waiting:bool=tx.query_row("SELECT EXISTS(
+                SELECT 1 FROM inbox_items i JOIN tasks t ON t.id=i.task_id
+                JOIN workers w ON w.id=t.worker_id JOIN attempts a ON a.task_id=t.id AND a.id=i.attempt_id
+                WHERE w.space_id=?1 AND i.request_id=?2 AND a.id=?3 AND i.kind='question'
+                AND i.status='open' AND (i.remind_at IS NULL OR i.remind_at<=unixepoch())
+                AND t.status='active' AND a.slot_released_at IS NULL AND a.agent_state='waiting_question'
+                AND a.attempt_no=(SELECT MAX(attempt_no) FROM attempts WHERE task_id=t.id))",
+                params![space.as_str(),t.request_id,t.attempt_id],|r|r.get(0))?;
+            if !waiting {
+                return rejected(
+                    "conflict",
+                    "回答待ちの対象が変わりました。一括回答は保存されていません。",
+                );
+            }
+            Self::answer_inbox_in(&tx, &t.request_id, t.expected_revision, &answer, "operator")?;
+            tx.execute(
+                "INSERT INTO answer_groups(request_id,group_id) VALUES(?1,?2)",
+                params![t.request_id, group],
+            )?;
+        }
+        tx.commit()?;
+        Ok(json!({"answered":targets.len()}))
+    }
+
     pub fn recent_answers(&self, space: &SpaceId, limit: u32) -> StoreResult<Vec<Value>> {
         let mut stmt = self.conn.prepare(
             "SELECT i.request_id,i.payload_json,i.answer_json,i.answered_at,i.received_at,i.resumed_at,i.attempt_id,i.kind,
             EXISTS(SELECT 1 FROM attempts a WHERE a.id=i.attempt_id AND t.status='done'
-                AND a.attempt_no=(SELECT MAX(attempt_no) FROM attempts WHERE task_id=t.id))
-            FROM inbox_items i LEFT JOIN tasks t ON t.id=i.task_id LEFT JOIN workers w ON w.id=t.worker_id
+                AND a.attempt_no=(SELECT MAX(attempt_no) FROM attempts WHERE task_id=t.id)),t.id,t.title,g.group_id
+            FROM inbox_items i LEFT JOIN answer_groups g ON g.request_id=i.request_id LEFT JOIN tasks t ON t.id=i.task_id LEFT JOIN workers w ON w.id=t.worker_id
             WHERE COALESCE(w.space_id,i.space_id)=?1 AND i.status='answered' AND i.kind IN ('decision','question','reception_question')
             ORDER BY i.answered_at DESC,i.rowid DESC LIMIT ?2")?;
         let answers = stmt
@@ -363,6 +427,9 @@ impl Store {
                     "resumed_at":r.get::<_,Option<i64>>(5)?,
                     "attempt_id":r.get::<_,Option<String>>(6)?,
                     "completed":r.get::<_,bool>(8)?,
+                    "task_id":r.get::<_,Option<String>>(9)?,
+                    "title":r.get::<_,Option<String>>(10)?,
+                    "group_id":r.get::<_,Option<String>>(11)?,
                     "kind":r.get::<_,String>(7)?,
                     "tasks":a["tasks"],
                     "queued":a["tasks"].as_array().map(Vec::len)
@@ -447,7 +514,7 @@ impl Store {
         let order = if cursor.is_none() { "DESC" } else { "ASC" };
         let sql=format!("SELECT e.seq,e.created_at,e.event_type,
                 COALESCE(json_extract(i.payload_json,'$.summary'),t.title),
-                json_extract(e.payload_json,'$.task_status')
+                json_extract(e.payload_json,'$.task_status'),it.title
             FROM events e LEFT JOIN tasks t ON t.id=json_extract(e.payload_json,'$.task_id')
             LEFT JOIN inbox_items i ON i.request_id=json_extract(e.payload_json,'$.request_id')
             LEFT JOIN tasks it ON it.id=i.task_id LEFT JOIN workers w ON w.id=COALESCE(it.worker_id,t.worker_id)
@@ -461,7 +528,8 @@ impl Store {
                 Ok(json!({
                     "seq":r.get::<_,i64>(0)?, "at":r.get::<_,i64>(1)?,
                     "kind":r.get::<_,String>(2)?, "title":r.get::<_,Option<String>>(3)?,
-                    "status":r.get::<_,Option<String>>(4)?
+                    "status":r.get::<_,Option<String>>(4)?,
+                    "work":r.get::<_,Option<String>>(5)?
                 }))
             })?
             .collect::<Result<Vec<_>, _>>()?;

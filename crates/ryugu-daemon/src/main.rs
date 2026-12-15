@@ -1682,6 +1682,7 @@ fn handle_method(
             let store = daemon.lock_store();
             let mut snap = store.snapshot(&space).map_err(store_err)?;
             snap["workflow_supported"] = json!(true);
+            snap["batch_answers_supported"] = json!(true);
             if params["workflow"] == true {
                 snap["workflow"] = store.workflow_snapshot(&space).map_err(store_err)?;
             }
@@ -2321,8 +2322,8 @@ fn handle_method(
                 .add_todo(&space, title)
                 .map_err(store_err)
         }
-        "propose_plan" | "decide_plan" | "set_reminder" | "check_result" | "check_diff"
-        | "acknowledge_day" => {
+        "answer_questions" | "propose_plan" | "decide_plan" | "set_reminder" | "check_result"
+        | "check_diff" | "acknowledge_day" => {
             require(role, &[Role::Operator])?;
             workflow::operator(daemon, method, params)
         }

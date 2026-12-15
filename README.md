@@ -33,6 +33,9 @@ comparing alternatives do not send requests to the model.
 
 Use **Alt+1** through **Alt+4** for Today, work status, reviews and handoff.
 **Alt+5** opens worker management, queues, the inbox and schedules.
+**Alt+↑** and **Alt+↓** move between items. In a question, **A** to **D**
+focus a choice and Enter sends it; permission requests have no such key.
+Failed tasks stay in Today until you retry or dismiss them.
 **Alt+M** focuses the manager. Drag the left edge of the chat to resize it.
 The divider also accepts Left, Right and Home (reset).
 
@@ -104,8 +107,9 @@ best-effort step skips inputs over 16 KiB and may be dropped on restart or
 overload. The original report remains available even if summarization fails.
 Summaries cannot approve work or enqueue tasks.
 
-After completion, use **同じワーカーに追加質問** in the work or review view
-to submit a continuation to that worker. Ryugu records the follow-up as
+After completion, use **同じワーカーに続きを頼む** in the work or review view
+to submit a continuation to that worker. **質問だけする** in the same dialog
+asks the worker to answer without changing anything. Ryugu records the follow-up as
 a task and resumes the session when available. Process workers expose a
 read-only log instead of a terminal.
 

@@ -1,6 +1,6 @@
 //! Derive the next action from this space's live facts. Prose on the
 //! card may explain a recommendation but cannot change its urgency.
-use super::{Value, field, items};
+use super::{Value, attention, field, items};
 use std::cmp::Reverse;
 
 pub(super) fn waiting(s: &Value, r: &Value) -> bool {
@@ -25,10 +25,15 @@ fn releases(r: &Value) -> usize {
 }
 
 pub(super) fn ordered(s: &Value) -> Vec<&Value> {
-    let mut rows = items(&s["inbox"]).iter().collect::<Vec<_>>();
+    let mut rows = items(&s["inbox"])
+        .iter()
+        .chain(items(&s["tasks"]).iter().filter(|t| attention::stuck(t)))
+        .collect::<Vec<_>>();
     rows.sort_by_cached_key(|r| {
         let urgency = if r["remind_at"].is_number() {
-            5
+            6
+        } else if attention::stuck(r) {
+            4
         } else if r["kind"] == "permission" {
             0
         } else if waiting(s, r) {
@@ -36,7 +41,7 @@ pub(super) fn ordered(s: &Value) -> Vec<&Value> {
         } else if releases(r) > 0 {
             2
         } else if r["kind"] == "todo" {
-            4
+            5
         } else {
             3
         };
@@ -48,6 +53,32 @@ pub(super) fn ordered(s: &Value) -> Vec<&Value> {
         )
     });
     rows
+}
+
+/// Requests and stuck tasks share the list, so each is known by its own id.
+pub(super) fn id(r: &Value) -> &str {
+    r["request_id"]
+        .as_str()
+        .unwrap_or_else(|| field(r, "task_id"))
+}
+
+pub(super) fn title(r: &Value) -> &str {
+    if r["request_id"].is_string() {
+        field(&r["payload"], "summary")
+    } else {
+        field(r, "title")
+    }
+}
+
+/// The row that moved up into the answered one's `place`, so items skipped on
+/// purpose come back only after the rest.
+pub(super) fn next<'a>(rows: &[&'a Value], place: usize) -> Option<&'a Value> {
+    let open = |r: &&&Value| r["remind_at"].is_null();
+    rows.iter()
+        .skip(place)
+        .find(open)
+        .or_else(|| rows.iter().find(open))
+        .copied()
 }
 
 pub(super) fn reason(s: &Value, r: &Value) -> String {
@@ -80,12 +111,9 @@ pub(super) fn summary(s: &Value, rows: &[&Value]) -> (String, String) {
         .iter()
         .filter(|r| r["kind"] != "todo" && r["remind_at"].is_null())
         .count();
-    let stuck = tasks
-        .iter()
-        .filter(|t| t["status"] == "needs_attention")
-        .count();
+    let stuck = rows.iter().filter(|r| attention::stuck(r)).count();
     if let Some(r) = rows.first()
-        && open > 0
+        && open > stuck
     {
         let priority = if r["kind"] == "permission" {
             "権限の確認"
@@ -95,10 +123,10 @@ pub(super) fn summary(s: &Value, rows: &[&Value]) -> (String, String) {
             "判断"
         };
         return (
-            if open + stuck == 1 {
+            if open == 1 {
                 format!("{priority}が1件あります")
             } else {
-                format!("要対応{}件　まずは{priority}", open + stuck)
+                format!("要対応{open}件　まずは{priority}")
             },
             reason(s, r),
         );
@@ -106,7 +134,7 @@ pub(super) fn summary(s: &Value, rows: &[&Value]) -> (String, String) {
     if stuck > 0 {
         return (
             format!("{stuck}件の作業に確認が必要です"),
-            "作業状況で停止の原因を確認してください。".into(),
+            "原因を見て、やり直すか終えるかを選んでください。".into(),
         );
     }
     if s["workflow_supported"] == true && !s["workflow"].is_object() {
@@ -221,6 +249,31 @@ mod tests {
         assert_eq!(releases(rows[0]), 2);
         assert!(summary(&s, &rows).1.contains("2件"));
         assert_eq!(rows.last().unwrap()["remind_at"], 99);
+    }
+    #[test]
+    fn unseen_failure_waits_below_questions_and_above_todos() {
+        let mut s = json!({"tasks":[
+            {"task_id":"t","title":"batch","status":"failed","seen":false}],
+            "inbox":[{"request_id":"q","kind":"todo"},{"request_id":"r","kind":"question"}]});
+        let ids = |s: &Value| {
+            ordered(s)
+                .iter()
+                .map(|r| id(r).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&s), ["r", "t", "q"]);
+        assert!(summary(&s, &ordered(&s)).0.contains("要対応2件"));
+        s["tasks"][0]["seen"] = json!(true);
+        assert_eq!(ids(&s), ["r", "q"]);
+    }
+    #[test]
+    fn next_keeps_the_place_then_returns_to_skipped_items() {
+        let (a, b) = (json!({"request_id":"a"}), json!({"request_id":"b"}));
+        let later = json!({"request_id":"c","remind_at":9});
+        let rows = [&a, &b, &later];
+        assert_eq!(next(&rows, 1), Some(&b));
+        assert_eq!(next(&rows, 2), Some(&a));
+        assert_eq!(next(&[&later], 0), None);
     }
     #[test]
     fn equal_priority_keeps_oldest_first_and_pause_does_not_promise_a_start() {

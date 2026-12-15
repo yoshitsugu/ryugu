@@ -17,6 +17,12 @@ pub fn task_unseen(task: &Value) -> bool {
     has_result(task["status"].as_str().unwrap_or("")) && task["seen"] == false
 }
 
+/// Whether `task` stopped without a result and waits for the operator to
+/// restart or dismiss it.
+pub fn stuck(task: &Value) -> bool {
+    task["status"] == "needs_attention" || (task["status"] == "failed" && task_unseen(task))
+}
+
 /// A worker can have a newer queued follow-up while it still owns a slot.
 pub fn visible_worker(worker: &Value) -> bool {
     worker["active_task_id"].is_string()
@@ -76,8 +82,7 @@ pub fn unseen_count(snap: &Value) -> usize {
     })
 }
 
-/// Open inbox items, plus tasks that need attention without an inbox item
-/// (an attempt the daemon lost track of, for example).
+/// Open inbox items, plus tasks that stopped without an inbox item.
 pub fn needs_you_count(snap: &Value) -> usize {
     let inbox = snap["inbox"]
         .as_array()
@@ -85,12 +90,9 @@ pub fn needs_you_count(snap: &Value) -> usize {
         .flatten()
         .filter(|item| item["kind"] != "todo" && item["remind_at"].is_null())
         .count();
-    let stuck = snap["tasks"].as_array().map_or(0, |tasks| {
-        tasks
-            .iter()
-            .filter(|t| t["status"] == "needs_attention")
-            .count()
-    });
+    let stuck = snap["tasks"]
+        .as_array()
+        .map_or(0, |tasks| tasks.iter().filter(|t| stuck(t)).count());
     inbox + stuck
 }
 
@@ -182,6 +184,7 @@ pub fn shown_request<'a>(snap: &'a Value, selected: Option<&str>) -> Option<&'a 
 
 /// The task the detail pane shows, with its revision, if its result is
 /// unseen. An open inbox selection takes the pane, so nothing is seen then.
+/// A stuck task stays unseen: looking at a failure does not resolve it.
 pub fn unseen_shown_task(
     snap: &Value,
     selected_request: Option<&str>,
@@ -191,7 +194,7 @@ pub fn unseen_shown_task(
         return None;
     }
     let task = task_by_id(snap, selected_task?)?;
-    if !task_unseen(task) {
+    if !task_unseen(task) || stuck(task) {
         return None;
     }
     Some((
@@ -553,10 +556,11 @@ mod tests {
             &json!([{"request_id": "r1"}, {"request_id": "r2"}]),
             &json!([
                 {"task_id": "t1", "status": "needs_attention"},
-                {"task_id": "t2", "status": "failed"},
+                {"task_id": "t2", "status": "failed", "seen": true},
+                {"task_id": "t3", "status": "failed", "seen": false},
             ]),
         );
-        assert_eq!(needs_you_count(&s), 3);
+        assert_eq!(needs_you_count(&s), 4);
     }
 
     #[test]
@@ -566,8 +570,10 @@ mod tests {
             &json!([
                 {"task_id": "t1", "status": "done", "seen": false, "revision": 4},
                 {"task_id": "t2", "status": "done", "seen": true, "revision": 2},
+                {"task_id": "t3", "status": "failed", "seen": false, "revision": 3},
             ]),
         );
+        assert_eq!(unseen_shown_task(&s, None, Some("t3")), None);
         // The open inbox item takes the pane.
         assert_eq!(unseen_shown_task(&s, Some("r1"), Some("t1")), None);
         // An answered item has left the inbox; the task shows again.

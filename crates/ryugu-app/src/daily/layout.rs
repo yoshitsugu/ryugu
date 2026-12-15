@@ -124,7 +124,11 @@ pub(super) fn navigation(ui: &Rc<Ui>, s: &Value, page: usize, counts: [usize; 4]
     button(ui, nav, "ワーカーとキュー", managing, |ui| {
         ui.daily.operations();
     });
-    label(nav, "Alt + 1–4　移動\nAlt + M　相談", "shortcuts");
+    label(
+        nav,
+        "Alt + 1–4　移動\nAlt + ↑↓　前後の項目\nA–D　選んで Enter\nAlt + M　相談",
+        "shortcuts",
+    );
 }
 
 pub(super) fn item(
@@ -154,6 +158,7 @@ pub(super) fn item(
         1 if row["topic"].is_string() => field(row, "topic"),
         1 => field(row, "brief").lines().next().unwrap_or(""),
         2 => field(row, "summary"),
+        _ if q.is_null() => field(row, "brief").lines().next().unwrap_or(""),
         _ => field(q, "impact"),
     };
     let details = if subtitle.is_empty() {

@@ -70,6 +70,7 @@ fn compare(ui: &Rc<Ui>, row: &Value, base: &Value) {
                 args["answer"] = json!({"text":name});
                 action_in(ui, &card, &format!("{letter} で回答"), "answer_inbox", args)
             };
+            ui.daily.choices.borrow_mut().push(select.clone());
             select.set_tooltip_text(Some(name));
             if let Some(l) = select.child().and_downcast::<gtk4::Label>() {
                 l.set_xalign(0.5);

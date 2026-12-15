@@ -682,7 +682,8 @@ const SPACE_SELECT: &str = concat!(
             WHERE i.status='open' AND i.kind!='todo' AND (i.remind_at IS NULL OR i.remind_at<=unixepoch())
               AND COALESCE(w.space_id, i.space_id)=s.id)
          + (SELECT COUNT(*) FROM tasks t LEFT JOIN workers w ON w.id=t.worker_id
-            WHERE t.archived=0 AND t.status='needs_attention'
+            WHERE t.archived=0
+              AND (t.status='needs_attention' OR (t.status='failed' AND t.seen_revision < t.revision))
               AND COALESCE(w.space_id, 'space_default')=s.id),
            (SELECT COUNT(*) FROM workers w
             WHERE w.archived=0 AND w.space_id=s.id
@@ -714,7 +715,7 @@ fn space_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "last_read_message_id": last_read,
         "muted": r.get::<_, i64>(10)? != 0,
         // Same counts as the GUI's own: open inbox items plus tasks stuck
-        // without one; workers whose latest result is unseen.
+        // without one, unseen failures included; workers whose latest result is unseen.
         "needs_you": r.get::<_, i64>(11)?,
         "unseen": r.get::<_, i64>(12)?,
         "unread": last_reply > last_read,
@@ -6984,6 +6985,7 @@ mod tests {
         }
         // Both failed results are unseen in their own space only.
         assert_eq!(s.space(&work).unwrap()["unseen"], 2);
+        assert_eq!(s.space(&work).unwrap()["needs_you"], 2);
         assert_eq!(s.space(&d()).unwrap()["unseen"], 0);
         s.manager_alerts().unwrap();
         let alerts = |s: &Store, space: &SpaceId| {

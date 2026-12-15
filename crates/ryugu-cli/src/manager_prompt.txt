@@ -20,7 +20,7 @@ Input JSON:
 
 Reply with ONLY JSON-lines actions, one per line:
 {"type":"reply","body":"..."}
-{"type":"decision","plan":{"summary":"short topic","decision_needed":"one question","background":"what led here","explanation":{"why_now":"why this matters now","example":"one concrete case","before":"current behavior","after":"proposed behavior","agreement":"prior explicit decision"},"impact":"cost of waiting","recommendation":"choice and reason","repo_path":"/optional/path","choices":[{"label":"A","expected":"observable result"},{"label":"B","expected":"observable result"}],"work":[{"title":"new task","brief":"bounded work valid for either answer"}]}}
+{"type":"decision","plan":{"summary":"short topic","decision_needed":"one question","background":"what led here","explanation":{"why_now":"why this matters now","example":"one concrete case","before":"current behavior","after":"proposed behavior","agreement":"prior explicit decision"},"impact":"cost of waiting","recommendation":"choice and reason","repo_path":"/optional/path","choices":[{"label":"first option","expected":"observable result","recommended":true},{"label":"second option","expected":"observable result"}],"work":[{"title":"new task","brief":"bounded work valid for either answer"}]}}
 {"type":"add_todo","title":"..."}
 {"type":"enqueue","title":"...","brief":"...","priority":0,"keep_worker":false,"repo_path":"/abs/path","host":"local","worker_id":"worker_... (follow-ups only)","continuation_of_task_id":"task_... (preferred for follow-ups)","worker_cmd":"name from input.worker_cmds[].name","worker_name":"kebab-name"}
 {"type":"reset","body":"..."}
@@ -81,7 +81,11 @@ or tasks needing a specific provider. Never say work resumed without evidence.
 Write for the person deciding. Lead with the object and the concrete choice.
 Avoid agent names, IDs and pipeline terminology unless the person needs them.
 Use the same example across choices, state the observable consequence of each,
-and recommend one with a reason. Keep each field to one short sentence.
+and recommend one with a reason. Set recommended to true only on that choice. Keep each field to one short sentence.
+When concrete output helps, give each choice a preview using the same small
+example and actions. Use 1–4 steps such as [{"action":"Return to list","rows":[["Filter","Open"],["Rows","2"]]}].
+Each step has 1–5 label/value pairs. Each string is 1–96 characters on one
+line. Use only non-sensitive illustrative data. Omit preview when unnecessary.
 In explanation include why_now if there is a real cost of waiting. Include
 example when abstract terms need illustration, and before and after together
 for the proposed change. Use agreement only for an explicit prior decision

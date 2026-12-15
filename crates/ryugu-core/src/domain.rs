@@ -718,7 +718,39 @@ pub struct DecisionPlan {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct PreviewStep {
+    pub action: String,
+    pub rows: Vec<[String; 2]>,
+}
+impl PreviewStep {
+    pub fn validate(steps: &[Self]) -> DomainResult<()> {
+        let valid = |text: &str| {
+            !text.trim().is_empty()
+                && text.chars().count() <= 96
+                && !text.chars().any(char::is_control)
+        };
+        if !(1..=4).contains(&steps.len())
+            || steps.iter().any(|step| {
+                !valid(&step.action)
+                    || !(1..=5).contains(&step.rows.len())
+                    || step.rows.iter().flatten().any(|s| !valid(s))
+            })
+        {
+            return Err(DomainError::new(
+                "preview requires 1–4 actions with 1–5 pairs of short plain text values",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Alternative {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<Vec<PreviewStep>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recommended: bool,
     pub label: String,
     pub expected: String,
 }
@@ -732,12 +764,18 @@ pub struct PlannedWork {
 
 impl Alternative {
     pub fn validate_all(choices: &[Self]) -> DomainResult<()> {
+        if choices.iter().filter(|c| c.recommended).count() > 1 {
+            return Err(DomainError::new("only one choice can be recommended"));
+        }
         if !(2..=4).contains(&choices.len()) {
             return Err(DomainError::new("expected 2–4 choices"));
         }
         let description =
             |s: &str| !s.trim().is_empty() && s.chars().count() <= 1000 && !s.contains('\0');
         for (i, choice) in choices.iter().enumerate() {
+            if let Some(steps) = &choice.preview {
+                PreviewStep::validate(steps)?;
+            }
             if !description(&choice.label)
                 || choice.label.chars().count() > 80
                 || choice.label.chars().any(char::is_control)

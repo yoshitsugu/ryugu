@@ -7,6 +7,8 @@ use super::{
 use ryugu_core::DecisionPlan;
 
 pub(super) const SCHEMA: &str = "
+CREATE INDEX IF NOT EXISTS answered_questions_by_attempt
+    ON inbox_items(attempt_id, answered_at DESC) WHERE kind='question' AND status='answered';
 CREATE TABLE IF NOT EXISTS decision_work(
     task_id TEXT PRIMARY KEY REFERENCES tasks(id),
     request_id TEXT NOT NULL REFERENCES inbox_items(request_id),
@@ -110,6 +112,9 @@ impl Store {
                 return rejected("invalid_argument", "unknown option");
             };
             receipt["text"] = json!(option.label);
+            if let Some(preview) = &option.preview {
+                receipt["preview"] = json!(preview);
+            }
             for work in &plan.work {
                 let brief = format!(
                     "{}\n\n決定事項　{}\n選択　{}\n期待する結果　{}\nこの決定は外部操作への許可を含みません。",
@@ -374,13 +379,18 @@ impl Store {
             "SELECT t.id,t.title,t.revision,t.result_json,d.expected,c.outcome,t.worker_id,t.archived,t.updated_at,
                 json_extract(i.answer_json,'$.text'),COUNT(*) FILTER(WHERE c.outcome IS NULL) OVER(),
                 (SELECT MAX(dc.checked_at) FROM diff_checks dc JOIN attempts a ON a.id=dc.attempt_id
-                 WHERE a.task_id=t.id AND dc.revision=t.revision)
+                 WHERE a.task_id=t.id AND dc.revision=t.revision),
+                (SELECT json_object('question',json_extract(q.payload_json,'$.summary'),'text',json_extract(q.answer_json,'$.text'))
+                 FROM inbox_items q WHERE q.kind='question' AND q.status='answered'
+                 AND q.attempt_id=(SELECT id FROM attempts WHERE task_id=t.id ORDER BY attempt_no DESC LIMIT 1)
+                 ORDER BY q.answered_at DESC,q.rowid DESC LIMIT 1),
+                json_extract(i.answer_json,'$.preview'),i.request_id
             FROM tasks t JOIN workers w ON w.id=t.worker_id LEFT JOIN decision_work d ON d.task_id=t.id
             LEFT JOIN inbox_items i ON i.request_id=d.request_id AND i.space_id=w.space_id
             LEFT JOIN result_checks c ON c.task_id=t.id AND c.revision=t.revision
             WHERE w.space_id=?1 AND t.status='done' AND t.result_json IS NOT NULL
             AND (d.task_id IS NOT NULL OR c.task_id IS NOT NULL OR t.archived=0)
-            ORDER BY c.outcome IS NOT NULL,t.updated_at DESC,t.rowid DESC LIMIT 100")?;
+            ORDER BY c.outcome IS NOT NULL,c.outcome='accepted',t.updated_at DESC,t.rowid DESC LIMIT 100")?;
         let mut unchecked = 0i64;
         let reviews = stmt
             .query_map([space.as_str()], |r| {
@@ -393,9 +403,13 @@ impl Store {
                     "revision":r.get::<_,i64>(2)?,
                     "summary":result["summary"],
                     "tests":result["tests_run"],
+                    "reported_preview":result["preview"],
+                    "expected_preview":r.get::<_,Option<String>>(13)?.and_then(|v|serde_json::from_str::<Value>(&v).ok()),
+                    "decision_id":r.get::<_,Option<String>>(14)?,
                     "changed":result["changed_files"],
                     "issues":result["open_issues"],
                     "diff_checked_at":r.get::<_,Option<i64>>(11)?,
+                    "last_answer":r.get::<_,Option<String>>(12)?.and_then(|v|serde_json::from_str::<Value>(&v).ok()),
                     "choice":r.get::<_,Option<String>>(9)?,
                     "expected":r.get::<_,Option<String>>(4)?,
                     "outcome":r.get::<_,Option<String>>(5)?,
@@ -495,6 +509,57 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn only_selected_preview_reaches_review_and_observations_stay_separate() {
+        let mut s = Store::open_in_memory().unwrap();
+        let space = SpaceId::default_space();
+        let mut plan = example();
+        let expected = json!([{"action":"Open","rows":[["Count","2"]]}]);
+        let observed = json!([{"action":"Open","rows":[["Count","18"]]}]);
+        plan.choices[1].preview = Some(serde_json::from_value(expected.clone()).unwrap());
+        let r = s.plan(&space, "preview", &plan).unwrap();
+        s.decide(&space, r["request_id"].as_str().unwrap(), 1, Some(1))
+            .unwrap();
+        let c = s.claim_next().unwrap().unwrap();
+        let snap = s.snapshot(&space).unwrap();
+        assert_eq!(snap["tasks"][0]["choice"], "TSV");
+        assert!(snap["tasks"][0]["attempt"]["started_at"].is_number());
+        for bad in [
+            json!([]),
+            json!([{"action":"Test","rows":[["","x"]]}]),
+            json!([{"action":"Test","rows":[["k","v"]],"html":"x"}]),
+        ] {
+            assert!(
+                s.report_result(
+                    &c.attempt_id,
+                    &c.capability,
+                    &json!({"summary":"test","preview":bad})
+                )
+                .is_err()
+            );
+        }
+        s.report_result(
+            &c.attempt_id,
+            &c.capability,
+            &json!({"summary":"failed check","preview":observed}),
+        )
+        .unwrap();
+        let w = s.workflow_snapshot(&space).unwrap();
+        assert_eq!(w["reviews"][0]["expected_preview"], expected);
+        assert_eq!(w["reviews"][0]["reported_preview"], observed);
+        assert_eq!(w["unchecked"], 1);
+    }
+    #[test]
+    fn recommendation_is_optional_and_unambiguous() {
+        let mut plan = example();
+        assert!(json!(&plan)["choices"][0].get("recommended").is_none());
+        plan.choices[1].recommended = true;
+        plan.validate().unwrap();
+        assert_eq!(json!(&plan)["choices"][1]["recommended"], true);
+        plan.choices[0].recommended = true;
+        assert!(plan.validate().is_err());
     }
 
     #[test]

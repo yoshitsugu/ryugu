@@ -2577,6 +2577,13 @@ impl Store {
         result: &Value,
     ) -> StoreResult<Value> {
         let task_id = self.verify_capability(attempt_id, capability)?;
+        if let Some(value) = result.get("preview") {
+            let steps: Vec<ryugu_core::PreviewStep> = serde_json::from_value(value.clone())
+                .map_err(|_| {
+                    StoreError::Rejected("invalid_argument", "invalid result preview".into())
+                })?;
+            ryugu_core::PreviewStep::validate(&steps)?;
+        }
         {
             let field = "summary";
             match result.get(field).and_then(|v| v.as_str()) {
@@ -4817,11 +4824,14 @@ impl Store {
                     t.status, t.revision, t.result_json, t.created_at, t.updated_at,
                     a.id, a.attempt_no, a.state, a.agent_state, a.worktree_path,
                     a.branch, a.base_commit, t.worker_id,
-                    t.seen_revision >= t.revision
+                    t.seen_revision >= t.revision, a.started_at, a.ended_at,
+                    i.request_id,json_extract(i.payload_json,'$.summary'),json_extract(i.answer_json,'$.text'),d.expected
              FROM tasks t
              LEFT JOIN attempts a ON a.task_id = t.id
                   AND a.attempt_no = (SELECT MAX(attempt_no) FROM attempts WHERE task_id = t.id)
              LEFT JOIN workers w ON w.id = t.worker_id
+             LEFT JOIN decision_work d ON d.task_id=t.id
+             LEFT JOIN inbox_items i ON i.request_id=d.request_id AND i.space_id=w.space_id
              WHERE t.archived = 0 AND COALESCE(w.space_id, 'space_default') = ?1
              ORDER BY t.enqueue_seq ASC",
         )?;
@@ -4844,9 +4854,15 @@ impl Store {
                     // Meaningful only for done and failed tasks; a task without
                     // a result has never been seen.
                     "seen": r.get::<_, i64>(19)? != 0,
+                    "decision_id":r.get::<_,Option<String>>(22)?,
+                    "topic":r.get::<_,Option<String>>(23)?,
+                    "choice":r.get::<_,Option<String>>(24)?,
+                    "expected":r.get::<_,Option<String>>(25)?,
                     "attempt": match r.get::<_, Option<String>>(11)? {
                         Some(id) => json!({
                             "attempt_id": id,
+                            "started_at":r.get::<_,i64>(20)?,
+                            "ended_at":r.get::<_,Option<i64>>(21)?,
                             "attempt_no": r.get::<_, Option<i64>>(12)?,
                             "state": r.get::<_, Option<String>>(13)?,
                             "agent_state": r.get::<_, Option<String>>(14)?,

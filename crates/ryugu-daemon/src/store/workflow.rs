@@ -184,7 +184,7 @@ impl Store {
         Self::require_space(&tx, space)?;
         let changed=tx.execute("UPDATE inbox_items SET remind_at=NULLIF(?4,0),revision=revision+1
             WHERE request_id=?1 AND revision=?2 AND status='open'
-            AND kind IN ('decision','question','reception_question')
+            AND kind IN ('decision','question','reception_question','todo')
             AND COALESCE(space_id,(SELECT w.space_id FROM tasks t JOIN workers w ON t.worker_id=w.id WHERE t.id=inbox_items.task_id))=?3",
             params![id,rev,space.as_str(),until])?;
         if changed != 1 {

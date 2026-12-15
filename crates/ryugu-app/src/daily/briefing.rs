@@ -150,6 +150,7 @@ pub(super) fn summary(s: &Value, rows: &[&Value]) -> (String, String) {
     let deferred = rows.iter().filter(|r| r["remind_at"].is_number()).count();
     if let Some(r) = rows.first()
         && r["kind"] == "todo"
+        && r["remind_at"].is_null()
     {
         return (
             format!("次は手作業の TODO　{}件", rows.len() - deferred),
@@ -250,6 +251,12 @@ mod tests {
         assert!(summary(&s, &rows).1.contains("2件"));
         assert_eq!(rows.last().unwrap()["remind_at"], 99);
     }
+    #[test]
+    fn only_snoozed_todos_do_not_offer_zero_tasks() {
+        let s = json!({"inbox":[{"kind":"todo","remind_at":100}]});
+        assert_eq!(summary(&s, &ordered(&s)).0, "1件を保留中");
+    }
+
     #[test]
     fn unseen_failure_waits_below_questions_and_above_todos() {
         let mut s = json!({"tasks":[

@@ -75,7 +75,7 @@
 
 /* Standard action box: 96 × 32 minimum including padding and border.
    Let the line box set the height for larger accessibility fonts. */
-button.compact-action, .daily button.compact-action {
+button.compact-action, .daily button.compact-action, .daily menubutton.reminder-menu > button {
     min-width: 72px; min-height: 26px;
     padding: 2px 11px; border-width: 1px; border-style: solid;
 }

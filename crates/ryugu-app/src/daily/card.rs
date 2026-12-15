@@ -170,7 +170,7 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
     if row["remind_at"].is_number() {
         label(
             p,
-            &format!("保留中　{} に再通知", time(&row["remind_at"])),
+            &format!("保留中　{} に保留を解除", time(&row["remind_at"])),
             "dim-label",
         );
     }
@@ -258,7 +258,11 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
     } else if row["kind"] == "todo" {
         let mut args = base.clone();
         args["answer"] = json!({"done":true});
-        action(ui, "完了にする", "answer_inbox", args);
+        let slot = super::action_group(p);
+        action_in(ui, &slot(), "完了にする", "answer_inbox", args);
+        if st.snapshot["todo_reminders_supported"] == true {
+            super::reminder::append(ui, &slot(), row, base.clone());
+        }
     } else {
         let id = field(row, "request_id").to_owned();
         button(ui, p, "INBOX で開く", true, move |ui| {
@@ -283,14 +287,7 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
         );
         let slot = super::action_group(p);
         if st.snapshot["workflow_supported"] == true {
-            let mut args = base.clone();
-            let text = if row["remind_at"].is_number() {
-                args["until"] = json!(0);
-                "保留を解除"
-            } else {
-                "30分後に再通知"
-            };
-            action_in(ui, &slot(), text, "set_reminder", args);
+            super::reminder::append(ui, &slot(), row, base.clone());
         }
         button(ui, &slot(), "Manager に聞く", false, move |ui| {
             super::draft(ui, &draft);

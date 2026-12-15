@@ -4,6 +4,7 @@ mod briefing;
 mod card;
 mod evidence;
 mod layout;
+mod reminder;
 mod report;
 pub(super) mod resize;
 use super::{
@@ -513,11 +514,7 @@ fn action_in(
 ) -> gtk4::Button {
     args["space"] = ui.state.borrow().snapshot["space"]["space_id"].clone();
     button(ui, parent, text, false, move |ui| {
-        let mut params = args.clone();
-        if method == "set_reminder" && params["until"].is_null() {
-            params["until"] = json!(now_unix() + 1800);
-        }
-        submit(ui, method, params);
+        submit(ui, method, args.clone());
     })
 }
 
@@ -618,6 +615,7 @@ pub fn refresh(ui: &Rc<Ui>) {
         s["workers"],
         s["workflow_supported"],
         s["batch_answers_supported"],
+        s["todo_reminders_supported"],
         w,
         s["reserved_slots"],
         s["paused"]
@@ -835,6 +833,7 @@ pub fn refresh(ui: &Rc<Ui>) {
             page,
             current,
             s["workflow_supported"],
+            s["todo_reminders_supported"],
             current.is_some_and(|r| briefing::waiting(s, r)),
             current.map(|r| briefing::recipients(s, r)),
             current.map(|r| briefing::owner(s, r))

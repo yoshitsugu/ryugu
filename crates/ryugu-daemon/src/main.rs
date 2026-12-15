@@ -1701,6 +1701,7 @@ fn handle_method(
             let mut snap = store.snapshot(&space).map_err(store_err)?;
             snap["workflow_supported"] = json!(true);
             snap["batch_answers_supported"] = json!(true);
+            snap["todo_reminders_supported"] = json!(true);
             if params["workflow"] == true {
                 snap["workflow"] = store.workflow_snapshot(&space).map_err(store_err)?;
             }

@@ -6485,6 +6485,37 @@ mod tests {
     }
 
     #[test]
+    fn todo_reminder_is_scoped_and_returns_without_a_worker_or_alert() {
+        let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
+        let todo = s.add_todo(&work, "later").unwrap();
+        let id = todo["request_id"].as_str().unwrap();
+        let until = now_secs() + 28 * 86400;
+        assert!(s.remind(&d(), id, 1, until).is_err());
+        s.remind(&work, id, 1, until).unwrap();
+        assert_eq!(s.snapshot(&work).unwrap()["inbox"][0]["remind_at"], until);
+        assert!(s.remind(&work, id, 1, 0).is_err());
+        s.remind(&work, id, 2, 0).unwrap();
+        assert!(s.snapshot(&work).unwrap()["inbox"][0]["remind_at"].is_null());
+        s.remind(&work, id, 3, until).unwrap();
+        s.conn
+            .execute(
+                "UPDATE inbox_items SET remind_at=unixepoch()-1 WHERE request_id=?1",
+                [id],
+            )
+            .unwrap();
+        let snap = s.snapshot(&work).unwrap();
+        assert_eq!(snap["inbox"][0]["kind"], "todo");
+        assert!(snap["inbox"][0]["remind_at"].is_null());
+        assert_eq!(snap["space"]["needs_you"], 0);
+        assert_eq!(snap["attention"]["requests"], json!([]));
+        assert!(s.claim_next().unwrap().is_none());
+        s.answer_inbox(id, 4, &json!({"done":true}), "operator")
+            .unwrap();
+        assert!(s.remind(&work, id, 5, until).is_err());
+    }
+
+    #[test]
     fn todos_belong_to_one_space_without_workers_or_notifications() {
         let mut s = Store::open_in_memory().unwrap();
         let work = space(&mut s, "Work");

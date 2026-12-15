@@ -29,12 +29,19 @@ questions in one inbox.
 
 Open **今日** to see which request needs attention first. The view uses
 the current space snapshot and saved explanations. Opening cards and
-comparing alternatives do not send requests to the model. The manager
-sidebar shares the conversation and draft with the main console.
+comparing alternatives do not send requests to the model.
 
 Use **Alt+1** through **Alt+4** for Today, work status, reviews and handoff.
-**Alt+M** focuses the manager. Enable **起動時に「今日」を開く** in Settings
-to start here. See the [daily workflow guide](docs/DAILY-WORKFLOW-PLAN.md).
+**Alt+5** opens worker management, queues, the inbox and schedules.
+**Alt+M** focuses the manager. Drag the left edge of the chat to resize it.
+The divider also accepts Left, Right and Home (reset).
+
+Click a running worker in the sidebar to open its terminal in the details
+area. Use the arrow, Enter and Esc buttons to navigate interactive prompts.
+Each click sends one key to the displayed attempt. Ryugu never answers a
+trust prompt automatically. Older local daemons without key support can
+use the local Rex CLI when the live block is uniquely identified.
+Use **概要へ戻る** to return to the task without closing its terminal. See the [daily workflow guide](docs/DAILY-WORKFLOW-PLAN.md).
 
 ## Quick start
 

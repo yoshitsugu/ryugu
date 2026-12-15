@@ -67,3 +67,9 @@
 .daily .daily-nav button.suggested-action:hover { background: alpha(@ryugu_accent,0.21); }
 .daily expander > title { border-radius: 4px; padding: 3px 4px; }
 .daily button:disabled { opacity: 0.5; }
+.chat-grip { background: @ryugu_daily_frame; border-left: 1px solid @ryugu_daily_rule; }
+.chat-grip > box { background: @ryugu_track; border-radius: 3px; }
+.chat-grip:hover, .chat-grip:focus-visible { background: alpha(@ryugu_accent,0.14); }
+.chat-grip:hover > box, .chat-grip:focus-visible > box { background: @ryugu_accent; }
+.daily .worker-keys button { min-width: 24px; padding: 2px 7px; }
+.daily .worker-keys button:hover { background: @ryugu_daily_selected; }

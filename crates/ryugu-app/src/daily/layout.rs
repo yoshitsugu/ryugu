@@ -47,6 +47,7 @@ pub(super) fn summary(p: &Panel, s: &Value, headline: &str, reason: &str) {
 }
 pub(super) fn navigation(ui: &Rc<Ui>, s: &Value, page: usize, counts: [usize; 4]) {
     let nav = &ui.daily.nav;
+    let managing = ui.daily.index_stack.visible_child_name().as_deref() == Some("operations");
     for (n, icon) in [
         "view-grid-symbolic",
         "view-list-symbolic",
@@ -56,7 +57,8 @@ pub(super) fn navigation(ui: &Rc<Ui>, s: &Value, page: usize, counts: [usize; 4]
     .iter()
     .enumerate()
     {
-        let b = button(ui, nav, PAGES[n], n == page, move |ui| {
+        let b = button(ui, nav, PAGES[n], !managing && n == page, move |ui| {
+            ui.daily.overview();
             ui.daily.page.set(n);
             refresh(ui);
         });
@@ -91,10 +93,14 @@ pub(super) fn navigation(ui: &Rc<Ui>, s: &Value, page: usize, counts: [usize; 4]
             continue;
         };
         let id = id.to_owned();
+        let name = field(task, "title").to_owned();
         let b = button(ui, nav, "", false, move |ui| {
+            ui.daily.overview();
             ui.daily.page.set(1);
             ui.daily.selected().replace(id.clone());
             refresh(ui);
+            super::select_task(ui, &id);
+            super::super::add_terminal_tab(ui, &id, &name);
         });
         let row = Panel::new(Horizontal, 6);
         mark(&row, Provider::worker(w, s), "utilities-terminal-symbolic");
@@ -118,8 +124,8 @@ pub(super) fn navigation(ui: &Rc<Ui>, s: &Value, page: usize, counts: [usize; 4]
     let filler = Panel::new(Vertical, 0);
     filler.set_vexpand(true);
     nav.append(&filler);
-    button(ui, nav, "従来画面へ", false, |ui| {
-        ui.daily.toggle.set_active(false);
+    button(ui, nav, "ワーカーとキュー", managing, |ui| {
+        ui.daily.operations();
     });
     label(nav, "Alt + 1–4　移動\nAlt + M　相談", "shortcuts");
 }

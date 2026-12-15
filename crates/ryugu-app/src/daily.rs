@@ -1,14 +1,14 @@
-//! The daily view reads the same space snapshot as the operator console.
+//! Main workspace. Lists, inspector tabs and chat share one space snapshot.
 //! Buttons bind the revision that was displayed, even while polling.
 mod briefing;
 mod card;
 mod evidence;
 mod layout;
 mod report;
+pub(super) mod resize;
 use super::{
     MUTATION_TIMEOUT, Rc, RefCell, Ui, Value, adw, attention, call_async, force_refresh, glib,
-    json, mark_request_error, mark_selected_seen, now_unix, select_row, select_task, set_status,
-    spaces, update_detail,
+    json, mark_request_error, now_unix, select_row, select_task, set_status, spaces, update_detail,
 };
 use adw::prelude::BreakpointBinExt;
 use gtk4::prelude::*;
@@ -16,11 +16,11 @@ use gtk4::{Box as Panel, Orientation::Vertical};
 
 const PAGES: [&str; 4] = ["今日", "作業状況", "レビュー", "引き継ぎ"];
 pub(super) struct Daily {
-    pub stack: gtk4::Stack,
-    pub toggle: gtk4::ToggleButton,
+    pub root: adw::BreakpointBin,
     split: adw::OverlaySplitView,
-    console: gtk4::Paned,
-    chat: Panel,
+    manager: gtk4::ToggleButton,
+    index_stack: gtk4::Stack,
+    detail_stack: gtk4::Stack,
     list_title: gtk4::Label,
     pub todo: gtk4::Button,
     nav: Panel,
@@ -53,23 +53,29 @@ fn empty(p: &Panel) {
     }
 }
 impl Daily {
-    pub fn new(console: &gtk4::Paned, header: &adw::HeaderBar, chat: &Panel) -> Self {
-        let toggle = gtk4::ToggleButton::with_label("今日");
-        header.pack_start(&toggle);
-        let stack = gtk4::Stack::new();
-        stack.set_hexpand(true);
-        stack.set_vexpand(true);
-        stack.add_named(console, Some("console"));
+    pub fn new(
+        header: &adw::HeaderBar,
+        chat: &Panel,
+        operations: &Panel,
+        inspector: &Panel,
+    ) -> Self {
         let row = Panel::new(gtk4::Orientation::Horizontal, 0);
         row.add_css_class("daily");
         let split = adw::OverlaySplitView::builder()
             .show_sidebar(false)
             .content(&row)
             .sidebar_position(gtk4::PackType::End)
-            .min_sidebar_width(313.)
-            .max_sidebar_width(410.)
-            .sidebar_width_fraction(0.27)
+            .sidebar_width_unit(adw::LengthUnit::Px)
+            .min_sidebar_width(resize::MIN)
+            .max_sidebar_width(super::current_settings().chat_width)
+            .sidebar_width_fraction(0.94)
             .build();
+        let chat_panel = Panel::new(gtk4::Orientation::Horizontal, 0);
+        resize::install(&split, &chat_panel);
+        chat.set_hexpand(true);
+        chat_panel.append(chat);
+        split.set_sidebar(Some(&chat_panel));
+        row.set_width_request(715);
         let responsive = adw::BreakpointBin::new();
         responsive.set_size_request(620, 320);
         responsive.set_child(Some(&split));
@@ -89,7 +95,13 @@ impl Daily {
         let column = Panel::new(Vertical, 0);
         column.add_css_class("daily-index");
         column.set_hexpand(false);
-        row.append(&column);
+        let index_stack = gtk4::Stack::builder()
+            .hhomogeneous(false)
+            .hexpand(false)
+            .build();
+        index_stack.add_named(&column, Some("list"));
+        index_stack.add_named(operations, Some("operations"));
+        row.append(&index_stack);
         let top = Panel::new(gtk4::Orientation::Horizontal, 6);
         top.add_css_class("daily-bar");
         let list_title = gtk4::Label::new(None);
@@ -106,16 +118,50 @@ impl Daily {
         column.append(&top);
         let (list, index) = panel(&column, "daily-index", 392);
         row.append(&gtk4::Separator::new(Vertical));
-        let (detail, _) = panel(&row, "daily-content", 0);
+        let detail_stack = gtk4::Stack::builder()
+            .hhomogeneous(false)
+            .vhomogeneous(false)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        row.append(&detail_stack);
+        let overview = Panel::new(Vertical, 0);
+        let (detail, _) = panel(&overview, "daily-content", 0);
+        detail_stack.add_named(&overview, Some("overview"));
+        let tools = Panel::new(Vertical, 0);
+        let back = gtk4::Button::with_label("← 概要へ戻る");
+        back.set_halign(gtk4::Align::Start);
+        back.add_css_class("flat");
+        let weak_index = index_stack.downgrade();
+        let weak = detail_stack.downgrade();
+        back.connect_clicked(move |_| {
+            if let Some(stack) = weak.upgrade() {
+                stack.set_visible_child_name("overview");
+                if let Some(list) = weak_index.upgrade() {
+                    list.set_visible_child_name("list");
+                }
+            }
+        });
+        tools.append(&back);
+        tools.append(inspector);
+        detail_stack.add_named(&tools, Some("tools"));
+        let compact = index.clone();
+        split.connect_show_sidebar_notify(move |view| {
+            if !view.is_collapsed() {
+                compact.set_width_request(if view.shows_sidebar() { 284 } else { 392 });
+            }
+        });
         let narrow = adw::Breakpoint::new(
             adw::BreakpointCondition::parse("max-width: 1220px").expect("width breakpoint"),
         );
+        narrow.add_setter(&row, "width-request", Some(&(-1i32).to_value()));
         narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
         narrow.add_setter(&index, "width-request", Some(&300i32.to_value()));
         responsive.add_breakpoint(narrow);
         let small = adw::Breakpoint::new(
             adw::BreakpointCondition::parse("max-width: 900px").expect("compact breakpoint"),
         );
+        small.add_setter(&row, "width-request", Some(&(-1i32).to_value()));
         small.add_setter(&split, "collapsed", Some(&true.to_value()));
         small.add_setter(&sidebar, "visible", Some(&false.to_value()));
         let pages = gtk4::MenuButton::builder()
@@ -127,13 +173,15 @@ impl Daily {
         for (i, name) in PAGES.iter().enumerate() {
             menu.append(Some(name), Some(&format!("win.daily-{}", i + 1)));
         }
+        menu.append(Some("ワーカーとキュー"), Some("win.operations"));
         menu.append(Some("Manager と会話"), Some("win.daily-m"));
         pages.set_menu_model(Some(&menu));
         header.pack_start(&pages);
         small.add_setter(&pages, "visible", Some(&true.to_value()));
         small.add_setter(&index, "width-request", Some(&228i32.to_value()));
         responsive.add_breakpoint(small);
-        stack.add_named(&responsive, Some("daily"));
+        responsive.set_hexpand(true);
+        responsive.set_vexpand(true);
         split
             .bind_property("show-sidebar", &manager, "active")
             .bidirectional()
@@ -141,13 +189,13 @@ impl Daily {
             .build();
 
         Self {
-            stack,
+            root: responsive,
+            manager,
+            index_stack,
+            detail_stack,
             split,
-            console: console.clone(),
-            chat: chat.clone(),
             list_title,
             todo,
-            toggle,
             nav,
             list,
             detail,
@@ -162,16 +210,28 @@ impl Daily {
     fn selected(&self) -> &RefCell<String> {
         &self.selections[self.page.get()]
     }
-    pub fn visible(&self) -> bool {
-        self.toggle.is_active()
+    pub fn show_tools(&self) {
+        self.detail_stack.set_visible_child_name("tools");
+    }
+    pub fn tools_visible(&self) -> bool {
+        self.detail_stack.visible_child_name().as_deref() == Some("tools")
+    }
+    fn overview(&self) {
+        self.index_stack.set_visible_child_name("list");
+        self.detail_stack.set_visible_child_name("overview");
+    }
+    fn operations(&self) {
+        self.index_stack.set_visible_child_name("operations");
+        self.show_tools();
     }
     pub fn chat_shown(&self) -> bool {
-        !self.visible() || self.split.shows_sidebar()
+        self.split.shows_sidebar()
     }
     fn show_chat(&self) {
         self.split.set_show_sidebar(true);
     }
     pub fn clear(&self) {
+        self.overview();
         for p in [&self.nav, &self.list, &self.detail] {
             empty(p);
         }
@@ -187,6 +247,17 @@ impl Daily {
 }
 pub fn connect(ui: &Rc<Ui>, app: &adw::Application) {
     let weak = Rc::downgrade(ui);
+    ui.daily
+        .index_stack
+        .connect_visible_child_name_notify(move |_| {
+            let weak = weak.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(ui) = weak.upgrade() {
+                    refresh(&ui);
+                }
+            });
+        });
+    let weak = Rc::downgrade(ui);
     ui.daily.split.connect_show_sidebar_notify(move |split| {
         if split.shows_sidebar()
             && let Some(ui) = weak.upgrade()
@@ -201,8 +272,9 @@ pub fn connect(ui: &Rc<Ui>, app: &adw::Application) {
         action.connect_activate(move |_, _| {
             let Some(ui) = weak.upgrade() else { return };
             let d = &ui.daily;
-            d.toggle.set_active(true);
+
             if index < PAGES.len() {
+                d.overview();
                 d.page.set(index);
 
                 refresh(&ui);
@@ -220,7 +292,7 @@ pub fn connect(ui: &Rc<Ui>, app: &adw::Application) {
         if let Some(ui) = weak.upgrade()
             && ui.daily.todo.is_sensitive()
         {
-            ui.daily.toggle.set_active(true);
+            ui.daily.overview();
             ui.daily.page.set(0);
             refresh(&ui);
             ui.daily.todo.emit_clicked();
@@ -235,35 +307,14 @@ pub fn connect(ui: &Rc<Ui>, app: &adw::Application) {
         }
     });
     let weak = Rc::downgrade(ui);
-    ui.daily.toggle.connect_toggled(move |btn| {
-        let Some(ui) = weak.upgrade() else { return };
-        let d = &ui.daily;
-        btn.set_visible(!btn.is_active());
-        if btn.is_active() {
-            d.console.set_start_child(None::<&gtk4::Widget>);
-            d.split.set_sidebar(Some(&d.chat));
-            ui.daily.stack.set_visible_child_name("daily");
-            let st = ui.state.borrow();
-            if let Some(item) =
-                attention::shown_request(&st.snapshot, st.selected_request.as_deref())
-                && item["kind"] == "decision"
-            {
-                ui.daily.page.set(0);
-                ui.daily
-                    .selected()
-                    .replace(field(item, "request_id").into());
-            }
-            drop(st);
-            refresh(&ui);
-            force_refresh(&ui);
-        } else {
-            d.split.set_sidebar(None::<&gtk4::Widget>);
-            d.console.set_start_child(Some(&d.chat));
-            ui.daily.stack.set_visible_child_name("console");
-            mark_selected_seen(&ui);
-            spaces::mark_read_if_shown(&ui);
+    let ops = gtk4::gio::SimpleAction::new("operations", None);
+    ops.connect_activate(move |_, _| {
+        if let Some(ui) = weak.upgrade() {
+            ui.daily.operations();
         }
     });
+    ui.window.add_action(&ops);
+    app.set_accels_for_action("win.operations", &["<Alt>5"]);
 }
 fn field<'a>(item: &'a Value, key: &str) -> &'a str {
     item[key].as_str().unwrap_or("")
@@ -356,7 +407,7 @@ fn submit(ui: &Rc<Ui>, method: &str, params: Value) {
     if ui.daily.pending.replace(true) {
         return;
     }
-    ui.daily.toggle.grab_focus();
+    ui.daily.manager.grab_focus();
     ui.daily.detail.set_sensitive(false);
     let space = ui.state.borrow().space.clone();
     let target = Rc::clone(ui);
@@ -421,9 +472,7 @@ fn time(v: &Value) -> String {
 }
 pub fn refresh(ui: &Rc<Ui>) {
     let d = &ui.daily;
-    if !d.visible() {
-        return;
-    }
+
     let st = ui.state.borrow();
     let s = &st.snapshot;
     if !s["inbox"].is_array() {
@@ -434,6 +483,7 @@ pub fn refresh(ui: &Rc<Ui>) {
     let w = &s["workflow"];
     let page = d.page.get();
     let key = json!([
+        d.index_stack.visible_child_name().as_deref(),
         page,
         *d.selected().borrow(),
         s["space"]["name"],
@@ -455,7 +505,7 @@ pub fn refresh(ui: &Rc<Ui>) {
     d.rendered.replace(key);
     let focus = gtk4::prelude::GtkWindowExt::focus(&ui.window);
     if focus.is_some_and(|f| f.is_ancestor(&d.nav) || f.is_ancestor(&d.list)) {
-        d.toggle.grab_focus();
+        d.manager.grab_focus();
     }
     for p in [&d.nav, &d.list] {
         empty(p);
@@ -649,6 +699,7 @@ pub fn refresh(ui: &Rc<Ui>) {
         };
         let selected = current.is_some_and(|r| field(r, id_key) == id);
         let b = button(ui, &d.list, title, selected, move |ui| {
+            ui.daily.overview();
             ui.daily.selected().replace(id.clone());
             refresh(ui);
         });
@@ -718,7 +769,7 @@ pub fn refresh(ui: &Rc<Ui>) {
     }
     d.detail_key.replace(detail_key);
     if gtk4::prelude::GtkWindowExt::focus(&ui.window).is_some_and(|f| f.is_ancestor(p)) {
-        d.toggle.grab_focus();
+        d.manager.grab_focus();
     }
     empty(p);
     let Some(row) = current else {
@@ -1066,7 +1117,7 @@ pub(super) fn ask_worker(ui: &Rc<Ui>, id: &str) {
             match result {
                 Ok(value)=>{
                     if let Some(dialog)=window.upgrade(){dialog.close()}
-                    ui.daily.toggle.set_active(true);
+                    ui.daily.overview();
                     ui.daily.page.set(1);
                     ui.daily.selected().replace(field(&value,"task_id").to_owned());
                 }
@@ -1139,7 +1190,8 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
                 "実行ログを開く"
             };
             button(ui, p, caption, false, move |ui| {
-                ui.daily.toggle.set_active(false);
+                ui.daily.show_tools();
+                select_task(ui, &id);
                 super::add_terminal_tab(ui, &id, &name);
             });
         }
@@ -1214,7 +1266,7 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
                 "現在の作業ツリーの差分を開く",
                 false,
                 move |ui| {
-                    ui.daily.toggle.set_active(false);
+                    ui.daily.show_tools();
                     super::add_diff_tab(ui, &id, &name);
                 },
             );
@@ -1264,7 +1316,8 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
     if row["archived"] != true {
         let id = field(row, "task_id").to_owned();
         button(ui, p, "詳細を開く", false, move |ui| {
-            ui.daily.toggle.set_active(false);
+            ui.daily.show_tools();
+            ui.notebook.set_current_page(Some(0));
             select_task(ui, &id);
         });
     }

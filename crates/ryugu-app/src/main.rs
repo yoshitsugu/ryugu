@@ -1,7 +1,7 @@
 //! Ryugu GTK4/libadwaita UI (Operational MVP, first cut).
 //!
-//! Three panes: Inbox | Workers/Queue | Detail, plus a reception
-//! input bar. Polls the daemon snapshot once a second and rebuilds
+//! One workspace for decisions, workers, reviews and manager chat.
+//! Polls the daemon snapshot once a second and rebuilds
 //! only when it changed. Permission answers require an explicit
 //! button click (no keyboard shortcut, no voice) by design.
 
@@ -9,6 +9,7 @@ mod attention;
 mod daily;
 mod provider;
 mod spaces;
+mod terminal;
 mod theme;
 mod usage;
 use theme::Theme;
@@ -443,7 +444,7 @@ struct AppSettings {
     line_height: f64,
     /// Whether the space rail is shown.
     show_spaces: bool,
-    start_daily: bool,
+    chat_width: f64,
     /// The space last shown on each connection profile, by profile name.
     last_spaces: HashMap<String, String>,
 }
@@ -456,7 +457,7 @@ impl Default for AppSettings {
             font_size: 13,
             line_height: 1.30,
             show_spaces: true,
-            start_daily: false,
+            chat_width: daily::resize::DEFAULT,
             last_spaces: HashMap::new(),
         }
     }
@@ -485,7 +486,9 @@ fn load_settings() -> AppSettings {
         if let Some(show) = v["show_spaces"].as_bool() {
             st.show_spaces = show;
         }
-        st.start_daily = v["start_daily"].as_bool().unwrap_or(false);
+        if let Some(width) = v["chat_width"].as_f64() {
+            st.chat_width = width.clamp(daily::resize::MIN, 16384.);
+        }
         if let Some(last) = v["last_spaces"].as_object() {
             st.last_spaces = last
                 .iter()
@@ -509,7 +512,7 @@ fn save_settings(st: &AppSettings) {
             "font_size": st.font_size,
             "line_height": st.line_height,
             "show_spaces": st.show_spaces,
-            "start_daily":st.start_daily,
+            "chat_width":st.chat_width,
             "last_spaces": st.last_spaces,
         })
         .to_string(),
@@ -1079,6 +1082,7 @@ fn build_ui(app: &adw::Application) {
     // keep its ellipsis, and a long space name would widen the column.
     // The arrow sits apart so that the ellipsis never hides it.
     let chat_title_label = gtk4::Label::new(Some("MANAGER"));
+    chat_title_label.set_width_chars(10);
     chat_title_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     let chat_title_arrow = gtk4::Label::new(Some("▾"));
     chat_title_arrow.set_visible(false);
@@ -1172,7 +1176,7 @@ fn build_ui(app: &adw::Application) {
     detail_box.append(&todo_done);
     let notebook = gtk4::Notebook::new();
     notebook.set_vexpand(true);
-    notebook.append_page(&detail_box, Some(&gtk4::Label::new(Some("DETAIL"))));
+    notebook.append_page(&detail_box, Some(&gtk4::Label::new(Some("詳細"))));
     let add_tab_btn = gtk4::Button::with_label("＋");
     add_tab_btn.add_css_class("inline-action");
     add_tab_btn.set_height_request(28);
@@ -1194,7 +1198,7 @@ fn build_ui(app: &adw::Application) {
     adopt_btn.set_height_request(28);
     adopt_btn.set_width_request(28);
     adopt_btn.set_tooltip_text(Some("Adopt an existing Rex session"));
-    let handoff_btn = gtk4::Button::with_label("📱");
+    let handoff_btn = gtk4::Button::from_icon_name("phone-symbolic");
     handoff_btn.add_css_class("inline-action");
     handoff_btn.set_height_request(28);
     handoff_btn.set_width_request(28);
@@ -1214,14 +1218,9 @@ fn build_ui(app: &adw::Application) {
     detail_pane.add_css_class("pane");
     detail_pane.add_css_class("pane-detail");
 
-    // Middle column: workers on top, inbox below.
-    let middle = gtk4::Paned::new(gtk4::Orientation::Vertical);
-    let wq_holder: std::cell::RefCell<Option<gtk4::Notebook>> = std::cell::RefCell::new(None);
-    let workers_page_holder: std::cell::RefCell<Option<gtk4::Box>> = std::cell::RefCell::new(None);
-    let archive_check_holder: std::cell::RefCell<Option<gtk4::CheckButton>> =
-        std::cell::RefCell::new(None);
-    let show_all_workers = gtk4::CheckButton::with_label("Show all workers");
-    let workers_pane = {
+    // Additional management lists share the workspace index column.
+    let show_all_workers = gtk4::CheckButton::with_label("終了したワーカーも表示");
+    let (operations_pane, wq_notebook, workers_page, archive_check) = {
         let b = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         let scroll = gtk4::ScrolledWindow::new();
         scroll.set_vexpand(true);
@@ -1234,45 +1233,32 @@ fn build_ui(app: &adw::Application) {
         let workers_page = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         workers_page.append(&scroll);
         workers_page.append(&show_all_workers);
-        workers_page_holder.replace(Some(workers_page.clone()));
-        wq_holder.replace(Some(wq_notebook.clone()));
-        wq_notebook.append_page(&workers_page, Some(&gtk4::Label::new(Some("WORKERS"))));
+        wq_notebook.append_page(&workers_page, Some(&gtk4::Label::new(Some("ワーカー"))));
         let queue_page = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        let archive_check = gtk4::CheckButton::with_label("show archive");
-        archive_check_holder.replace(Some(archive_check.clone()));
+        let archive_check = gtk4::CheckButton::with_label("アーカイブを表示");
         queue_page.append(&archive_check);
         queue_page.append(&queue_scroll);
-        wq_notebook.append_page(&queue_page, Some(&gtk4::Label::new(Some("QUEUE"))));
+        wq_notebook.append_page(&queue_page, Some(&gtk4::Label::new(Some("キュー"))));
         b.append(&wq_notebook);
         b.set_margin_start(8);
         b.set_margin_end(8);
         b.set_margin_top(8);
         b.set_margin_bottom(8);
         b.add_css_class("pane");
-        b
+        (b, wq_notebook, workers_page, archive_check)
     };
-    middle.set_start_child(Some(&workers_pane));
-    let middle_bottom = gtk4::Paned::new(gtk4::Orientation::Vertical);
+
     let todo_add = gtk4::Button::with_label("+ TODO");
     todo_add.add_css_class("inline-action");
     todo_add.set_tooltip_text(Some("Add a TODO without starting a worker"));
     let (inbox_pane, inbox_title) = pane("INBOX", &inbox_list, Some(&todo_add));
-    let (schedules_pane, _) = pane("SCHEDULES", &schedules_list, None);
+    let (schedules_pane, _) = pane("定期実行", &schedules_list, None);
     schedules_pane.set_visible(false);
-    middle_bottom.set_start_child(Some(&inbox_pane));
-    middle_bottom.set_end_child(Some(&schedules_pane));
-    middle_bottom.set_position(210);
-    middle.set_end_child(Some(&middle_bottom));
-    middle.set_position(400);
-    let inner_paned = gtk4::Paned::new(gtk4::Orientation::Horizontal);
-    inner_paned.set_start_child(Some(&middle));
-    inner_paned.set_end_child(Some(&detail_pane));
-    inner_paned.set_position(360);
-    let root_paned = gtk4::Paned::new(gtk4::Orientation::Horizontal);
-    root_paned.set_start_child(Some(&chat_pane));
-    root_paned.set_end_child(Some(&inner_paned));
-    root_paned.set_position(340);
-    root_paned.set_vexpand(true);
+    wq_notebook.set_scrollable(true);
+    wq_notebook.append_page(&inbox_pane, Some(&gtk4::Label::new(Some("受信箱"))));
+    wq_notebook.append_page(&schedules_pane, Some(&gtk4::Label::new(Some("定期実行"))));
+    operations_pane.set_width_request(315);
+    notebook.set_scrollable(true);
 
     // Connection state shares the existing one-line status bar; it must not
     // add a banner or change the main panes' height when state changes.
@@ -1313,9 +1299,8 @@ fn build_ui(app: &adw::Application) {
     let (rail, rail_box) = spaces::build_rail();
     let body = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     body.append(&rail);
-    root_paned.set_hexpand(true);
-    let daily = daily::Daily::new(&root_paned, &header, &chat_pane);
-    body.append(&daily.stack);
+    let daily = daily::Daily::new(&header, &chat_pane, &operations_pane, &detail_pane);
+    body.append(&daily.root);
 
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     root.append(&header);
@@ -1369,8 +1354,8 @@ fn build_ui(app: &adw::Application) {
         notebook: notebook.clone(),
         terminal_tabs: RefCell::new(Vec::new()),
         queue_list,
-        wq_notebook: wq_holder.borrow().clone().unwrap(),
-        workers_page: workers_page_holder.borrow().clone().unwrap(),
+        wq_notebook,
+        workers_page,
         show_all_workers,
         rail,
         rail_box,
@@ -1401,6 +1386,7 @@ fn build_ui(app: &adw::Application) {
             }
             let id = row.map(|r| r.widget_name().to_string());
             if id.is_some() {
+                ui2.daily.show_tools();
                 ui2.notebook.set_current_page(Some(0));
             }
             ui2.state.borrow_mut().selected_request = id;
@@ -1415,6 +1401,8 @@ fn build_ui(app: &adw::Application) {
             }
             let id = row.map(|r| r.widget_name().to_string());
             if id.is_some() {
+                ui2.daily.show_tools();
+                ui2.notebook.set_current_page(Some(0));
                 // A selected inbox item would keep the detail pane, so the
                 // clicked worker would neither show nor become seen.
                 ui2.inbox_list.unselect_all();
@@ -1449,6 +1437,8 @@ fn build_ui(app: &adw::Application) {
             }
             let task_id = row.map(|r| r.widget_name().to_string());
             if task_id.is_some() {
+                ui2.daily.show_tools();
+                ui2.notebook.set_current_page(Some(0));
                 ui2.inbox_list.unselect_all();
                 ui2.state.borrow_mut().selected_request = None;
             }
@@ -1500,7 +1490,6 @@ fn build_ui(app: &adw::Application) {
         let open_request = gio::SimpleAction::new("open-request", Some(target_ty));
         let ui2 = Rc::clone(&ui);
         open_request.connect_activate(move |_, target| {
-            ui2.daily.toggle.set_active(false);
             ui2.window.present();
             let Some((space, request_id)) = target.and_then(glib::Variant::get::<(String, String)>)
             else {
@@ -1509,8 +1498,10 @@ fn build_ui(app: &adw::Application) {
             // Another space keeps its open tab for later and opens on the
             // first page.
             if spaces::open_in_space(&ui2, &space, spaces::Opened::Request(request_id.clone())) {
+                ui2.daily.show_tools();
                 return;
             }
+            ui2.daily.show_tools();
             ui2.notebook.set_current_page(Some(0));
             ui2.state.borrow_mut().selected_request = Some(request_id.clone());
             select_row(&ui2.inbox_list, Some(&request_id));
@@ -1520,15 +1511,16 @@ fn build_ui(app: &adw::Application) {
         let open_task = gio::SimpleAction::new("open-task", Some(target_ty));
         let ui2 = Rc::clone(&ui);
         open_task.connect_activate(move |_, target| {
-            ui2.daily.toggle.set_active(false);
             ui2.window.present();
             let Some((space, task_id)) = target.and_then(glib::Variant::get::<(String, String)>)
             else {
                 return;
             };
             if spaces::open_in_space(&ui2, &space, spaces::Opened::Task(task_id.clone())) {
+                ui2.daily.show_tools();
                 return;
             }
+            ui2.daily.show_tools();
             ui2.notebook.set_current_page(Some(0));
             select_task(&ui2, &task_id);
         });
@@ -1629,14 +1621,10 @@ fn build_ui(app: &adw::Application) {
     }
     {
         let ui2 = Rc::clone(&ui);
-        archive_check_holder
-            .borrow()
-            .clone()
-            .unwrap()
-            .connect_toggled(move |check| {
-                ui2.state.borrow_mut().show_archive = check.is_active();
-                force_refresh(&ui2);
-            });
+        archive_check.connect_toggled(move |check| {
+            ui2.state.borrow_mut().show_archive = check.is_active();
+            force_refresh(&ui2);
+        });
     }
     {
         let ui2 = Rc::clone(&ui);
@@ -1772,7 +1760,7 @@ fn build_ui(app: &adw::Application) {
             glib::ControlFlow::Continue
         });
     }
-    ui.daily.toggle.set_active(current_settings().start_daily);
+
     window.present();
 }
 
@@ -1951,7 +1939,7 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
     let ui2 = Rc::clone(ui);
     let asked = ui.state.borrow().space.clone();
     let sent = ui.state.borrow().manager_operation_id.clone();
-    let params = spaces::with_space(ui, json!({"workflow":ui.daily.visible()}));
+    let params = spaces::with_space(ui, json!({"workflow":true}));
     call_async(ui, "snapshot", params, SNAPSHOT_TIMEOUT, move |result| {
         *ui2.snapshot_inflight.borrow_mut() = false;
         let snap = match result {
@@ -2009,9 +1997,9 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
         spaces::show_space(&ui2, &snap);
         let unseen = attention::unseen_count(&snap);
         let queue = if unseen == 0 {
-            "QUEUE".to_string()
+            "キュー".to_string()
         } else {
-            format!("QUEUE · {unseen} unseen")
+            format!("キュー · 未読{unseen}")
         };
         if let Some(page) = ui2.wq_notebook.nth_page(Some(1)) {
             ui2.wq_notebook.set_tab_label_text(&page, &queue);
@@ -2019,7 +2007,7 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
         ui2.wq_notebook.set_tab_label_text(
             &ui2.workers_page,
             &format!(
-                "WORKERS ({}/{})",
+                "ワーカー ({}/{})",
                 snap["reserved_slots"].as_i64().unwrap_or(0),
                 snap["worker_limit"].as_i64().unwrap_or(0)
             ),
@@ -2915,7 +2903,7 @@ fn withdraw_all_notices(ui: &Ui) {
 /// Records that the operator has seen the selected task's result: the
 /// window is focused and the detail pane shows that task.
 fn mark_selected_seen(ui: &Rc<Ui>) {
-    if ui.daily.visible() {
+    if !ui.daily.tools_visible() {
         return;
     }
     // The detail pane is page 0; a terminal or diff tab hides it.
@@ -3156,6 +3144,7 @@ fn diff_comment_body(lines: &[DiffLine], selected: &[usize], comment: &str) -> S
 }
 
 fn add_diff_tab(ui: &Rc<Ui>, worker_id: &str, name: &str) {
+    ui.daily.show_tools();
     let list = gtk4::ListBox::new();
     list.set_selection_mode(gtk4::SelectionMode::Multiple);
     list.add_css_class("diff-list");
@@ -3554,21 +3543,86 @@ fn add_block_tab(ui: &Rc<Ui>, block_id: &str, title: &str) {
     add_capture_tab(ui, "block", block_id, title, "▦");
 }
 
+/// Each button transmits exactly one key to the attempt shown in this tab.
+/// Enter and Escape are explicit actions, never inferred from captured text.
+fn worker_keys(ui: &Rc<Ui>, task: &str, attempt: &str) -> gtk4::Box {
+    let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    bar.add_css_class("worker-keys");
+    for (caption, key, hint) in [
+        ("↑", "up", "上へ"),
+        ("↓", "down", "下へ"),
+        ("←", "left", "左へ"),
+        ("→", "right", "右へ"),
+        ("Enter", "enter", "端末の選択を確定"),
+        ("Esc", "escape", "端末に Escape を送信"),
+    ] {
+        let button = gtk4::Button::with_label(caption);
+        button.set_tooltip_text(Some(hint));
+        let weak = Rc::downgrade(ui);
+        let params = json!({"task_id":task,"attempt_id":attempt,"key":key});
+        let controls = bar.downgrade();
+        button.connect_clicked(move |_| {
+            let (Some(ui), Some(controls)) = (weak.upgrade(), controls.upgrade()) else {
+                return;
+            };
+            if !controls.is_sensitive() {
+                return;
+            }
+            controls.set_sensitive(false);
+            let target = ui.clone();
+            let request = params.clone();
+            call_async(
+                &ui,
+                "send_worker_key",
+                params.clone(),
+                MUTATION_TIMEOUT,
+                move |result| {
+                    if let Err(e) = &result
+                        && terminal::legacy_key(&target, &request, key, &controls, e)
+                    {
+                        return;
+                    }
+                    controls.set_sensitive(true);
+                    if let Err(e) = result {
+                        mark_request_error(&target, &e);
+                        set_status(
+                            &target,
+                            &format!("端末キーの送信を確認できませんでした　{e}"),
+                        );
+                    }
+                    update_terminal_tabs(&target);
+                },
+            );
+        });
+        bar.append(&button);
+    }
+    bar
+}
+
 fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon: &str) {
+    let attempt_id = (kind == "task")
+        .then(|| {
+            ui.state.borrow().snapshot["tasks"]
+                .as_array()
+                .and_then(|tasks| tasks.iter().find(|task| task["task_id"] == id))
+                .and_then(|task| task["attempt"]["attempt_id"].as_str().map(str::to_owned))
+        })
+        .flatten();
+    ui.daily.show_tools();
     if let Some(tab) = ui
         .terminal_tabs
         .borrow()
         .iter()
-        .find(|tab| tab.kind == kind && tab.id == id)
+        .find(|tab| tab.kind == kind && tab.id == id && tab.attempt_id == attempt_id)
     {
         if let Some(pos) = ui.notebook.page_num(&tab.page) {
             ui.notebook.set_current_page(Some(pos));
         }
         return;
     }
-    let label = gtk4::Label::new(Some(""));
+    let label = gtk4::Label::new(Some("端末を取得中…"));
     label.set_xalign(0.0);
-    label.set_yalign(if kind == "log" { 0.0 } else { 1.0 });
+    label.set_yalign(0.0);
     label.set_selectable(true);
     label.set_wrap(kind == "log");
     label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
@@ -3580,7 +3634,7 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon:
     entry.set_placeholder_text(Some(if kind == "block" {
         "Send to sidecar…"
     } else {
-        "Send to worker terminal…"
+        "ワーカーにメッセージを送る…"
     }));
     entry.set_hexpand(true);
     entry.set_height_request(28);
@@ -3600,6 +3654,8 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon:
         note.add_css_class("dim-label");
         page.append(&note);
         label.set_text("実行ログを取得中…");
+    }
+    {
         let follow = Rc::new(std::cell::Cell::new(true));
         let position = follow.clone();
         scroll.vadjustment().connect_value_changed(move |adj| {
@@ -3612,12 +3668,17 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon:
         });
     }
     page.append(&scroll);
+    let controls = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     if kind != "log" {
-        page.append(&row);
+        if let Some(attempt) = attempt_id.as_deref() {
+            controls.append(&worker_keys(ui, id, attempt));
+        }
+        controls.append(&row);
+        page.append(&controls);
     }
     let follow_up = gtk4::Button::with_label("同じワーカーに追加質問");
     if kind == "task" {
-        row.set_visible(false);
+        controls.set_visible(false);
         follow_up.set_visible(false);
         page.append(&follow_up);
         let weak = Rc::downgrade(ui);
@@ -3637,16 +3698,8 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon:
     tab_box.append(&close_btn);
     let idx = ui.notebook.append_page(&page, Some(&tab_box));
     ui.notebook.set_current_page(Some(idx));
-    let attempt_id = (kind == "task")
-        .then(|| {
-            ui.state.borrow().snapshot["tasks"]
-                .as_array()
-                .and_then(|tasks| tasks.iter().find(|task| task["task_id"] == id))
-                .and_then(|task| task["attempt"]["attempt_id"].as_str().map(str::to_owned))
-        })
-        .flatten();
     ui.terminal_tabs.borrow_mut().push(TerminalTab {
-        input: row,
+        input: controls,
         follow_up,
         kind,
         id: id.to_string(),
@@ -3657,14 +3710,13 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon:
     {
         let ui2 = Rc::clone(ui);
         let page2 = page.clone();
-        let id2 = id.to_string();
         close_btn.connect_clicked(move |_| {
             if let Some(pos) = ui2.notebook.page_num(&page2) {
                 ui2.notebook.remove_page(Some(pos));
             }
             ui2.terminal_tabs
                 .borrow_mut()
-                .retain(|tab| !(tab.kind == kind && tab.id == id2));
+                .retain(|tab| tab.page != page2);
         });
     }
     if kind != "log" {
@@ -4345,7 +4397,7 @@ fn show_sidecar_popover(ui: &Rc<Ui>, anchor: &gtk4::Button, worker_id: Option<&s
 }
 
 fn update_terminal_tabs(ui: &Rc<Ui>) {
-    if ui.daily.visible() {
+    if !ui.daily.tools_visible() {
         return;
     }
     // Only capture the visible tab. Hidden tabs do not need a one-second
@@ -4386,7 +4438,7 @@ fn update_terminal_tabs(ui: &Rc<Ui>) {
         return;
     };
     let (kind, id, attempt_id, label) = tab;
-    let key = format!("{kind}:{id}");
+    let key = format!("{kind}:{id}:{attempt_id:?}");
     if !ui.state.borrow_mut().capture_inflight.insert(key.clone()) {
         return;
     }
@@ -4799,14 +4851,6 @@ fn open_settings(ui: &Rc<Ui>) {
     dialog.add(&page);
     let general = adw::PreferencesGroup::builder().title("一般").build();
     page.add(&general);
-    let home = adw::SwitchRow::builder()
-        .title("起動時に「今日」を開く")
-        .active(st.start_daily)
-        .build();
-    home.connect_active_notify(|row| {
-        update_settings(|s| s.start_daily = row.is_active());
-    });
-    general.add(&home);
     let rail = adw::SwitchRow::builder()
         .title("スペース一覧を表示")
         .subtitle("Ctrl + Shift + S")

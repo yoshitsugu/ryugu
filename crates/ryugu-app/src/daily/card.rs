@@ -260,7 +260,7 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
     } else {
         let id = field(row, "request_id").to_owned();
         button(ui, p, "INBOX で開く", true, move |ui| {
-            ui.daily.toggle.set_active(false);
+            ui.daily.show_tools();
             ui.notebook.set_current_page(Some(0));
             ui.state.borrow_mut().selected_request = Some(id.clone());
             select_row(&ui.inbox_list, Some(&id));

@@ -451,7 +451,8 @@ impl Store {
                  FROM inbox_items q WHERE q.kind='question' AND q.status='answered'
                  AND q.attempt_id=(SELECT id FROM attempts WHERE task_id=t.id ORDER BY attempt_no DESC LIMIT 1)
                  ORDER BY q.answered_at DESC,q.rowid DESC LIMIT 1),
-                json_extract(i.answer_json,'$.preview'),i.request_id
+                json_extract(i.answer_json,'$.preview'),i.request_id,
+                (SELECT body FROM manager_digests WHERE attempt_id=(SELECT id FROM attempts WHERE task_id=t.id ORDER BY attempt_no DESC LIMIT 1))
             FROM tasks t JOIN workers w ON w.id=t.worker_id LEFT JOIN decision_work d ON d.task_id=t.id
             LEFT JOIN inbox_items i ON i.request_id=d.request_id AND i.space_id=w.space_id
             LEFT JOIN result_checks c ON c.task_id=t.id AND c.revision=t.revision
@@ -469,6 +470,7 @@ impl Store {
                     "title":r.get::<_,String>(1)?,
                     "revision":r.get::<_,i64>(2)?,
                     "summary":result["summary"],
+                    "digest":r.get::<_,Option<String>>(15)?.and_then(|v|serde_json::from_str::<Value>(&v).ok()),
                     "tests":result["tests_run"],
                     "reported_preview":result["preview"],
                     "expected_preview":r.get::<_,Option<String>>(13)?.and_then(|v|serde_json::from_str::<Value>(&v).ok()),

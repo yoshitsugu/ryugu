@@ -8,6 +8,7 @@
 //!   spawns workers through the backend; monitor thread finalizes
 //!   exits. External effects are recorded in `operations` first.
 
+mod digest;
 mod rex_events;
 mod store;
 mod workflow;
@@ -66,6 +67,7 @@ struct RexHost {
 }
 
 struct Daemon {
+    digests: Option<std::sync::mpsc::SyncSender<String>>,
     store: Mutex<Store>,
     backend: Box<dyn WorkerBackend>,
     cfg: Config,
@@ -1245,7 +1247,13 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::set_permissions(&cfg.socket_path, std::fs::Permissions::from_mode(0o600))?;
     eprintln!("ryugu-daemon: listening on {}", cfg.socket_path.display());
 
+    let (sender, receiver) = std::sync::mpsc::sync_channel(32);
+    let built_in = cfg
+        .reception_argv
+        .last()
+        .is_some_and(|arg| arg == "claude-manager");
     let daemon = Arc::new(Daemon {
+        digests: built_in.then_some(sender),
         store: Mutex::new(store),
         backend: if cfg.backend_kind == "rex" {
             Box::new(
@@ -1277,6 +1285,16 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         active_connections: std::sync::atomic::AtomicUsize::new(0),
     });
 
+    if built_in {
+        let d = Arc::clone(&daemon);
+        std::thread::spawn(move || {
+            for attempt in receiver {
+                if let Err(reason) = digest::summarize(&d, &attempt) {
+                    eprintln!("manager digest unavailable: {reason}");
+                }
+            }
+        });
+    }
     {
         let d = Arc::clone(&daemon);
         std::thread::spawn(move || scheduler_loop(&d));
@@ -2435,10 +2453,16 @@ fn handle_method(
             require(role, &[Role::Worker])?;
             let attempt_id = param_str(params, "attempt_id")?;
             let result = params.get("result").cloned().unwrap_or(Value::Null);
-            daemon
+            let receipt = daemon
                 .lock_store()
                 .report_result(attempt_id, worker_token, &result)
-                .map_err(store_err)
+                .map_err(store_err)?;
+            if let Some(sender) = &daemon.digests
+                && digest::needed(&result)
+            {
+                let _ = sender.try_send(attempt_id.to_owned());
+            }
+            Ok(receipt)
         }
         "session_started" => {
             require(role, &[Role::Worker])?;

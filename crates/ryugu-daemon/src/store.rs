@@ -275,6 +275,10 @@ CREATE TABLE IF NOT EXISTS client_operations (
     result_json TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS manager_digests (
+    attempt_id TEXT PRIMARY KEY REFERENCES attempts(id) ON DELETE CASCADE,
+    body TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS manager_turns (
     id TEXT PRIMARY KEY,
     message_id INTEGER NOT NULL UNIQUE REFERENCES reception_messages(id),
@@ -2625,6 +2629,30 @@ impl Store {
         Ok(json!({"ok": true, "task_id": task_id}))
     }
 
+    pub fn digest_input(&self, attempt: &str) -> StoreResult<Option<Value>> {
+        Ok(self.conn.query_row(
+            "SELECT t.title,json_extract(t.result_json,'$.summary'),json_extract(t.result_json,'$.open_issues')
+             FROM attempts a JOIN tasks t ON t.id=a.task_id
+             WHERE a.id=?1 AND t.status='done' AND t.archived=0
+             AND NOT EXISTS(SELECT 1 FROM attempts b WHERE b.task_id=t.id AND b.attempt_no>a.attempt_no)",
+            [attempt], |r|Ok(json!({"title":r.get::<_,String>(0)?,"summary":r.get::<_,String>(1)?,"issues":r.get::<_,Option<String>>(2)?}))).optional()?)
+    }
+
+    pub fn save_digest(&mut self, attempt: &str, digest: &Value) -> StoreResult<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute(
+            "INSERT OR IGNORE INTO manager_digests(attempt_id,body) VALUES (?1,?2)",
+            params![attempt, digest.to_string()],
+        )? > 0
+        {
+            Self::event(&tx, "manager_digest_ready", &json!({"attempt_id":attempt}))?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Marks an attempt as an interactive Claude Code session, whose
     /// process stays at its prompt after reporting. Its slot is then
     /// released by [`Store::worker_stopped`] rather than by process exit.
@@ -4837,7 +4865,7 @@ impl Store {
                     a.branch, a.base_commit, t.worker_id,
                     t.seen_revision >= t.revision, a.started_at, a.ended_at,
                     i.request_id,json_extract(i.payload_json,'$.summary'),json_extract(i.answer_json,'$.text'),d.expected,
-                    a.backend_handle GLOB 'rex:*'
+                    a.backend_handle GLOB 'rex:*', (SELECT body FROM manager_digests WHERE attempt_id=a.id)
              FROM tasks t
              LEFT JOIN attempts a ON a.task_id = t.id
                   AND a.attempt_no = (SELECT MAX(attempt_no) FROM attempts WHERE task_id = t.id)
@@ -4870,6 +4898,7 @@ impl Store {
                     "topic":r.get::<_,Option<String>>(23)?,
                     "choice":r.get::<_,Option<String>>(24)?,
                     "expected":r.get::<_,Option<String>>(25)?,
+                    "digest":r.get::<_,Option<String>>(27)?.and_then(|v|serde_json::from_str::<Value>(&v).ok()),
                     "attempt": match r.get::<_, Option<String>>(11)? {
                         Some(id) => json!({
                             "attempt_id": id,
@@ -5518,6 +5547,23 @@ mod tests {
         s.worker_exited(&claim.attempt_id, 0).unwrap();
         let snap = s.snapshot(&d()).unwrap();
         assert_eq!(snap["tasks"][0]["status"], "done");
+        assert_eq!(
+            s.digest_input(&claim.attempt_id).unwrap().unwrap()["summary"],
+            "done"
+        );
+        s.save_digest(&claim.attempt_id, &json!({"lead":"ready"}))
+            .unwrap();
+        let updated = s.snapshot(&d()).unwrap();
+        assert_eq!(updated["tasks"][0]["digest"]["lead"], "ready");
+        assert_eq!(
+            updated["tasks"][0]["revision"],
+            snap["tasks"][0]["revision"]
+        );
+        assert_eq!(updated["tasks"][0]["result"]["summary"], "done");
+        assert_eq!(
+            s.workflow_snapshot(&d()).unwrap()["reviews"][0]["digest"]["lead"],
+            "ready"
+        );
         assert_eq!(snap["reserved_slots"], 0);
     }
 

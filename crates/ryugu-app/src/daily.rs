@@ -21,7 +21,7 @@ pub(super) struct Daily {
     split: adw::OverlaySplitView,
     console: gtk4::Paned,
     chat: Panel,
-    manager: gtk4::ToggleButton,
+    list_title: gtk4::Label,
     pub todo: gtk4::Button,
     nav: Panel,
     list: Panel,
@@ -73,9 +73,38 @@ impl Daily {
         let responsive = adw::BreakpointBin::new();
         responsive.set_size_request(620, 320);
         responsive.set_child(Some(&split));
-        let (nav, sidebar) = panel(&row, "daily-nav", 174);
+        let sidebar = Panel::new(Vertical, 0);
+        sidebar.add_css_class("daily-nav");
+        row.append(&sidebar);
+        let manager = gtk4::ToggleButton::new();
+        manager.set_tooltip_text(Some("Manager と会話　Alt+M"));
+        manager.add_css_class("chat-start");
+        let chat_label = Panel::new(gtk4::Orientation::Horizontal, 7);
+        chat_label.append(&gtk4::Image::from_icon_name("mail-message-new-symbolic"));
+        chat_label.append(&gtk4::Label::new(Some("Manager と会話")));
+        manager.set_child(Some(&chat_label));
+        sidebar.append(&manager);
+        let (nav, _) = panel(&sidebar, "daily-nav", 174);
         row.append(&gtk4::Separator::new(Vertical));
-        let (list, index) = panel(&row, "daily-index", 392);
+        let column = Panel::new(Vertical, 0);
+        column.add_css_class("daily-index");
+        column.set_hexpand(false);
+        row.append(&column);
+        let top = Panel::new(gtk4::Orientation::Horizontal, 6);
+        top.add_css_class("daily-bar");
+        let list_title = gtk4::Label::new(None);
+        list_title.set_xalign(0.);
+        list_title.set_hexpand(true);
+        list_title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        list_title.add_css_class("heading");
+        top.append(&list_title);
+        let todo = gtk4::Button::with_label("＋ TODOを追加");
+        todo.add_css_class("todo-add");
+        todo.set_sensitive(false);
+        todo.set_tooltip_text(Some("ワーカーを起動せずに自分の作業を追加　Ctrl+N"));
+        top.append(&todo);
+        column.append(&top);
+        let (list, index) = panel(&column, "daily-index", 392);
         row.append(&gtk4::Separator::new(Vertical));
         let (detail, _) = panel(&row, "daily-content", 0);
         let narrow = adw::Breakpoint::new(
@@ -90,7 +119,7 @@ impl Daily {
         small.add_setter(&split, "collapsed", Some(&true.to_value()));
         small.add_setter(&sidebar, "visible", Some(&false.to_value()));
         let pages = gtk4::MenuButton::builder()
-            .icon_name("open-menu-symbolic")
+            .icon_name("view-list-symbolic")
             .visible(false)
             .tooltip_text("ページを移動")
             .build();
@@ -98,32 +127,25 @@ impl Daily {
         for (i, name) in PAGES.iter().enumerate() {
             menu.append(Some(name), Some(&format!("win.daily-{}", i + 1)));
         }
+        menu.append(Some("Manager と会話"), Some("win.daily-m"));
         pages.set_menu_model(Some(&menu));
         header.pack_start(&pages);
         small.add_setter(&pages, "visible", Some(&true.to_value()));
         small.add_setter(&index, "width-request", Some(&228i32.to_value()));
         responsive.add_breakpoint(small);
         stack.add_named(&responsive, Some("daily"));
-        let manager = gtk4::ToggleButton::with_label("Manager");
-        manager.set_tooltip_text(Some("チャットの表示を切り替える  Alt+M"));
         split
             .bind_property("show-sidebar", &manager, "active")
             .bidirectional()
             .sync_create()
             .build();
-        manager.set_visible(false);
-        header.pack_end(&manager);
-        let todo = gtk4::Button::with_label("＋ TODO");
-        todo.set_visible(false);
-        todo.set_sensitive(false);
-        todo.set_tooltip_text(Some("ワーカーを起動せずに自分の作業を追加"));
-        header.pack_start(&todo);
+
         Self {
             stack,
             split,
             console: console.clone(),
             chat: chat.clone(),
-            manager,
+            list_title,
             todo,
             toggle,
             nav,
@@ -164,6 +186,14 @@ impl Daily {
     }
 }
 pub fn connect(ui: &Rc<Ui>, app: &adw::Application) {
+    let weak = Rc::downgrade(ui);
+    ui.daily.split.connect_show_sidebar_notify(move |split| {
+        if split.shows_sidebar()
+            && let Some(ui) = weak.upgrade()
+        {
+            ui.chat_entry.grab_focus();
+        }
+    });
     for (index, key) in ["1", "2", "3", "4", "m"].iter().enumerate() {
         let name = format!("daily-{key}");
         let action = gtk4::gio::SimpleAction::new(&name, None);
@@ -185,6 +215,20 @@ pub fn connect(ui: &Rc<Ui>, app: &adw::Application) {
         app.set_accels_for_action(&format!("win.{name}"), &[&format!("<Alt>{key}")]);
     }
     let weak = Rc::downgrade(ui);
+    let add = gtk4::gio::SimpleAction::new("new-todo", None);
+    add.connect_activate(move |_, _| {
+        if let Some(ui) = weak.upgrade()
+            && ui.daily.todo.is_sensitive()
+        {
+            ui.daily.toggle.set_active(true);
+            ui.daily.page.set(0);
+            refresh(&ui);
+            ui.daily.todo.emit_clicked();
+        }
+    });
+    ui.window.add_action(&add);
+    app.set_accels_for_action("win.new-todo", &["<Control>n"]);
+    let weak = Rc::downgrade(ui);
     ui.daily.todo.connect_clicked(move |anchor| {
         if let Some(ui) = weak.upgrade() {
             super::show_todo_entry(&ui, anchor);
@@ -194,8 +238,7 @@ pub fn connect(ui: &Rc<Ui>, app: &adw::Application) {
     ui.daily.toggle.connect_toggled(move |btn| {
         let Some(ui) = weak.upgrade() else { return };
         let d = &ui.daily;
-        d.manager.set_visible(btn.is_active());
-        d.todo.set_visible(btn.is_active());
+        btn.set_visible(!btn.is_active());
         if btn.is_active() {
             d.console.set_start_child(None::<&gtk4::Widget>);
             d.split.set_sidebar(Some(&d.chat));
@@ -434,7 +477,12 @@ pub fn refresh(ui: &Rc<Ui>) {
         items(&w["changes"]).len(),
     ];
     layout::navigation(ui, s, page, counts);
-    layout::bar(&d.list, PAGES[page], field(&s["space"], "name"));
+    let title = spaces::space_caption(s).map_or_else(
+        || PAGES[page].to_owned(),
+        |space| format!("{}　·　{space}", PAGES[page]),
+    );
+    d.list_title.set_text(&title);
+    d.todo.set_visible(page == 0);
     let p = &d.detail;
     if page == 2 && items(&w["reviews"]).len() == 100 {
         label(&d.list, "未確認を優先して100件まで表示", "dim-label");

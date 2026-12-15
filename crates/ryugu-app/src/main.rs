@@ -272,6 +272,8 @@ progressbar.usage-meter trough, progressbar.usage-meter progress {
 }
 progressbar.usage-meter trough { background-color: @ryugu_track; }
 progressbar.usage-meter progress { background-color: @ryugu_accent; min-width: 0; }
+.daily progressbar.report-bar trough, .daily progressbar.report-bar progress { min-height: 8px; border-radius: 3px; }
+.daily label link { color: @ryugu_accent; }
 progressbar.usage-meter.high progress { background-color: @ryugu_orange; }
 progressbar.usage-meter.critical progress { background-color: @ryugu_red; }
 tooltip { background-color: @ryugu_control; color: @ryugu_text; border: 1px solid @ryugu_border; }
@@ -965,6 +967,50 @@ fn show_connection_popover(ui: &Rc<Ui>, anchor: &gtk4::Button) {
     popover.popup();
 }
 
+// Capture motion once, including rows rebuilt by snapshot updates. Leave
+// selectable text, links, text fields and resize handles to GTK.
+fn interactive_pointers(window: &impl IsA<gtk4::Widget>) {
+    let motion = gtk4::EventControllerMotion::new();
+    motion.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    motion.connect_motion(|controller, x, y| {
+        let Some(root) = controller.widget() else {
+            return;
+        };
+        let mut hit = root.pick(x, y, gtk4::PickFlags::INSENSITIVE);
+        let mut pointer = false;
+        while let Some(w) = hit {
+            if !w.is_sensitive() || w.is::<gtk4::Text>() || w.is::<gtk4::TextView>() {
+                break;
+            }
+            if w.is::<gtk4::Button>()
+                || w.is::<gtk4::MenuButton>()
+                || w.is::<gtk4::Switch>()
+                || w.is::<gtk4::DropDown>()
+                || w.is::<gtk4::CheckButton>()
+                || w.is::<adw::SwitchRow>()
+                || w.downcast_ref::<gtk4::ListBoxRow>()
+                    .is_some_and(gtk4::prelude::ListBoxRowExt::is_activatable)
+                || (w.css_name() == "title" && w.parent().is_some_and(|p| p.is::<gtk4::Expander>()))
+                || w.css_name() == "modelbutton"
+                || w.css_name() == "tab"
+            {
+                pointer = true;
+                break;
+            }
+            hit = w.parent();
+        }
+        if root.cursor().is_some() != pointer {
+            root.set_cursor_from_name(pointer.then_some("pointer"));
+        }
+    });
+    motion.connect_leave(|controller| {
+        if let Some(root) = controller.widget() {
+            root.set_cursor(None);
+        }
+    });
+    window.add_controller(motion);
+}
+
 fn build_ui(app: &adw::Application) {
     load_css();
     let window = adw::ApplicationWindow::builder()
@@ -974,6 +1020,7 @@ fn build_ui(app: &adw::Application) {
         .default_height(800)
         .build();
 
+    interactive_pointers(&window);
     // Slim title bar only for window drag / controls; worker
     // controls live in the Workers pane.
     let header = adw::HeaderBar::new();
@@ -981,8 +1028,14 @@ fn build_ui(app: &adw::Application) {
     header_title.add_css_class("header-title");
     header.set_title_widget(Some(&header_title));
     header.add_css_class("flat");
-    let settings_btn = gtk4::Button::with_label("⚙");
-    settings_btn.set_tooltip_text(Some("Settings"));
+    let menu = gio::Menu::new();
+    menu.append(Some("TODOを追加…"), Some("win.new-todo"));
+    menu.append(Some("設定…"), Some("win.preferences"));
+    let settings_btn = gtk4::MenuButton::builder()
+        .icon_name("open-menu-symbolic")
+        .tooltip_text("メニュー")
+        .menu_model(&menu)
+        .build();
     header.pack_end(&settings_btn);
 
     // Reception chat pane
@@ -1325,7 +1378,7 @@ fn build_ui(app: &adw::Application) {
         chat_meta,
     });
     daily::connect(&ui, app);
-    spaces::connect(&ui, app, &settings_btn);
+    spaces::connect(&ui, app);
     let weak = Rc::downgrade(&ui);
     adw::StyleManager::default().connect_dark_notify(move |_| {
         if let Some(ui) = weak.upgrade() {
@@ -4736,15 +4789,37 @@ fn monospace_fonts() -> Vec<String> {
     fonts
 }
 
-fn open_settings(parent: &adw::ApplicationWindow) {
+fn open_settings(ui: &Rc<Ui>) {
     let st = current_settings();
-    let dialog = gtk4::Window::builder()
-        .title("Settings")
-        .transient_for(parent)
-        .modal(true)
-        .default_width(420)
+    let dialog = adw::PreferencesDialog::builder()
+        .title("設定")
+        .search_enabled(false)
         .build();
-    let appearance = gtk4::DropDown::from_strings(&["System", "Light", "Dark"]);
+    let page = adw::PreferencesPage::new();
+    dialog.add(&page);
+    let general = adw::PreferencesGroup::builder().title("一般").build();
+    page.add(&general);
+    let home = adw::SwitchRow::builder()
+        .title("起動時に「今日」を開く")
+        .active(st.start_daily)
+        .build();
+    home.connect_active_notify(|row| {
+        update_settings(|s| s.start_daily = row.is_active());
+    });
+    general.add(&home);
+    let rail = adw::SwitchRow::builder()
+        .title("スペース一覧を表示")
+        .subtitle("Ctrl + Shift + S")
+        .active(st.show_spaces)
+        .build();
+    let weak = Rc::downgrade(ui);
+    rail.connect_active_notify(move |row| {
+        if let Some(ui) = weak.upgrade() {
+            spaces::set_show_spaces(&ui, row.is_active());
+        }
+    });
+    general.add(&rail);
+    let appearance = gtk4::DropDown::from_strings(&["システムに合わせる", "ライト", "ダーク"]);
     appearance.set_selected(st.theme as u32);
     appearance.connect_selected_notify(|dropdown| {
         if let Some(&theme) = Theme::ALL.get(dropdown.selected() as usize) {
@@ -4804,43 +4879,22 @@ Run tests · 12 passed
         size_spin.connect_value_changed(move |_| apply());
     }
     height_spin.connect_value_changed(move |_| apply());
-    let grid = gtk4::Grid::new();
-    grid.set_row_spacing(12);
-    grid.set_column_spacing(12);
-    grid.set_margin_start(16);
-    grid.set_margin_end(16);
-    grid.set_margin_top(16);
-    grid.set_margin_bottom(16);
-    let add_setting = |row: i32, title: &str, control: &gtk4::Widget| {
-        let label = gtk4::Label::new(Some(title));
-        label.set_xalign(0.0);
-        grid.attach(&label, 0, row, 1, 1);
-        grid.attach(control, 1, row, 1, 1);
+    let display = adw::PreferencesGroup::builder().title("外観と文字").build();
+    page.add(&display);
+    let add_setting = |title: &str, widget: &gtk4::Widget| {
+        let row = adw::ActionRow::builder().title(title).build();
+        widget.set_valign(gtk4::Align::Center);
+        row.add_suffix(widget);
+        display.add(&row);
     };
-    add_setting(0, "Theme", appearance.upcast_ref());
-    add_setting(1, "Font", font_dropdown.upcast_ref());
-    add_setting(2, "Size", size_spin.upcast_ref());
-    add_setting(3, "Line height (×)", height_spin.upcast_ref());
-    let home = gtk4::CheckButton::with_label("起動時に「今日」を開く");
-    home.set_active(st.start_daily);
-    home.connect_toggled(|check| {
-        update_settings(|s| s.start_daily = check.is_active());
-    });
-    grid.attach(&preview, 0, 4, 2, 1);
-    grid.attach(&home, 0, 5, 2, 1);
-    dialog.set_child(Some(&grid));
-    let key = gtk4::EventControllerKey::new();
-    let dialog2 = dialog.clone();
-    key.connect_key_pressed(move |_, keyval, _, _| {
-        if keyval == gtk4::gdk::Key::Escape {
-            dialog2.close();
-            gtk4::glib::Propagation::Stop
-        } else {
-            gtk4::glib::Propagation::Proceed
-        }
-    });
-    dialog.add_controller(key);
-    dialog.present();
+    add_setting("テーマ", appearance.upcast_ref());
+    add_setting("フォント", font_dropdown.upcast_ref());
+    add_setting("文字サイズ", size_spin.upcast_ref());
+    add_setting("行の高さ（倍）", height_spin.upcast_ref());
+    let sample = adw::PreferencesGroup::builder().title("プレビュー").build();
+    sample.add(&preview);
+    page.add(&sample);
+    dialog.present(Some(&ui.window));
 }
 
 #[cfg(test)]

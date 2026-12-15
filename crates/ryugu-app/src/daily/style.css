@@ -4,13 +4,13 @@
 .daily .daily-content { background: @ryugu_daily_surface; }
 .daily box.daily-content { padding: 0 24px 20px; }
 .daily separator { background: @ryugu_daily_rule; }
-.daily .brand, .daily .daily-bar {
+.daily .daily-bar {
     min-height: 43px; padding: 0 16px; border-bottom: 1px solid @ryugu_daily_rule;
 }
 .daily .daily-bar { background: @ryugu_daily_header; }
 .daily .daily-content .daily-bar { margin: 0 -24px 8px; padding: 0 24px; }
 .daily .overview { padding: 15px 16px; }
-.daily .space-caption { margin: 12px 14px 8px; color: @ryugu_secondary; }
+
 .daily .worker-caption { margin-top: 15px; padding: 13px 14px 6px; border-top: 1px solid @ryugu_daily_rule; }
 .daily label.headline { font-size: 17px; font-weight: bold; line-height: 1.5; }
 .daily label.title-3 { font-size: 21px; font-weight: bold; line-height: 1.45; margin: 4px 0 0; }
@@ -56,3 +56,14 @@
 .daily progressbar.elapsed trough { min-height: 6px; background: @ryugu_daily_control; border-radius: 3px; }
 .daily progressbar.elapsed progress { min-height: 6px; background: @ryugu_accent; border-radius: 3px; }
 .daily progressbar.elapsed.complete progress { background: @ryugu_green; }
+
+.daily .daily-nav button.chat-start { margin: 5px 6px; padding: 2px 9px; background: @ryugu_daily_control; }
+.daily .daily-nav button.chat-start label, .daily .daily-index button.todo-add label { color: @ryugu_accent; font-weight: 600; }
+.daily .daily-nav button.chat-start image { color: @ryugu_accent; }
+.daily .daily-index button.todo-add { margin: 0; padding: 0 6px; }
+.daily .daily-nav button:hover, .daily .daily-index button:hover, .daily .daily-nav button.chat-start:hover,
+.daily expander > title:hover { background: alpha(@ryugu_accent,0.10); }
+.daily .daily-nav button.chat-start:checked, .daily button.suggested-action.daily-item:hover,
+.daily .daily-nav button.suggested-action:hover { background: alpha(@ryugu_accent,0.21); }
+.daily expander > title { border-radius: 4px; padding: 3px 4px; }
+.daily button:disabled { opacity: 0.5; }

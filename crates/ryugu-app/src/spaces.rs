@@ -94,12 +94,16 @@ pub fn with_space(ui: &Ui, mut params: Value) -> Value {
 
 /// Wires the settings menu, the space title, the shortcuts and the chat's
 /// read marks.
-pub fn connect(ui: &Rc<Ui>, app: &libadwaita::Application, settings_btn: &gtk4::Button) {
-    {
-        let ui2 = Rc::clone(ui);
-        let anchor = settings_btn.clone();
-        settings_btn.connect_clicked(move |_| show_settings_menu(&ui2, &anchor));
-    }
+pub fn connect(ui: &Rc<Ui>, app: &libadwaita::Application) {
+    let settings = gio::SimpleAction::new("preferences", None);
+    let weak = Rc::downgrade(ui);
+    settings.connect_activate(move |_, _| {
+        if let Some(ui) = weak.upgrade() {
+            open_settings(&ui);
+        }
+    });
+    ui.window.add_action(&settings);
+    app.set_accels_for_action("win.preferences", &["<Control>comma"]);
     {
         let ui2 = Rc::clone(ui);
         let anchor = ui.chat_title.clone();
@@ -305,16 +309,28 @@ fn set_title_text(ui: &Ui, text: &str, arrow: bool) {
     }
 }
 
+pub(super) fn space_caption(snap: &Value) -> Option<&str> {
+    let name = snap["space"]["name"].as_str()?;
+    let single = snap["spaces"]
+        .as_array()
+        .is_none_or(|spaces| spaces.len() <= 1);
+    (!(name.is_empty() || single && name == "default")).then_some(name)
+}
+
 fn show_title(ui: &Ui, snap: &Value) {
     let space = &snap["space"];
-    let Some(name) = space["name"].as_str() else {
+    let Some(_) = space["name"].as_str() else {
         set_title_text(ui, "MANAGER", false);
         ui.chat_title.set_tooltip_text(None);
         ui.chat_title.set_sensitive(false);
         ui.chat_meta.set_visible(false);
         return;
     };
-    set_title_text(ui, &format!("MANAGER · {name}"), true);
+    if let Some(name) = space_caption(snap) {
+        set_title_text(ui, &format!("MANAGER · {name}"), true);
+    } else {
+        set_title_text(ui, "MANAGER", true);
+    }
     ui.chat_title.set_sensitive(true);
     ui.chat_title
         .set_tooltip_text(Some("Switch or add spaces (Ctrl+1–9)"));
@@ -645,7 +661,7 @@ fn step_to_waiting_space(ui: &Rc<Ui>, step: isize) {
     }
 }
 
-fn set_show_spaces(ui: &Rc<Ui>, show: bool) {
+pub(super) fn set_show_spaces(ui: &Rc<Ui>, show: bool) {
     update_settings(|st| st.show_spaces = show);
     let has_spaces = ui.state.borrow().snapshot["spaces"].is_array();
     ui.rail.set_visible(show && has_spaces);
@@ -679,35 +695,6 @@ pub(super) fn popover_box(anchor: &impl IsA<gtk4::Widget>) -> (gtk4::Popover, gt
     content.set_width_request(240);
     popover.set_child(Some(&content));
     (popover, content)
-}
-
-/// The ⚙ menu: the rail's switch and the settings dialog.
-fn show_settings_menu(ui: &Rc<Ui>, anchor: &gtk4::Button) {
-    let (popover, content) = popover_box(anchor);
-    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let check = gtk4::CheckButton::with_label("Show spaces");
-    check.set_active(current_settings().show_spaces);
-    check.set_hexpand(true);
-    let keys = gtk4::Label::new(Some("Ctrl+Shift+S"));
-    keys.add_css_class("hint");
-    row.append(&check);
-    row.append(&keys);
-    row.set_margin_start(8);
-    row.set_margin_end(8);
-    row.set_height_request(28);
-    content.append(&row);
-    let ui2 = Rc::clone(ui);
-    check.connect_toggled(move |check| set_show_spaces(&ui2, check.is_active()));
-    content.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
-    let settings = menu_button("Settings…");
-    content.append(&settings);
-    let window = ui.window.clone();
-    let popover2 = popover.clone();
-    settings.connect_clicked(move |_| {
-        popover2.popdown();
-        open_settings(&window);
-    });
-    popover.popup();
 }
 
 /// The spaces as a menu, for when the rail is hidden.

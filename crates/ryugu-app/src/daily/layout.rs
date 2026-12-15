@@ -47,18 +47,6 @@ pub(super) fn summary(p: &Panel, s: &Value, headline: &str, reason: &str) {
 }
 pub(super) fn navigation(ui: &Rc<Ui>, s: &Value, page: usize, counts: [usize; 4]) {
     let nav = &ui.daily.nav;
-    let brand = Panel::new(Horizontal, 8);
-    brand.add_css_class("brand");
-    let svg = gtk4::glib::Bytes::from_static(include_bytes!("../../../../docs/ryugu-palace.svg"));
-    if let Ok(texture) = gtk4::gdk::Texture::from_bytes(&svg) {
-        let img = gtk4::Image::from_paintable(Some(&texture));
-        img.set_pixel_size(24);
-        brand.append(&img);
-    }
-    brand.append(&line("Ryugu", "headline", true));
-    nav.append(&brand);
-    let space = line(field(&s["space"], "name"), "space-caption", true);
-    nav.append(&space);
     for (n, icon) in [
         "view-grid-symbolic",
         "view-list-symbolic",

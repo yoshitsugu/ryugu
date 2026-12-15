@@ -34,13 +34,10 @@ pub(super) fn bar(p: &Panel, name: &str, meta: &str) {
     }
     p.append(&row);
 }
-pub(super) fn summary(p: &Panel, s: &Value, headline: &str, reason: &str) {
+pub(super) fn summary(p: &Panel, headline: &str, reason: &str) {
     let box_ = Panel::new(Vertical, 6);
     box_.add_css_class("overview");
-    let row = Panel::new(Horizontal, 8);
-    mark(&row, Provider::identify(s), "view-list-symbolic");
-    row.append(&line("今日の要点", "brief-note", true));
-    box_.append(&row);
+    box_.append(&line("今日の要点", "brief-note", true));
     label(&box_, headline, "headline");
     label(&box_, reason, "dim-label");
     p.append(&box_);

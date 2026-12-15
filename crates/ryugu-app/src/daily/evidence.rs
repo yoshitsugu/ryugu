@@ -112,7 +112,7 @@ pub(super) fn overview(p: &Panel, s: &Value, page: usize) {
         };
         (head, note.to_owned())
     };
-    super::layout::summary(p, s, &head, &note);
+    super::layout::summary(p, &head, &note);
 }
 pub(super) fn related<'a>(s: &'a Value, row: &Value) -> Vec<&'a Value> {
     items(&s["tasks"])

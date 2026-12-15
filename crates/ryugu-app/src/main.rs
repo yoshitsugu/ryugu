@@ -879,6 +879,7 @@ fn poll_connection(ui: &Rc<Ui>) {
 
 fn clear_connection_view(ui: &Rc<Ui>) {
     ui.daily.clear();
+    ui.daily.set_manager(None);
     withdraw_all_notices(ui);
     *ui.state.borrow_mut() = State::default();
     // Each connection has its own spaces; its rail comes with its first
@@ -2498,9 +2499,11 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
             .unwrap_or_default()
             .to_owned(),
     );
-    if ui.state.borrow().last_chat != *chat
-        || ui.state.borrow().last_manager.as_ref() != Some(&manager)
-    {
+    let manager_changed = ui.state.borrow().last_manager.as_ref() != Some(&manager);
+    if manager_changed {
+        ui.daily.set_manager(manager.0);
+    }
+    if ui.state.borrow().last_chat != *chat || manager_changed {
         ui.state.borrow_mut().last_manager = Some(manager);
         ui.state.borrow_mut().last_chat = chat.clone();
         rebuild_chat(ui, snap);

@@ -82,13 +82,9 @@ impl Daily {
         let sidebar = Panel::new(Vertical, 0);
         sidebar.add_css_class("daily-nav");
         row.append(&sidebar);
-        let manager = gtk4::ToggleButton::new();
+        let manager = gtk4::ToggleButton::with_label("Manager と会話");
         manager.set_tooltip_text(Some("Manager と会話　Alt+M"));
         manager.add_css_class("chat-start");
-        let chat_label = Panel::new(gtk4::Orientation::Horizontal, 7);
-        chat_label.append(&gtk4::Image::from_icon_name("mail-message-new-symbolic"));
-        chat_label.append(&gtk4::Label::new(Some("Manager と会話")));
-        manager.set_child(Some(&chat_label));
         sidebar.append(&manager);
         let (nav, _) = panel(&sidebar, "daily-nav", 174);
         row.append(&gtk4::Separator::new(Vertical));
@@ -223,6 +219,18 @@ impl Daily {
     fn operations(&self) {
         self.index_stack.set_visible_child_name("operations");
         self.show_tools();
+    }
+    pub fn set_manager(&self, provider: Option<crate::provider::Provider>) {
+        let row = Panel::new(gtk4::Orientation::Horizontal, 7);
+        if let Some(agent) = provider
+            && let Some(icon) = agent.icon()
+        {
+            let image = agent.image(&icon);
+            image.set_pixel_size(16);
+            row.append(&image);
+        }
+        row.append(&gtk4::Label::new(Some("Manager と会話")));
+        self.manager.set_child(Some(&row));
     }
     pub fn chat_shown(&self) -> bool {
         self.split.shows_sidebar()
@@ -557,7 +565,7 @@ pub fn refresh(ui: &Rc<Ui>) {
     }
     if page == 0 {
         let (headline, reason) = briefing::summary(s, &inbox);
-        layout::summary(&d.list, s, &headline, &reason);
+        layout::summary(&d.list, &headline, &reason);
         if let Some(next) = inbox.first()
             && next["kind"] != "todo"
             && next["remind_at"].is_null()
@@ -725,18 +733,6 @@ pub fn refresh(ui: &Rc<Ui>) {
     }
     if page == 0 {
         layout::recent(ui, w);
-    }
-    if page == 0
-        && let Some(a) = items(&w["answers"]).first()
-        && field(a, "request_id") != *d.selected().borrow()
-        && !(a["group_id"].is_string()
-            && items(&w["answers"]).iter().any(|r| {
-                r["group_id"] == a["group_id"] && field(r, "request_id") == *d.selected().borrow()
-            }))
-    {
-        label(&d.list, &receipt(a), "heading");
-        label(&d.list, field(a, "summary"), "dim-label");
-        label(&d.list, field(a, "text"), "");
     }
     d.drafts.borrow_mut().retain(|id, _| {
         items(&s["inbox"])

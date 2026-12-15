@@ -4836,7 +4836,8 @@ impl Store {
                     a.id, a.attempt_no, a.state, a.agent_state, a.worktree_path,
                     a.branch, a.base_commit, t.worker_id,
                     t.seen_revision >= t.revision, a.started_at, a.ended_at,
-                    i.request_id,json_extract(i.payload_json,'$.summary'),json_extract(i.answer_json,'$.text'),d.expected
+                    i.request_id,json_extract(i.payload_json,'$.summary'),json_extract(i.answer_json,'$.text'),d.expected,
+                    a.backend_handle GLOB 'rex:*'
              FROM tasks t
              LEFT JOIN attempts a ON a.task_id = t.id
                   AND a.attempt_no = (SELECT MAX(attempt_no) FROM attempts WHERE task_id = t.id)
@@ -4872,6 +4873,7 @@ impl Store {
                     "attempt": match r.get::<_, Option<String>>(11)? {
                         Some(id) => json!({
                             "attempt_id": id,
+                            "rex_terminal":r.get::<_,Option<bool>>(26)?,
                             "started_at":r.get::<_,i64>(20)?,
                             "ended_at":r.get::<_,Option<i64>>(21)?,
                             "attempt_no": r.get::<_, Option<i64>>(12)?,
@@ -7274,6 +7276,7 @@ mod tests {
         let mut s = Store::open_in_memory().unwrap();
         let c = standby(&mut s);
         let snap = s.snapshot(&d()).unwrap();
+        assert_eq!(snap["tasks"][0]["attempt"]["rex_terminal"], true);
         assert_eq!(snap["reserved_slots"], 0);
         assert_eq!(snap["workers"][0]["standby"], true);
         assert_eq!(

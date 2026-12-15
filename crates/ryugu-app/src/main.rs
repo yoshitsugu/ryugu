@@ -106,7 +106,9 @@ struct State {
 }
 
 struct TerminalTab {
-    kind: &'static str, // task | block
+    input: gtk4::Box,
+    follow_up: gtk4::Button,
+    kind: &'static str, // task | block | log (keyed by attempt)
     id: String,
     attempt_id: Option<String>,
     label: gtk4::Label,
@@ -1007,7 +1009,7 @@ fn build_ui(app: &adw::Application) {
     chat_entry.set_placeholder_text(Some("Ask manager…"));
     chat_entry.set_hexpand(true);
     let placement_dropdown = gtk4::DropDown::from_strings(&["⌂ local"]);
-    placement_dropdown.set_width_request(128);
+    placement_dropdown.set_width_request(112);
     placement_dropdown.set_tooltip_text(Some("New worker placement"));
     let chat_send = gtk4::Button::with_label("➤");
     chat_send.add_css_class("suggested-action");
@@ -1122,7 +1124,7 @@ fn build_ui(app: &adw::Application) {
     add_tab_btn.add_css_class("inline-action");
     add_tab_btn.set_height_request(28);
     add_tab_btn.set_width_request(28);
-    add_tab_btn.set_tooltip_text(Some("Add terminal tab for selected task"));
+    add_tab_btn.set_tooltip_text(Some("選択した作業の端末または実行ログを開く"));
     let diff_btn = gtk4::Button::with_label("±");
     diff_btn.add_css_class("inline-action");
     diff_btn.set_height_request(28);
@@ -3447,8 +3449,52 @@ fn add_diff_tab(ui: &Rc<Ui>, worker_id: &str, name: &str) {
     entry.connect_activate(move |_| send());
 }
 
+// Process workers have no PTY. A previous process attempt stays a log
+// even after switching the daemon to Rex. Older snapshots omit the flag.
+fn has_worker_terminal(snap: &Value, task: &Value) -> bool {
+    snap["diagnostics"]["backend"] == "rex" && task["attempt"]["rex_terminal"] != false
+}
+
+#[test]
+fn worker_output_uses_attempt_backend_and_current_capabilities() {
+    let rex = json!({"diagnostics":{"backend":"rex"}});
+    let process = json!({"diagnostics":{"backend":"process"}});
+    let old = json!({"attempt":{}});
+    assert!(has_worker_terminal(&rex, &old));
+    assert!(!has_worker_terminal(&process, &old));
+    assert!(!has_worker_terminal(
+        &rex,
+        &json!({"attempt":{"rex_terminal":false}})
+    ));
+    assert!(has_worker_terminal(
+        &rex,
+        &json!({"attempt":{"rex_terminal":true}})
+    ));
+}
+
 fn add_terminal_tab(ui: &Rc<Ui>, task_id: &str, title: &str) {
-    add_capture_tab(ui, "task", task_id, title, "⌨");
+    let log_id = {
+        let state = ui.state.borrow();
+        let snap = &state.snapshot;
+        let task = snap["tasks"]
+            .as_array()
+            .and_then(|ts| ts.iter().find(|t| t["task_id"] == task_id))
+            .unwrap_or(&Value::Null);
+        if task["attempt"]["attempt_id"].is_string() && has_worker_terminal(snap, task) {
+            None
+        } else if let Some(id) = task["attempt"]["attempt_id"].as_str() {
+            Some(id.to_owned())
+        } else {
+            drop(state);
+            set_status(ui, "実行ログは作業開始後に開けます。");
+            return;
+        }
+    };
+    if let Some(id) = log_id {
+        add_capture_tab(ui, "log", &id, title, "ログ");
+    } else {
+        add_capture_tab(ui, "task", task_id, title, "⌨");
+    }
 }
 
 fn add_block_tab(ui: &Rc<Ui>, block_id: &str, title: &str) {
@@ -3469,9 +3515,10 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon:
     }
     let label = gtk4::Label::new(Some(""));
     label.set_xalign(0.0);
-    label.set_yalign(1.0);
+    label.set_yalign(if kind == "log" { 0.0 } else { 1.0 });
     label.set_selectable(true);
-    label.set_wrap(false);
+    label.set_wrap(kind == "log");
+    label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
     label.add_css_class("detail");
     let scroll = gtk4::ScrolledWindow::new();
     scroll.set_vexpand(true);
@@ -3491,8 +3538,43 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon:
     row.append(&entry);
     row.append(&send_btn);
     let page = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    if kind == "log" {
+        let note = gtk4::Label::new(Some(
+            "実行ログ（読み取り専用）　この作業には対話端末がありません。",
+        ));
+        note.set_xalign(0.);
+        note.set_wrap(true);
+        note.add_css_class("dim-label");
+        page.append(&note);
+        label.set_text("実行ログを取得中…");
+        let follow = Rc::new(std::cell::Cell::new(true));
+        let position = follow.clone();
+        scroll.vadjustment().connect_value_changed(move |adj| {
+            position.set(matches!(spaces::ChatAt::read(adj), spaces::ChatAt::Bottom));
+        });
+        scroll.vadjustment().connect_upper_notify(move |adj| {
+            if follow.get() {
+                adj.set_value(adj.upper() - adj.page_size());
+            }
+        });
+    }
     page.append(&scroll);
-    page.append(&row);
+    if kind != "log" {
+        page.append(&row);
+    }
+    let follow_up = gtk4::Button::with_label("同じワーカーに追加質問");
+    if kind == "task" {
+        row.set_visible(false);
+        follow_up.set_visible(false);
+        page.append(&follow_up);
+        let weak = Rc::downgrade(ui);
+        let task = id.to_owned();
+        follow_up.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                daily::ask_worker(&ui, &task);
+            }
+        });
+    }
     let short: String = title.chars().take(18).collect();
     let tab_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     tab_box.append(&gtk4::Label::new(Some(&format!("{icon} {short}"))));
@@ -3511,6 +3593,8 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon:
         })
         .flatten();
     ui.terminal_tabs.borrow_mut().push(TerminalTab {
+        input: row,
+        follow_up,
         kind,
         id: id.to_string(),
         attempt_id: attempt_id.clone(),
@@ -3530,7 +3614,7 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon:
                 .retain(|tab| !(tab.kind == kind && tab.id == id2));
         });
     }
-    {
+    if kind != "log" {
         let ui2 = Rc::clone(ui);
         let entry2 = entry.clone();
         let id2 = id.to_string();
@@ -3715,7 +3799,14 @@ fn show_worker_menu(
             add_diff_tab(&ui2, &worker_id, &title);
         });
     }
-    let terminal = add_item("⌨ Terminal", latest_task_id.is_some());
+    let terminal = add_item(
+        if rex_enabled {
+            "⌨ Terminal"
+        } else {
+            "実行ログ"
+        },
+        latest_task_id.is_some(),
+    );
     {
         let ui2 = Rc::clone(ui);
         let popover2 = popover.clone();
@@ -4201,6 +4292,9 @@ fn show_sidecar_popover(ui: &Rc<Ui>, anchor: &gtk4::Button, worker_id: Option<&s
 }
 
 fn update_terminal_tabs(ui: &Rc<Ui>) {
+    if ui.daily.visible() {
+        return;
+    }
     // Only capture the visible tab. Hidden tabs do not need a one-second
     // stream of daemon/Rex work, especially over SSH.
     let Some(current) = ui.notebook.current_page() else {
@@ -4212,6 +4306,22 @@ fn update_terminal_tabs(ui: &Rc<Ui>) {
         .iter()
         .find(|tab| ui.notebook.page_num(&tab.page) == Some(current))
         .map(|tab| {
+            if tab.kind == "task" {
+                let state = ui.state.borrow();
+                let task = state.snapshot["tasks"]
+                    .as_array()
+                    .and_then(|tasks| {
+                        tasks.iter().find(|t| {
+                            t["task_id"] == tab.id
+                                && t["attempt"]["attempt_id"].as_str() == tab.attempt_id.as_deref()
+                        })
+                    })
+                    .unwrap_or(&Value::Null);
+                tab.input.set_visible(
+                    task["status"] == "active" && task["attempt"]["state"] == "running",
+                );
+                tab.follow_up.set_visible(task["status"] == "done");
+            }
             (
                 tab.kind,
                 tab.id.clone(),
@@ -4227,7 +4337,12 @@ fn update_terminal_tabs(ui: &Rc<Ui>) {
     if !ui.state.borrow_mut().capture_inflight.insert(key.clone()) {
         return;
     }
-    let (method, params) = if kind == "block" {
+    let (method, params) = if kind == "log" {
+        (
+            "attempt_log_tail",
+            json!({"attempt_id":id,"max_bytes":16384}),
+        )
+    } else if kind == "block" {
         ("capture_block", json!({"block_id": id}))
     } else {
         (
@@ -4239,6 +4354,15 @@ fn update_terminal_tabs(ui: &Rc<Ui>) {
     call_async(ui, method, params, READ_TIMEOUT, move |result| {
         ui2.state.borrow_mut().capture_inflight.remove(&key);
         match result {
+            Ok(value) if kind == "log" => {
+                let log = value["log"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("出力はまだありません。終了時にまとめて出力されることがあります。");
+                if label.text() != log {
+                    label.set_text(log);
+                }
+            }
             Ok(value) => {
                 let screen = value["screen"].as_str().unwrap_or_default();
                 // An empty capture must not look like a blank terminal:
@@ -4256,7 +4380,10 @@ fn update_terminal_tabs(ui: &Rc<Ui>) {
                     label.set_text(shown);
                 }
             }
-            Err(error) => mark_request_error(&ui2, &error),
+            Err(error) => {
+                mark_request_error(&ui2, &error);
+                label.set_text(&format!("出力を取得できませんでした　{error}"));
+            }
         }
     });
 }

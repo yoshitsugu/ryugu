@@ -2804,6 +2804,7 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
             // the manager can pick per task without relying on how the
             // operator happened to name the entry. The argv itself
             // stays out of the manager input.
+            "default_worker_interactive": is_interactive_claude(&daemon.cfg.worker_argv),
             "worker_cmds": daemon.cfg.worker_cmds.iter()
                 .map(|(name, argv)| json!({
                     "name": name,

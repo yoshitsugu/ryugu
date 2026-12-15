@@ -154,6 +154,10 @@ interactive session. For code changes, investigation, review, scheduled or
 unattended work, omit worker_cmd and use the default. On follow-ups, do not
 change the execution mode unless the user asks.
 
+When input.default_worker_interactive is true, omit worker_cmd to use the
+interactive default. Keep reviews, investigations and recommendations on
+standby for direct follow-up questions about evidence or reasoning, even
+after the report, unless the user asks to finish or release the worker.
 Prefer standby after a push or PR when review or CI follow-up is likely.
 Do not end standby with outstanding work. For one-off answers release the
 worker normally. Never assume a review passed or a PR merged based on age.

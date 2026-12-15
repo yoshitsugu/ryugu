@@ -950,11 +950,105 @@ fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
     }
 }
 
+pub(super) fn ask_worker(ui: &Rc<Ui>, id: &str) {
+    let state = ui.state.borrow();
+    let Some(task) = items(&state.snapshot["tasks"])
+        .iter()
+        .find(|t| t["task_id"] == id && t["status"] == "done")
+    else {
+        return;
+    };
+    let title = field(task, "title").to_owned();
+    let space = state.snapshot["space"]["space_id"].clone();
+    drop(state);
+    let generation = *ui.generation.borrow();
+    let dialog = gtk4::Window::builder()
+        .title("同じワーカーに追加質問")
+        .modal(true)
+        .transient_for(&ui.window)
+        .default_width(480)
+        .build();
+    let panel = Panel::new(Vertical, 10);
+    panel.set_margin_top(16);
+    panel.set_margin_bottom(16);
+    panel.set_margin_start(16);
+    panel.set_margin_end(16);
+    label(&panel, &title, "heading");
+    let entry = gtk4::Entry::builder()
+        .placeholder_text("どの点を詳しく知りたいですか？")
+        .activates_default(true)
+        .height_request(34)
+        .build();
+    panel.append(&entry);
+    let note = gtk4::Label::new(Some(
+        "会話を引き継いで質問します。回答は「作業状況」に届きます。",
+    ));
+    note.set_wrap(true);
+    panel.append(&note);
+    let send = gtk4::Button::with_label("質問する");
+    panel.append(&send);
+    dialog.set_child(Some(&panel));
+    dialog.set_default_widget(Some(&send));
+    dialog.present();
+    entry.grab_focus();
+    let target = Rc::clone(ui);
+    let id = id.to_owned();
+    let key = super::new_operation_id();
+    let window = dialog.downgrade();
+    send.connect_clicked(move |button| {
+        let text = entry.text();
+        let question = text.trim();
+        if question.is_empty() || !button.is_sensitive() {return}
+        if *target.generation.borrow()!=generation || target.state.borrow().snapshot["space"]["space_id"] != space {
+            note.set_text("接続先が変わりました。作業を開き直してください。");
+            return;
+        }
+        let params=json!({"continuation_of_task_id":id,"space":space,"keep_worker":true,
+            "idempotency_key":key,"title":format!("追加質問　{}",question.chars().take(48).collect::<String>()),
+            "brief":format!("「{title}」についての追加質問です。変更を加えずに回答してください。\n{question}")});
+        entry.set_editable(false);
+        button.set_sensitive(false);
+        note.set_text("送信中…");
+        let ui=target.clone();
+        let window=window.clone();
+        let note=note.clone();
+        let button=button.clone();
+        call_async(&target,"enqueue",params,MUTATION_TIMEOUT,move |result|{
+            match result {
+                Ok(value)=>{
+                    if let Some(dialog)=window.upgrade(){dialog.close()}
+                    ui.daily.toggle.set_active(true);
+                    ui.daily.page.set(1);
+                    ui.daily.selected().replace(field(&value,"task_id").to_owned());
+                }
+                Err(e)=>{
+                    mark_request_error(&ui,&e);
+                    note.set_text(&format!("送信結果を確認できませんでした。同じ質問で再試行できます。　{e}"));
+                    button.set_sensitive(true);
+                }
+            }
+            force_refresh(&ui);
+        });
+    });
+}
+
 fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
     let p = &ui.daily.detail;
     let w = &s["workflow"];
     layout::bar(p, PAGES[page], &time(&row["updated_at"]));
     label(p, field(row, "title"), "title-3");
+    if items(&s["tasks"]).iter().any(|t| {
+        t["task_id"] == row["task_id"] && t["status"] == "done" && t["worker_id"].is_string()
+    }) {
+        let id = field(row, "task_id").to_owned();
+        button(
+            ui,
+            p,
+            "同じワーカーに追加質問",
+            false,
+            move |ui| ask_worker(ui, &id),
+        );
+    }
     if page == 1 {
         label(p, status(row), "heading");
         for i in items(&s["inbox"])
@@ -981,10 +1075,21 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
             jump(ui, p, "完了報告をレビューする →", 2, &r["task_id"]);
         }
         evidence::work(p, s, row);
-        if row["status"] == "active" && row["attempt"]["attempt_id"].is_string() {
+        let terminal = super::has_worker_terminal(s, row);
+        let standby = items(&s["workers"])
+            .iter()
+            .any(|w| w["latest_task_id"] == row["task_id"] && w["standby"] == true);
+        if (row["status"] == "active" || standby || !terminal)
+            && row["attempt"]["attempt_id"].is_string()
+        {
             let id = field(row, "task_id").to_owned();
             let name = field(row, "title").to_owned();
-            button(ui, p, "ワーカー端末を開く", false, move |ui| {
+            let caption = if terminal {
+                "ワーカー端末を開く"
+            } else {
+                "実行ログを開く"
+            };
+            button(ui, p, caption, false, move |ui| {
                 ui.daily.toggle.set_active(false);
                 super::add_terminal_tab(ui, &id, &name);
             });

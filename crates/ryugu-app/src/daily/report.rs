@@ -1,6 +1,9 @@
 //! Show the worker's explicit priorities. Never infer urgency from order,
 //! author, PR number or the number of comments.
+mod chart;
+mod links;
 use super::{Panel, card::expandable, label};
+use links::Links;
 
 fn pr_header(line: &str) -> Option<(&str, &str)> {
     let line = line.trim();
@@ -42,10 +45,12 @@ fn priority_rows(body: &str) -> Option<Vec<(&str, &str, &str)>> {
     (current.is_none() && !rows.is_empty()).then_some(rows)
 }
 
-fn priority(p: &Panel, body: &str) {
-    let Some(rows) = priority_rows(body) else {
+fn priority(p: &Panel, body: &str, links: &Links) {
+    let Some(rows) =
+        priority_rows(body).filter(|rows| !rows.iter().any(|(id, _, _)| links.ambiguous(id)))
+    else {
         label(p, "優先", "heading");
-        label(p, body, "");
+        links.label(p, body, "", true);
         return;
     };
     let mut groups: Vec<(&str, &str, Vec<&str>)> = vec![];
@@ -58,26 +63,28 @@ fn priority(p: &Panel, body: &str) {
     }
     label(p, &format!("優先　{}件のPR", groups.len()), "brief-head");
     for (id, title, actions) in groups {
-        label(p, &format!("PR #{id}　{title}"), "heading");
+        links.label(p, &format!("PR #{id}　{title}"), "heading", false);
         for next in actions {
-            label(p, &format!("• {next}"), "");
+            links.label(p, &format!("• {next}"), "", false);
         }
     }
-    label(&expandable(p, "優先項目の根拠とリンク"), body, "");
+    links.label(&expandable(p, "優先項目の根拠とリンク"), body, "", true);
 }
 
 pub(super) fn render(p: &Panel, summary: &str, digest: &super::Value) {
+    let links = Links::new(summary);
     if let Some(lead) = digest["lead"].as_str() {
         label(p, "Manager の要約", "brief-head");
-        label(p, lead, "heading");
+        links.label(p, lead, "heading", false);
         for next in super::items(&digest["actions"])
             .iter()
             .filter_map(super::Value::as_str)
         {
-            label(p, &format!("• {next}"), "");
+            links.label(p, &format!("• {next}"), "", false);
         }
-        label(p, super::field(digest, "context"), "brief-note");
-        label(&expandable(p, "ワーカーの原文と根拠"), summary, "");
+        links.label(p, super::field(digest, "context"), "brief-note", false);
+        chart::draw(p, summary, &links, false);
+        links.label(&expandable(p, "ワーカーの原文と根拠"), summary, "", true);
         return;
     }
     let mut sections = summary.split("\n■ ");
@@ -87,22 +94,24 @@ pub(super) fn render(p: &Panel, summary: &str, digest: &super::Value) {
         .iter()
         .any(|section| section.lines().next().is_some_and(|s| s.trim() == "優先"))
     {
-        label(p, summary, "");
+        if !chart::draw(p, summary, &links, true) {
+            links.label(p, summary, "", true);
+        }
         return;
     }
     let (lead, context) = intro
         .split_once('\n')
         .or_else(|| intro.split_once("。 "))
         .unwrap_or((intro, ""));
-    label(p, lead, "heading");
+    links.label(p, lead, "heading", false);
     if !context.is_empty() {
-        label(&expandable(p, "調査の範囲と補足"), context, "");
+        links.label(&expandable(p, "調査の範囲と補足"), context, "", true);
     }
     for section in rest {
         let (title, body) = section.split_once('\n').unwrap_or((section, ""));
         let body = body.trim();
         match title.trim() {
-            "優先" => priority(p, body),
+            "優先" => priority(p, body, &links),
             other
                 if ["任意", "bot", "相手の確認待ち", "レビュー依頼", "参考"]
                     .iter()
@@ -114,11 +123,11 @@ pub(super) fn render(p: &Panel, summary: &str, digest: &super::Value) {
                     && other.chars().count() < 52
                     && !body.is_empty() =>
             {
-                label(&expandable(p, other), body, "");
+                links.label(&expandable(p, other), body, "", true);
             }
             other => {
                 label(p, other, "heading");
-                label(p, body, "");
+                links.label(p, body, "", true);
             }
         }
     }

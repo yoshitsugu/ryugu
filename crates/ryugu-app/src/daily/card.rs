@@ -5,7 +5,7 @@ use super::{
 };
 use gtk4::prelude::*;
 
-fn expandable(p: &Panel, title: &str) -> Panel {
+pub(super) fn expandable(p: &Panel, title: &str) -> Panel {
     let exp = gtk4::Expander::new(Some(title));
     let body = Panel::new(Vertical, 4);
     body.set_margin_start(16);
@@ -23,31 +23,53 @@ fn compare(ui: &Rc<Ui>, row: &Value, base: &Value) {
     let plan = row["kind"] == "decision";
     let count = items(&q["work"]).len();
     for (pair_index, pair) in items(&q["choices"]).chunks(2).enumerate() {
-        let columns = Panel::new(gtk4::Orientation::Horizontal, 6);
+        let columns = Panel::new(gtk4::Orientation::Horizontal, 16);
         columns.set_homogeneous(true);
         columns.set_vexpand(false);
         for (offset, choice) in pair.iter().enumerate() {
             let card = Panel::new(Vertical, 5);
-            card.add_css_class("comparison");
+
             let name = field(choice, "label");
-            label(&card, name, "heading");
+            let letter = ["A", "B", "C", "D"]
+                .get(pair_index * 2 + offset)
+                .unwrap_or(&"–");
+            let recommended = choice["recommended"] == true;
+            let title = if recommended {
+                format!("{letter}　{name}　·　推奨")
+            } else {
+                format!("{letter}　{name}")
+            };
+            label(
+                &card,
+                &title,
+                if recommended { "brief-head" } else { "heading" },
+            );
             let effect = Panel::new(Vertical, 0);
+            effect.add_css_class("comparison");
             effect.set_vexpand(true);
             label(&effect, field(choice, "expected"), "");
             card.append(&effect);
             let mut args = base.clone();
-            if plan {
+            let select = if plan {
                 args["choice"] = json!(pair_index * 2 + offset);
                 action_in(
                     ui,
                     &card,
-                    &format!("{name} で{count}件を登録"),
+                    &format!("{letter} で{count}件を登録"),
                     "decide_plan",
                     args,
-                );
+                )
             } else {
                 args["answer"] = json!({"text":name});
-                action_in(ui, &card, &format!("{name} と回答"), "answer_inbox", args);
+                action_in(ui, &card, &format!("{letter} で回答"), "answer_inbox", args)
+            };
+            select.set_tooltip_text(Some(name));
+            if let Some(l) = select.child().and_downcast::<gtk4::Label>() {
+                l.set_xalign(0.5);
+            }
+            if recommended {
+                select.remove_css_class("flat");
+                select.add_css_class("suggested-action");
             }
             columns.append(&card);
         }
@@ -56,12 +78,33 @@ fn compare(ui: &Rc<Ui>, row: &Value, base: &Value) {
 }
 fn explain(p: &Panel, q: &Value) {
     let data = &q["explanation"];
-    if let Some(why) = data["why_now"].as_str() {
-        label(p, &format!("今決める理由　{why}"), "brief-head");
+    label(p, field(q, "decision_needed"), "title-3");
+    label(p, field(q, "background"), "dim-label");
+    let facts = Panel::new(Vertical, 7);
+    facts.add_css_class("facts");
+    for (caption, value, style) in [
+        ("今決める理由", field(data, "why_now"), "dim-label"),
+        ("おすすめ", field(q, "recommendation"), "brief-head"),
+        ("影響", field(q, "impact"), "warning"),
+    ] {
+        if value.is_empty() {
+            continue;
+        }
+        let row = Panel::new(gtk4::Orientation::Horizontal, 12);
+        let key = gtk4::Label::new(Some(caption));
+        key.set_width_chars(10);
+        key.set_xalign(0.);
+        key.set_valign(gtk4::Align::Start);
+        key.add_css_class(style);
+        row.append(&key);
+        label(&row, value, "");
+        facts.append(&row);
     }
-    label(p, field(q, "decision_needed"), "heading");
-    label(p, &format!("提案　{}", field(q, "recommendation")), "");
-    label(p, &format!("影響　{}", field(q, "impact")), "brief-note");
+    p.append(&facts);
+}
+fn context(p: &Panel, q: &Value) {
+    let data = &q["explanation"];
+    section(p, "前回の合意", &data["agreement"]);
     if let Some(example) = data["example"].as_str() {
         label(&expandable(p, "具体例で見る"), example, "");
     }
@@ -89,21 +132,33 @@ fn explain(p: &Panel, q: &Value) {
         }
         diagram.append(&flow);
     }
-    let more = expandable(
-        p,
-        if data["agreement"].is_string() {
-            "背景と前回の合意"
-        } else {
-            "背景を詳しく見る"
-        },
-    );
-    label(&more, field(q, "background"), "");
-    section(&more, "前回の合意", &data["agreement"]);
 }
 pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
     let p = &ui.daily.detail;
     let q = &row["payload"];
-    label(p, field(q, "summary"), "title-3");
+    let kind = match field(row, "kind") {
+        "permission" => "権限確認",
+        "todo" => "自分でやること",
+        _ => "判断",
+    };
+    let st = ui.state.borrow();
+    let owner = briefing::owner(&st.snapshot, row);
+    let subject = if owner.is_empty() {
+        field(q, "summary")
+    } else {
+        owner
+    };
+    super::layout::bar(
+        p,
+        &format!("{kind}    /    {subject}"),
+        &time(&row["created_at"]),
+    );
+    if !matches!(
+        field(row, "kind"),
+        "question" | "reception_question" | "decision"
+    ) {
+        label(p, field(q, "summary"), "title-3");
+    }
     if row["remind_at"].is_number() {
         label(
             p,
@@ -138,17 +193,15 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
             ),
             "heading",
         );
+        let work = expandable(p, "登録する作業と依頼内容");
         for task in items(&q["work"]) {
             label(
-                p,
+                &work,
                 &format!("↳ {}　{}", field(task, "title"), field(task, "brief")),
                 "",
             );
         }
         compare(ui, row, &base);
-        let mut args = base.clone();
-        args["dismiss"] = json!(true);
-        action(ui, "仕事を登録せず取り下げる", "decide_plan", args);
     } else if matches!(field(row, "kind"), "question" | "reception_question") {
         compare(ui, row, &base);
         let entry = gtk4::Entry::new();
@@ -168,7 +221,9 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
         });
         p.append(&entry);
         let args = base.clone();
-        button(ui, p, "回答を送る", true, move |ui| {
+        let input = entry.clone();
+        button(ui, p, "この質問に回答", true, move |ui| {
+            let entry = &input;
             let text = entry.text();
             if text.trim().is_empty() {
                 entry.grab_focus();
@@ -179,6 +234,19 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
             params["space"] = ui.state.borrow().snapshot["space"]["space_id"].clone();
             submit(ui, "answer_inbox", params);
         });
+        batch(ui, row, &entry);
+    } else if row["kind"] == "permission" {
+        label(
+            p,
+            "この依頼だけに適用します。操作と対象を確認してください。",
+            "warning",
+        );
+        for (decision, title) in [("deny", "拒否する"), ("allow", "今回の操作を許可する")]
+        {
+            let mut args = base.clone();
+            args["answer"] = json!({"decision":decision});
+            action(ui, title, "answer_inbox", args);
+        }
     } else if row["kind"] == "todo" {
         let mut args = base.clone();
         args["answer"] = json!({"done":true});
@@ -205,26 +273,110 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
             field(q, "summary"),
             field(q, "decision_needed")
         );
-        button(ui, p, "Manager に聞く（下書き）", false, move |ui| {
-            ui.daily.show_chat();
-            if ui.chat_entry.text().is_empty() {
-                ui.chat_entry.set_text(&draft);
+        let tools = Panel::new(gtk4::Orientation::Horizontal, 6);
+        p.append(&tools);
+        if st.snapshot["workflow_supported"] == true {
+            let mut args = base.clone();
+            let text = if row["remind_at"].is_number() {
+                args["until"] = json!(0);
+                "保留を解除"
             } else {
-                set_status(ui, "入力中の下書きを残しました");
-            }
-            ui.chat_entry.grab_focus_without_selecting();
-            ui.chat_entry.set_position(0);
+                "30分後に再通知"
+            };
+            action_in(ui, &tools, text, "set_reminder", args);
+        }
+        button(ui, &tools, "Manager に聞く", false, move |ui| {
+            super::draft(ui, &draft);
+        })
+        .add_css_class("utility");
+        if row["kind"] == "decision" {
+            let mut args = base;
+            args["dismiss"] = json!(true);
+            action_in(ui, &tools, "登録せず取り下げる", "decide_plan", args)
+                .add_css_class("utility");
+        }
+        context(p, q);
+    }
+}
+
+fn batch(ui: &Rc<Ui>, row: &Value, entry: &gtk4::Entry) {
+    let st = ui.state.borrow();
+    let candidates = briefing::recipients(&st.snapshot, row);
+    if candidates.is_empty() {
+        return;
+    }
+    let space = st.snapshot["space"]["space_id"].clone();
+    let body = expandable(&ui.daily.detail, "同じ回答をほかの作業にも送る");
+    label(
+        &body,
+        "上の自由回答を共有します。同じ判断で進められる質問だけを追加してください。",
+        "brief-note",
+    );
+    let target = |r: &Value| json!({"request_id":r["request_id"],"attempt_id":r["attempt_id"],"expected_revision":r["revision"]});
+    let first = target(row);
+    let send = gtk4::Button::with_label("追加の質問を選択");
+    send.set_sensitive(false);
+    let count = Rc::new(std::cell::Cell::new(1usize));
+    let mut checks = vec![];
+    for candidate in candidates {
+        let r = &candidate["row"];
+        let q = &r["payload"];
+        let choice = gtk4::CheckButton::new();
+        let name = gtk4::Label::new(Some(&format!(
+            "{}　{}",
+            field(&candidate, "title"),
+            field(q, "summary")
+        )));
+        name.set_wrap(true);
+        name.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        name.set_xalign(0.);
+        choice.set_child(Some(&name));
+        body.append(&choice);
+        label(&body, field(q, "decision_needed"), "");
+        let more = expandable(&body, "影響と背景");
+        section(&more, "影響", &q["impact"]);
+        section(&more, "背景", &q["background"]);
+        section(&more, "提案", &q["recommendation"]);
+        let n = count.clone();
+        let btn = send.downgrade();
+        choice.connect_toggled(move |c| {
+            let Some(btn) = btn.upgrade() else {
+                return;
+            };
+            let total = if c.is_active() {
+                n.get() + 1
+            } else {
+                n.get() - 1
+            };
+            n.set(total);
+            btn.set_sensitive((2..=8).contains(&total));
+            btn.set_label(&match total {
+                1 => "追加の質問を選択".into(),
+                2..=8 => format!("この質問を含む{total}件に回答"),
+                _ => "一度に8件まで選べます".into(),
+            });
         });
-        if ui.state.borrow().snapshot["workflow_supported"] != true {
+        checks.push((choice, target(r)));
+    }
+    let input = entry.clone();
+    let weak = Rc::downgrade(ui);
+    send.connect_clicked(move |_| {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let text = input.text();
+        if text.trim().is_empty() {
+            input.grab_focus();
+            set_status(&ui, "上の自由回答に共通の回答を入力してください。");
             return;
         }
-        let mut args = base;
-        let text = if row["remind_at"].is_number() {
-            args["until"] = json!(0);
-            "保留を解除"
-        } else {
-            "30分後に再通知"
-        };
-        action(ui, text, "set_reminder", args);
-    }
+        let mut targets = vec![&first];
+        targets.extend(checks.iter().filter(|(c, _)| c.is_active()).map(|(_, t)| t));
+        submit(
+            &ui,
+            "answer_questions",
+            json!({"space":space,"targets":targets,"text":text.as_str()}),
+        );
+    });
+    body.append(&send);
 }

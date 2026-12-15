@@ -41,6 +41,16 @@ impl Theme {
 
 // Role, light, dark. GTK CSS and Pango spans share these values.
 const COLORS: &[(&str, &str, &str)] = &[
+    ("daily_frame", "#f5f1f9", "#100f17"),
+    ("daily_panel", "#faf8fc", "#16151f"),
+    ("daily_surface", "#ffffff", "#191821"),
+    ("daily_header", "#f7f4fa", "#1c1a26"),
+    ("daily_control", "#f2edf7", "#24212f"),
+    ("daily_selected", "#ede2fc", "#37294d"),
+    ("daily_rule", "#e3dfe6", "#34303f"),
+    ("daily_border", "#d1cdd7", "#443e52"),
+    ("daily_dim", "#655f72", "#aaa5bb"),
+    ("daily_ink", "#ffffff", "#211332"),
     ("frame", "#f7f2f8", "#0b0e15"),
     ("panel", "#f9f7fa", "#15181f"),
     ("surface", "#ffffff", "#161920"),

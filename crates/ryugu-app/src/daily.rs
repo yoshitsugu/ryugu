@@ -2,6 +2,7 @@
 //! Buttons bind the revision that was displayed, even while polling.
 mod briefing;
 mod card;
+mod layout;
 use super::{
     MUTATION_TIMEOUT, Rc, RefCell, Ui, Value, adw, attention, call_async, force_refresh, glib,
     json, mark_request_error, mark_selected_seen, now_unix, select_row, select_task, set_status,
@@ -19,6 +20,7 @@ pub(super) struct Daily {
     console: gtk4::Paned,
     chat: Panel,
     manager: gtk4::ToggleButton,
+    pub todo: gtk4::Button,
     nav: Panel,
     list: Panel,
     detail: Panel,
@@ -29,11 +31,9 @@ pub(super) struct Daily {
     pending: std::cell::Cell<bool>,
     drafts: RefCell<std::collections::HashMap<String, String>>,
 }
-fn panel(parent: &Panel, width: i32) -> Panel {
-    let content = Panel::new(Vertical, 6);
-    for edge in ["margin-top", "margin-bottom", "margin-start", "margin-end"] {
-        content.set_property(edge, 10i32);
-    }
+fn panel(parent: &Panel, role: &str, width: i32) -> (Panel, gtk4::ScrolledWindow) {
+    let content = Panel::new(Vertical, if width == 0 { 10 } else { 0 });
+    content.add_css_class(role);
     let scroll = gtk4::ScrolledWindow::builder()
         .child(&content)
         .width_request(width)
@@ -41,8 +41,9 @@ fn panel(parent: &Panel, width: i32) -> Panel {
         .vexpand(true)
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .build();
+    scroll.add_css_class(role);
     parent.append(&scroll);
-    content
+    (content, scroll)
 }
 fn empty(p: &Panel) {
     while let Some(child) = p.first_child() {
@@ -60,6 +61,7 @@ impl Daily {
         let row = Panel::new(gtk4::Orientation::Horizontal, 0);
         row.add_css_class("daily");
         let split = adw::OverlaySplitView::builder()
+            .show_sidebar(false)
             .content(&row)
             .sidebar_position(gtk4::PackType::End)
             .min_sidebar_width(313.)
@@ -69,11 +71,36 @@ impl Daily {
         let responsive = adw::BreakpointBin::new();
         responsive.set_size_request(620, 320);
         responsive.set_child(Some(&split));
+        let (nav, sidebar) = panel(&row, "daily-nav", 174);
+        row.append(&gtk4::Separator::new(Vertical));
+        let (list, index) = panel(&row, "daily-index", 392);
+        row.append(&gtk4::Separator::new(Vertical));
+        let (detail, _) = panel(&row, "daily-content", 0);
         let narrow = adw::Breakpoint::new(
-            adw::BreakpointCondition::parse("max-width: 1080px").expect("width breakpoint"),
+            adw::BreakpointCondition::parse("max-width: 1220px").expect("width breakpoint"),
         );
         narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
+        narrow.add_setter(&index, "width-request", Some(&300i32.to_value()));
         responsive.add_breakpoint(narrow);
+        let small = adw::Breakpoint::new(
+            adw::BreakpointCondition::parse("max-width: 900px").expect("compact breakpoint"),
+        );
+        small.add_setter(&split, "collapsed", Some(&true.to_value()));
+        small.add_setter(&sidebar, "visible", Some(&false.to_value()));
+        let pages = gtk4::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .visible(false)
+            .tooltip_text("ページを移動")
+            .build();
+        let menu = gtk4::gio::Menu::new();
+        for (i, name) in PAGES.iter().enumerate() {
+            menu.append(Some(name), Some(&format!("win.daily-{}", i + 1)));
+        }
+        pages.set_menu_model(Some(&menu));
+        header.pack_start(&pages);
+        small.add_setter(&pages, "visible", Some(&true.to_value()));
+        small.add_setter(&index, "width-request", Some(&228i32.to_value()));
+        responsive.add_breakpoint(small);
         stack.add_named(&responsive, Some("daily"));
         let manager = gtk4::ToggleButton::with_label("Manager");
         manager.set_tooltip_text(Some("チャットの表示を切り替える  Alt+M"));
@@ -84,17 +111,18 @@ impl Daily {
             .build();
         manager.set_visible(false);
         header.pack_end(&manager);
-        let nav = panel(&row, 146);
-        row.append(&gtk4::Separator::new(Vertical));
-        let list = panel(&row, 258);
-        row.append(&gtk4::Separator::new(Vertical));
-        let detail = panel(&row, 0);
+        let todo = gtk4::Button::with_label("＋ TODO");
+        todo.set_visible(false);
+        todo.set_sensitive(false);
+        todo.set_tooltip_text(Some("ワーカーを起動せずに自分の作業を追加"));
+        header.pack_start(&todo);
         Self {
             stack,
             split,
             console: console.clone(),
             chat: chat.clone(),
             manager,
+            todo,
             toggle,
             nav,
             list,
@@ -155,10 +183,17 @@ pub fn connect(ui: &Rc<Ui>, app: &adw::Application) {
         app.set_accels_for_action(&format!("win.{name}"), &[&format!("<Alt>{key}")]);
     }
     let weak = Rc::downgrade(ui);
+    ui.daily.todo.connect_clicked(move |anchor| {
+        if let Some(ui) = weak.upgrade() {
+            super::show_todo_entry(&ui, anchor);
+        }
+    });
+    let weak = Rc::downgrade(ui);
     ui.daily.toggle.connect_toggled(move |btn| {
         let Some(ui) = weak.upgrade() else { return };
         let d = &ui.daily;
         d.manager.set_visible(btn.is_active());
+        d.todo.set_visible(btn.is_active());
         if btn.is_active() {
             d.console.set_start_child(None::<&gtk4::Widget>);
             d.split.set_sidebar(Some(&d.chat));
@@ -216,11 +251,20 @@ fn section(p: &Panel, name: &str, v: &Value) {
         v.as_str().unwrap_or("").into()
     };
     if !text.is_empty() {
-        label(p, name, "dim-label");
-        label(p, &text, "");
+        let block = Panel::new(Vertical, 4);
+        block.add_css_class("section");
+        label(&block, name, "brief-note");
+        label(&block, &text, "");
+        p.append(&block);
     }
 }
-fn button(ui: &Rc<Ui>, p: &Panel, text: &str, active: bool, action: impl Fn(&Rc<Ui>) + 'static) {
+fn button(
+    ui: &Rc<Ui>,
+    p: &Panel,
+    text: &str,
+    active: bool,
+    action: impl Fn(&Rc<Ui>) + 'static,
+) -> gtk4::Button {
     let b = gtk4::Button::new();
     let l = gtk4::Label::new(Some(text));
     l.set_wrap(true);
@@ -236,11 +280,18 @@ fn button(ui: &Rc<Ui>, p: &Panel, text: &str, active: bool, action: impl Fn(&Rc<
         }
     });
     p.append(&b);
+    b
 }
 fn action(ui: &Rc<Ui>, text: &str, method: &'static str, args: Value) {
     action_in(ui, &ui.daily.detail, text, method, args);
 }
-fn action_in(ui: &Rc<Ui>, parent: &Panel, text: &str, method: &'static str, mut args: Value) {
+fn action_in(
+    ui: &Rc<Ui>,
+    parent: &Panel,
+    text: &str,
+    method: &'static str,
+    mut args: Value,
+) -> gtk4::Button {
     args["space"] = ui.state.borrow().snapshot["space"]["space_id"].clone();
     button(ui, parent, text, false, move |ui| {
         let mut params = args.clone();
@@ -248,10 +299,15 @@ fn action_in(ui: &Rc<Ui>, parent: &Panel, text: &str, method: &'static str, mut 
             params["until"] = json!(now_unix() + 1800);
         }
         submit(ui, method, params);
-    });
+    })
 }
 
 fn submit(ui: &Rc<Ui>, method: &str, params: Value) {
+    if !super::can_mutate(ui) {
+        set_status(ui, "接続を確認してからもう一度操作してください。");
+        force_refresh(ui);
+        return;
+    }
     if ui.daily.pending.replace(true) {
         return;
     }
@@ -340,7 +396,9 @@ pub fn refresh(ui: &Rc<Ui>) {
         s["worker_limit"],
         s["inbox"],
         s["tasks"],
+        s["workers"],
         s["workflow_supported"],
+        s["batch_answers_supported"],
         w,
         s["reserved_slots"],
         s["paused"]
@@ -372,8 +430,8 @@ pub fn refresh(ui: &Rc<Ui>) {
             .unwrap_or_default(),
         items(&w["changes"]).len(),
     ];
-    navigation(ui, s, page, counts);
-    label(&d.list, PAGES[page], "title-3");
+    layout::navigation(ui, s, page, counts);
+    layout::bar(&d.list, PAGES[page], field(&s["space"], "name"));
     let p = &d.detail;
     if page == 2 && items(&w["reviews"]).len() == 100 {
         label(&d.list, "未確認を優先して100件まで表示", "dim-label");
@@ -398,8 +456,7 @@ pub fn refresh(ui: &Rc<Ui>) {
     }
     if page == 0 {
         let (headline, reason) = briefing::summary(s, &inbox);
-        label(&d.list, &headline, "brief-head");
-        label(&d.list, &reason, "brief-note");
+        layout::summary(&d.list, s, &headline, &reason);
         if let Some(next) = inbox.first()
             && next["kind"] != "todo"
             && next["remind_at"].is_null()
@@ -486,18 +543,29 @@ pub fn refresh(ui: &Rc<Ui>) {
         .find(|r| field(r, id_key) == *d.selected().borrow());
     let mut previous = "";
     for row in &rows {
-        if page == 0 {
-            let group = if row["remind_at"].is_number() {
-                "保留中"
-            } else if row["kind"] == "todo" {
-                "手作業"
-            } else {
-                "回答待ち"
-            };
-            if group != previous {
-                label(&d.list, group, "pane-title");
-                previous = group;
+        let group = if page == 1 {
+            match field(row, "status") {
+                "needs_attention" => "要確認",
+                "active" => "実行中・回答待ち",
+                "queued" | "held" => "開始前",
+                _ => "終了した作業",
             }
+        } else if page == 2 {
+            match field(row, "outcome") {
+                "changes" => "要修正",
+                "accepted" => "確認済み",
+                _ => "未確認",
+            }
+        } else if row["remind_at"].is_number() {
+            "保留中"
+        } else if row["kind"] == "todo" {
+            "手作業"
+        } else {
+            "回答待ち"
+        };
+        if group != previous {
+            label(&d.list, group, "pane-title");
+            previous = group;
         }
         let id = field(row, id_key).to_owned();
         let title = if page == 0 {
@@ -507,7 +575,9 @@ pub fn refresh(ui: &Rc<Ui>) {
         };
         let tag = match page {
             0 if row["remind_at"].is_number() => format!("保留　{}", time(&row["remind_at"])),
-            0 if briefing::waiting(s, row) && row["kind"] == "question" => "作業待ち".into(),
+            0 if briefing::waiting(s, row) && row["kind"] == "question" => {
+                briefing::owner(s, row).to_owned()
+            }
             0 if row["kind"] == "decision" => {
                 format!("判断 · {}件", items(&row["payload"]["work"]).len())
             }
@@ -519,27 +589,27 @@ pub fn refresh(ui: &Rc<Ui>) {
             }
             .into(),
             1 => status(row).into(),
-            _ => match field(row, "outcome") {
-                "accepted" => "報告確認済み",
-                "changes" => "要修正",
-                _ => "未確認",
-            }
-            .into(),
+            2 if row["diff_checked_at"].is_number() => "差分確認歴あり".into(),
+            2 => "報告".into(),
+            _ => unreachable!(),
         };
-        button(
-            ui,
-            &d.list,
-            &format!("{tag}　{}", title.lines().next().unwrap_or("")),
-            current.is_some_and(|r| field(r, id_key) == id),
-            move |ui| {
-                ui.daily.selected().replace(id.clone());
-                refresh(ui);
-            },
-        );
+        let selected = current.is_some_and(|r| field(r, id_key) == id);
+        let b = button(ui, &d.list, title, selected, move |ui| {
+            ui.daily.selected().replace(id.clone());
+            refresh(ui);
+        });
+        layout::item(&b, page, row, title, &tag, selected);
+    }
+    if page == 0 {
+        layout::recent(ui, w);
     }
     if page == 0
         && let Some(a) = items(&w["answers"]).first()
         && field(a, "request_id") != *d.selected().borrow()
+        && !(a["group_id"].is_string()
+            && items(&w["answers"]).iter().any(|r| {
+                r["group_id"] == a["group_id"] && field(r, "request_id") == *d.selected().borrow()
+            }))
     {
         label(&d.list, &receipt(a), "heading");
         label(&d.list, field(a, "summary"), "dim-label");
@@ -555,7 +625,9 @@ pub fn refresh(ui: &Rc<Ui>) {
             page,
             current,
             s["workflow_supported"],
-            current.is_some_and(|r| briefing::waiting(s, r))
+            current.is_some_and(|r| briefing::waiting(s, r)),
+            current.map(|r| briefing::recipients(s, r)),
+            current.map(|r| briefing::owner(s, r))
         ])
     } else {
         Value::Null
@@ -574,26 +646,7 @@ pub fn refresh(ui: &Rc<Ui>) {
                 .iter()
                 .find(|a| field(a, "request_id") == *d.selected().borrow())
         {
-            label(p, &receipt(answer), "title-3");
-            label(p, field(answer, "summary"), "heading");
-            label(p, field(answer, "text"), "");
-            for task in tasks
-                .iter()
-                .filter(|t| items(&answer["tasks"]).contains(&t["task_id"]))
-            {
-                let id = field(task, "task_id").to_owned();
-                button(
-                    ui,
-                    p,
-                    &format!("{}　{}", status(task), field(task, "title")),
-                    false,
-                    move |ui| {
-                        ui.daily.page.set(1);
-                        ui.daily.selected().replace(id.clone());
-                        refresh(ui);
-                    },
-                );
-            }
+            answer_detail(ui, s, answer);
             if !rows.is_empty() {
                 label(p, "左の一覧から次の項目を選んでください。", "dim-label");
             }
@@ -658,42 +711,87 @@ pub fn refresh(ui: &Rc<Ui>) {
     task_detail(ui, s, row, page);
 }
 
-fn navigation(ui: &Rc<Ui>, s: &Value, page: usize, counts: [usize; 4]) {
-    let d = &ui.daily;
-    label(&d.nav, field(&s["space"], "name"), "heading");
-    for (n, title) in PAGES.iter().enumerate() {
-        button(
-            ui,
-            &d.nav,
-            &format!("{title}   {}", counts[n]),
-            page == n,
-            move |ui| {
-                ui.daily.page.set(n);
-
-                refresh(ui);
-            },
-        );
-    }
-    label(
-        &d.nav,
-        &format!("実行枠   {} / {}", s["reserved_slots"], s["worker_limit"]),
-        "dim-label",
-    );
-    if s["paused"] == true {
-        label(&d.nav, "キュー停止中", "warning");
-    }
-    button(ui, &d.nav, "従来画面へ", false, |ui| {
-        ui.daily.toggle.set_active(false);
+fn jump(ui: &Rc<Ui>, p: &Panel, title: &str, page: usize, id: &Value) {
+    let Some(id) = id.as_str().map(str::to_owned) else {
+        return;
+    };
+    button(ui, p, title, false, move |ui| {
+        ui.daily.page.set(page);
+        ui.daily.selected().replace(id.clone());
+        refresh(ui);
     });
-    label(&d.nav, "Alt + 1–4　移動\nAlt + M　相談", "brief-note");
 }
 
+fn answer_detail(ui: &Rc<Ui>, s: &Value, answer: &Value) {
+    let p = &ui.daily.detail;
+    let batch = answer["group_id"].is_string();
+    let heading = if batch {
+        "一括回答を保存済み".into()
+    } else {
+        receipt(answer)
+    };
+    layout::bar(p, "回答の記録", &time(&answer["answered_at"]));
+    label(p, &heading, "title-3");
+    label(p, field(answer, "summary"), "heading");
+    label(p, field(answer, "text"), "");
+    let tasks = items(&s["tasks"]);
+    for a in items(&s["workflow"]["answers"]).iter().filter(|a| {
+        if batch {
+            a["group_id"] == answer["group_id"]
+        } else {
+            a["request_id"] == answer["request_id"]
+        }
+    }) {
+        if a["task_id"].is_null() {
+            continue;
+        }
+        let text = format!(
+            "{}　{}　{}",
+            receipt(a),
+            field(a, "title"),
+            field(a, "summary")
+        );
+        if tasks.iter().any(|t| t["task_id"] == a["task_id"]) {
+            jump(ui, p, &text, 1, &a["task_id"]);
+        } else {
+            label(p, &text, "brief-note");
+        }
+    }
+    for task in tasks
+        .iter()
+        .filter(|t| items(&answer["tasks"]).contains(&t["task_id"]))
+    {
+        jump(
+            ui,
+            p,
+            &format!("{}　{}", status(task), field(task, "title")),
+            1,
+            &task["task_id"],
+        );
+    }
+}
+
+fn change_kind(e: &Value) -> &str {
+    match field(e, "kind") {
+        "task_done" => "完了",
+        "worker_exited" => status(e),
+        "task_cancelled" => "中止",
+        "task_enqueued" => "登録",
+        "inbox_opened" => "新着",
+        "answer_received" => "受取",
+        "inbox_answered" => "回答",
+        "result_checked" => "報告確認",
+        "diff_checked" => "差分確認",
+        k => k,
+    }
+}
 fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
     let d = &ui.daily;
     let p = &d.detail;
     let w = &s["workflow"];
     empty(p);
     d.detail_key.replace(Value::Null);
+    layout::bar(p, "引き継ぎ　/　次に確認すること", "");
     label(
         &d.list,
         if w["cursor"].is_null() {
@@ -701,26 +799,10 @@ fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
         } else {
             "前回の確認からの変更（最大50件）"
         },
-        "dim-label",
+        "pane-title",
     );
     for e in items(&w["changes"]) {
-        let kind = match field(e, "kind") {
-            "task_done" => "完了",
-            "worker_exited" => status(e),
-            "task_cancelled" => "中止",
-            "task_enqueued" => "登録",
-            "inbox_opened" => "新着",
-            "answer_received" => "受取",
-            "inbox_answered" => "回答",
-            "result_checked" => "報告確認",
-            "diff_checked" => "差分確認",
-            k => k,
-        };
-        label(
-            &d.list,
-            &format!("{}  {kind}  {}", time(&e["at"]), field(e, "title")),
-            "",
-        );
+        layout::change(&d.list, e, true);
     }
     label(
         p,
@@ -737,10 +819,22 @@ fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
     } else {
         label(&d.list, "新しい変更はありません", "");
     }
+    for task in items(&s["tasks"])
+        .iter()
+        .filter(|t| matches!(field(t, "status"), "needs_attention" | "failed"))
+    {
+        jump(
+            ui,
+            p,
+            &format!("{}　{}", status(task), field(task, "title")),
+            1,
+            &task["task_id"],
+        );
+    }
     for row in items(&s["inbox"]) {
         let id = field(row, "request_id").to_owned();
         let tag = if row["remind_at"].is_number() {
-            "保留"
+            &format!("保留　{}", time(&row["remind_at"]))
         } else if row["kind"] == "todo" {
             "TODO"
         } else {
@@ -758,17 +852,68 @@ fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
             },
         );
     }
+    for (kind, title) in [("changes", "要修正"), ("", "未確認の報告")] {
+        let rows = items(&w["reviews"])
+            .iter()
+            .filter(|r| field(r, "outcome") == kind)
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            continue;
+        }
+        label(p, title, "heading");
+        for r in rows.iter().take(5) {
+            jump(ui, p, field(r, "title"), 2, &r["task_id"]);
+        }
+        if rows.len() > 5 {
+            jump(ui, p, "続きをレビューで見る →", 2, &rows[5]["task_id"]);
+        }
+    }
     label(p, "最近の判断と回答", "heading");
+    let mut shown = std::collections::HashSet::new();
     for a in items(&w["answers"]) {
+        if let Some(group) = a["group_id"].as_str() {
+            if !shown.insert(group) {
+                continue;
+            }
+            label(
+                p,
+                &format!("{}　一括回答", time(&a["answered_at"])),
+                "dim-label",
+            );
+            jump(ui, p, field(a, "text"), 0, &a["request_id"]);
+            for target in items(&w["answers"])
+                .iter()
+                .filter(|r| r["group_id"] == group)
+            {
+                label(
+                    p,
+                    &format!(
+                        "{}　{}　{}",
+                        receipt(target),
+                        field(target, "title"),
+                        field(target, "summary")
+                    ),
+                    "brief-note",
+                );
+            }
+            continue;
+        }
         label(
             p,
-            &format!("{}　{}", time(&a["answered_at"]), receipt(a)),
+            &format!(
+                "{}　{}　{}",
+                time(&a["answered_at"]),
+                receipt(a),
+                field(a, "title")
+            ),
             "dim-label",
         );
-        label(
+        jump(
+            ui,
             p,
-            &format!("{}\n{}", field(a, "summary"), field(a, "text")),
-            "",
+            &format!("{}　{}", field(a, "summary"), field(a, "text")),
+            0,
+            &a["request_id"],
         );
     }
 }
@@ -943,4 +1088,15 @@ pub fn diff_review_bar(ui: &Rc<Ui>, bar: &Panel, worker: &str, diff: &Value) {
         );
     });
     bar.append(&check);
+}
+
+fn draft(ui: &Rc<Ui>, text: &str) {
+    ui.daily.show_chat();
+    if ui.chat_entry.text().is_empty() {
+        ui.chat_entry.set_text(text);
+    } else {
+        set_status(ui, "入力中の下書きを残しました");
+    }
+    ui.chat_entry.grab_focus_without_selecting();
+    ui.chat_entry.set_position(0);
 }

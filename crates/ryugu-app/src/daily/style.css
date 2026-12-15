@@ -1,0 +1,50 @@
+.daily { background: @ryugu_daily_surface; color: @ryugu_text; }
+.daily .daily-nav { background: @ryugu_daily_frame; }
+.daily .daily-index { background: @ryugu_daily_panel; }
+.daily .daily-content { background: @ryugu_daily_surface; }
+.daily box.daily-content { padding: 0 24px 20px; }
+.daily separator { background: @ryugu_daily_rule; }
+.daily .brand, .daily .daily-bar {
+    min-height: 43px; padding: 0 16px; border-bottom: 1px solid @ryugu_daily_rule;
+}
+.daily .daily-bar { background: @ryugu_daily_header; }
+.daily .daily-content .daily-bar { margin: 0 -24px 8px; padding: 0 24px; }
+.daily .overview { padding: 15px 16px; }
+.daily .space-caption { margin: 12px 14px 8px; color: @ryugu_secondary; }
+.daily .worker-caption { margin-top: 15px; padding: 13px 14px 6px; border-top: 1px solid @ryugu_daily_rule; }
+.daily label.headline { font-size: 17px; font-weight: bold; line-height: 1.5; }
+.daily label.title-3 { font-size: 21px; font-weight: bold; line-height: 1.45; margin: 4px 0 0; }
+.daily label.brief-note,.daily label.shortcuts { color: @ryugu_daily_dim; font-size: 12px; }
+.daily label.shortcuts { margin: 6px 14px 14px; }
+.daily .daily-index label.pane-title {
+    background: @ryugu_daily_control; color: @ryugu_text; margin: 0; padding: 6px 16px;
+    border-bottom: 1px solid @ryugu_daily_rule; font-size: 12px; letter-spacing: 0;
+}
+.daily button { box-shadow: none; background: @ryugu_daily_control; border-color: @ryugu_daily_border; min-height: 28px; }
+.daily button label { font-weight: normal; }
+.daily button.flat { border-color: @ryugu_daily_border; }
+.daily button:hover,.daily button.flat:hover { background: alpha(@ryugu_accent,0.10); }
+.daily .daily-nav button,.daily .daily-index button {
+    background: transparent; border: none; border-radius: 4px; min-height: 29px; padding: 2px 9px; margin: 1px 6px;
+}
+.daily .daily-nav button.suggested-action,.daily .daily-index button.suggested-action { background: @ryugu_daily_selected; }
+.daily .daily-nav button.suggested-action label, .daily .daily-nav button.suggested-action image { color: @ryugu_accent; }
+.daily .daily-index button.daily-item {
+    margin: 0; padding: 10px 13px; border-radius: 0; border-bottom: 1px solid @ryugu_daily_rule; border-left: 3px solid transparent;
+}
+.daily .daily-index button.daily-item.suggested-action { border-left-color: @ryugu_accent; }
+.daily .daily-index button label.heading { font-weight: 600; }
+.daily .daily-index .change { margin: 0 16px; padding: 8px 0; border-bottom: 1px solid @ryugu_daily_rule; }
+.daily .daily-content button.suggested-action { background: @ryugu_accent; border-color: transparent; }
+.daily .daily-content button.suggested-action label { color: @ryugu_daily_ink; font-weight: bold; }
+.daily .daily-content button.suggested-action:hover { background: shade(@ryugu_accent,1.1); }
+.daily .daily-content .facts { border-top: 1px solid @ryugu_daily_rule; border-bottom: 1px solid @ryugu_daily_rule; padding: 12px 0; margin: 4px 0; }
+.daily .daily-content .facts label { color: @ryugu_secondary; }
+.daily .daily-content .facts label.brief-head { color: @ryugu_accent; }
+.daily .daily-content .facts label.warning { color: @ryugu_orange; }
+.daily .daily-content .comparison { background: @ryugu_daily_panel; border: 1px solid @ryugu_daily_border; padding: 10px; border-radius: 5px; }
+.daily .daily-content expander { border-top: 1px solid @ryugu_daily_rule; padding-top: 10px; }
+.daily .daily-content expander > title label { color: @ryugu_secondary; }
+.daily .daily-content button.utility { border-color: transparent; background: transparent; }
+.daily .daily-content button.utility:hover { background: @ryugu_daily_control; }
+.daily .section { padding: 10px 0 2px; border-top: 1px solid @ryugu_daily_rule; }

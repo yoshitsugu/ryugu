@@ -90,7 +90,7 @@ pub(super) fn summary(s: &Value, rows: &[&Value]) -> (String, String) {
         let priority = if r["kind"] == "permission" {
             "権限の確認"
         } else if waiting(s, r) {
-            "待機中の作業への回答"
+            "回答待ちの作業"
         } else {
             "判断"
         };
@@ -148,10 +148,63 @@ pub(super) fn summary(s: &Value, rows: &[&Value]) -> (String, String) {
     )
 }
 
+pub(super) fn owner<'a>(s: &'a Value, r: &Value) -> &'a str {
+    items(&s["tasks"])
+        .iter()
+        .find(|t| t["task_id"].is_string() && t["task_id"] == r["task_id"])
+        .map_or("", |t| field(t, "title"))
+}
+
+// Only explicitly selected recipients get the same free-text answer.
+// The displayed question and its immutable target travel together.
+pub(super) fn recipients(s: &Value, row: &Value) -> Vec<Value> {
+    let eligible = |r: &Value| {
+        r["kind"] == "question"
+            && r["remind_at"].is_null()
+            && r["attempt_id"].is_string()
+            && items(&s["tasks"]).iter().any(|t| {
+                t["task_id"] == r["task_id"]
+                    && t["status"] == "active"
+                    && t["attempt"]["attempt_id"] == r["attempt_id"]
+                    && t["attempt"]["agent_state"] == "waiting_question"
+            })
+    };
+    if s["batch_answers_supported"] != true || !eligible(row) {
+        return vec![];
+    }
+    items(&s["inbox"])
+        .iter()
+        .filter(|r| r["attempt_id"] != row["attempt_id"] && eligible(r))
+        .map(|r| serde_json::json!({"title":owner(s,r),"row":r}))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn batch_requires_distinct_current_workers_and_explicit_support() {
+        let mut s = json!({"tasks":[
+            {"task_id":"a","status":"active","attempt":{"attempt_id":"1","agent_state":"waiting_question"}},
+            {"task_id":"b","status":"active","attempt":{"attempt_id":"2","agent_state":"waiting_question"}}
+        ],"inbox":[
+            {"kind":"question","task_id":"a","attempt_id":"1"},
+            {"kind":"question","task_id":"b","attempt_id":"2"},
+            {"kind":"question","task_id":"b","attempt_id":"old"},
+            {"kind":"permission","task_id":"b","attempt_id":"2"},
+            {"kind":"question","task_id":"b","attempt_id":"2","remind_at":90}
+        ]});
+        let row = s["inbox"][0].clone();
+        assert_eq!(recipients(&s, &row), Vec::<Value>::new());
+        s["batch_answers_supported"] = json!(true);
+        let candidates = recipients(&s, &row);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0]["row"], s["inbox"][1]);
+        s["tasks"][0]["attempt"]["agent_state"] = json!("waiting_permission");
+        assert_eq!(recipients(&s, &row), Vec::<Value>::new());
+    }
+
     #[test]
     fn rank_uses_live_attempt_and_not_model_urgency() {
         let mut s = json!({"tasks":[{"task_id":"t","status":"active","attempt":{"attempt_id":"a","agent_state":"waiting_question"}}],"inbox":[

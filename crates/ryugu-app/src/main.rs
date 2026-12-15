@@ -195,12 +195,6 @@ headerbar button:hover { background-color: @ryugu_hover; color: @ryugu_strong; }
 .daily label.brief-note, .daily label.dim-label { color: @ryugu_secondary; opacity: 1; }
 .daily label.brief-note { font-size: 12px; }
 .daily label.pane-title { font-size: 11px; margin-top: 4px; color: @ryugu_muted; }
-.daily button.flat { background: transparent; border: 1px solid @ryugu_border; }
-.daily button.flat:hover { background: @ryugu_hover; }
-.daily button.suggested-action { background: alpha(@ryugu_accent,0.14); border-color: alpha(@ryugu_accent,0.55); }
-.daily button.suggested-action label { color: @ryugu_strong; }
-.daily .comparison { background: @ryugu_panel; border-radius: 6px; padding: 8px; }
-.daily separator { background: @ryugu_rule; }
 .pane-detail { background-color: @ryugu_surface; }
 .pane-title {
     color: @ryugu_muted; font-size: 10px; font-weight: 600;
@@ -567,7 +561,8 @@ fn apply_css(st: &AppSettings) {
         + &CSS
             .replace("LINE_HEIGHT", &line_height_px(st).to_string())
             .replace("FONT_FAMILY", &family)
-            .replace("FONT_SIZE", &st.font_size.to_string());
+            .replace("FONT_SIZE", &st.font_size.to_string())
+        + include_str!("daily/style.css");
     CSS_PROVIDER.with(|p| {
         if let Some(provider) = p.borrow().as_ref() {
             provider.load_from_string(&css);
@@ -703,6 +698,7 @@ fn render_connection(ui: &Ui) {
     let can_mutate = can_mutate(ui);
     ui.chat_send.set_sensitive(can_mutate);
     ui.todo_add.set_sensitive(can_mutate);
+    ui.daily.todo.set_sensitive(can_mutate);
     ui.todo_done.set_sensitive(can_mutate);
     if !can_mutate {
         ui.send_btn.set_sensitive(false);
@@ -1489,7 +1485,8 @@ fn build_ui(app: &adw::Application) {
     // Actions
     {
         let ui2 = Rc::clone(&ui);
-        ui.todo_add.connect_clicked(move |_| show_todo_entry(&ui2));
+        ui.todo_add
+            .connect_clicked(move |anchor| show_todo_entry(&ui2, anchor));
         let ui2 = Rc::clone(&ui);
         ui.todo_done
             .connect_clicked(move |_| answer_selected(&ui2, &json!({"done": true})));
@@ -1735,13 +1732,13 @@ fn force_refresh(ui: &Rc<Ui>) {
     refresh(ui, None);
 }
 
-fn show_todo_entry(ui: &Rc<Ui>) {
-    let (popover, content) = spaces::popover_box(&ui.todo_add);
+fn show_todo_entry(ui: &Rc<Ui>, anchor: &gtk4::Button) {
+    let (popover, content) = spaces::popover_box(anchor);
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let entry = gtk4::Entry::new();
-    entry.set_placeholder_text(Some("What needs doing?"));
+    entry.set_placeholder_text(Some("自分でやること…"));
     entry.set_hexpand(true);
-    let add = gtk4::Button::with_label("Add");
+    let add = gtk4::Button::with_label("追加");
     add.add_css_class("suggested-action");
     add.set_sensitive(false);
     row.append(&entry);

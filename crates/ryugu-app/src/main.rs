@@ -3626,6 +3626,7 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon:
         page.append(&controls);
     }
     let follow_up = gtk4::Button::with_label("同じワーカーに追加質問");
+    daily::compact_action(&follow_up);
     if kind == "task" {
         controls.set_visible(false);
         follow_up.set_visible(false);

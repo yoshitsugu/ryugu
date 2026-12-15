@@ -362,6 +362,31 @@ fn section(p: &Panel, name: &str, v: &Value) {
         p.append(&block);
     }
 }
+// Keep actions a single line at the user's font size. Wrap whole buttons
+// when a group no longer fits, leaving navigation rows full-width.
+fn action_group(parent: &Panel) -> impl Fn() -> Panel + use<> {
+    let flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .min_children_per_line(1)
+        .column_spacing(8)
+        .row_spacing(8)
+        .halign(gtk4::Align::Start)
+        .build();
+    flow.add_css_class("action-group");
+    parent.append(&flow);
+    move || {
+        let slot = Panel::new(Vertical, 0);
+        flow.append(&slot);
+        slot
+    }
+}
+
+pub(super) fn compact_action(button: &gtk4::Button) {
+    button.set_halign(gtk4::Align::Start);
+    button.set_valign(gtk4::Align::Center);
+    button.add_css_class("compact-action");
+}
+
 fn button(
     ui: &Rc<Ui>,
     p: &Panel,
@@ -371,10 +396,28 @@ fn button(
 ) -> gtk4::Button {
     let b = gtk4::Button::new();
     let l = gtk4::Label::new(Some(text));
-    l.set_wrap(true);
-    l.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-    l.set_xalign(0.);
-    l.set_max_width_chars(32);
+    if p == &ui.daily.nav || p == &ui.daily.list {
+        l.set_xalign(0.);
+        l.set_wrap(true);
+        l.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        l.set_max_width_chars(32);
+    } else {
+        compact_action(&b);
+        l.set_single_line_mode(true);
+        l.set_max_width_chars(28);
+        l.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        let tooltip = l.downgrade();
+        b.set_has_tooltip(true);
+        b.connect_query_tooltip(move |_, _, _, _, tip| {
+            if let Some(label) = tooltip.upgrade()
+                && label.layout().is_ellipsized()
+            {
+                tip.set_text(Some(&label.text()));
+                return true;
+            }
+            false
+        });
+    }
     b.set_child(Some(&l));
     b.add_css_class(if active { "suggested-action" } else { "flat" });
     let weak = Rc::downgrade(ui);
@@ -1082,6 +1125,7 @@ pub(super) fn ask_worker(ui: &Rc<Ui>, id: &str) {
     note.set_wrap(true);
     panel.append(&note);
     let send = gtk4::Button::with_label("質問する");
+    compact_action(&send);
     panel.append(&send);
     dialog.set_child(Some(&panel));
     dialog.set_default_widget(Some(&send));
@@ -1288,20 +1332,18 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
                 "この完了報告への評価を記録します。再実行やマージは行いません。",
                 "dim-label",
             );
-            let controls = Panel::new(gtk4::Orientation::Horizontal, 8);
-            p.append(&controls);
+            let slot = action_group(p);
             for (text, outcome) in [
                 ("報告を確認済みにする", "accepted"),
                 ("要修正として記録", "changes"),
             ] {
                 let btn = action_in(
                     ui,
-                    &controls,
+                    &slot(),
                     text,
                     "check_result",
                     json!({"task_id":row["task_id"],"expected_revision":row["revision"],"outcome":outcome}),
                 );
-                btn.set_hexpand(true);
                 if outcome == "accepted" {
                     btn.remove_css_class("flat");
                     btn.add_css_class("suggested-action");
@@ -1351,6 +1393,7 @@ pub fn diff_review_bar(ui: &Rc<Ui>, bar: &Panel, worker: &str, diff: &Value) {
         "expected_attempt_id":diff["attempt_id"],"expected_fingerprint":diff["fingerprint"]
     });
     let check = gtk4::Button::with_label("表示した差分を確認済みにする");
+    compact_action(&check);
     check.set_tooltip_text(Some(
         "表示した Git の差分だけを記録します。報告の評価やマージは行いません。",
     ));

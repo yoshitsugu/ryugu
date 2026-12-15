@@ -7,6 +7,7 @@ use gtk4::prelude::*;
 
 pub(super) fn expandable(p: &Panel, title: &str) -> Panel {
     let exp = gtk4::Expander::new(Some(title));
+    exp.add_css_class("section");
     let body = Panel::new(Vertical, 4);
     body.set_margin_start(16);
     body.set_margin_top(5);
@@ -279,8 +280,7 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
             field(q, "summary"),
             field(q, "decision_needed")
         );
-        let tools = Panel::new(gtk4::Orientation::Horizontal, 6);
-        p.append(&tools);
+        let slot = super::action_group(p);
         if st.snapshot["workflow_supported"] == true {
             let mut args = base.clone();
             let text = if row["remind_at"].is_number() {
@@ -289,16 +289,16 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
             } else {
                 "30分後に再通知"
             };
-            action_in(ui, &tools, text, "set_reminder", args);
+            action_in(ui, &slot(), text, "set_reminder", args);
         }
-        button(ui, &tools, "Manager に聞く", false, move |ui| {
+        button(ui, &slot(), "Manager に聞く", false, move |ui| {
             super::draft(ui, &draft);
         })
         .add_css_class("utility");
         if row["kind"] == "decision" {
             let mut args = base;
             args["dismiss"] = json!(true);
-            action_in(ui, &tools, "登録せず取り下げる", "decide_plan", args)
+            action_in(ui, &slot(), "登録せず取り下げる", "decide_plan", args)
                 .add_css_class("utility");
         }
         context(p, q);
@@ -321,6 +321,7 @@ fn batch(ui: &Rc<Ui>, row: &Value, entry: &gtk4::Entry) {
     let target = |r: &Value| json!({"request_id":r["request_id"],"attempt_id":r["attempt_id"],"expected_revision":r["revision"]});
     let first = target(row);
     let send = gtk4::Button::with_label("追加の質問を選択");
+    super::compact_action(&send);
     send.set_sensitive(false);
     let count = Rc::new(std::cell::Cell::new(1usize));
     let mut checks = vec![];

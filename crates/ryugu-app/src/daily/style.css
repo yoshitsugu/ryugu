@@ -43,7 +43,6 @@
 .daily .daily-content .facts label.brief-head { color: @ryugu_accent; }
 .daily .daily-content .facts label.warning { color: @ryugu_orange; }
 .daily .daily-content .comparison { background: @ryugu_daily_panel; border: 1px solid @ryugu_daily_border; padding: 10px; border-radius: 5px; }
-.daily .daily-content expander { border-top: 1px solid @ryugu_daily_rule; padding-top: 10px; }
 .daily .daily-content expander > title label { color: @ryugu_secondary; }
 .daily .daily-content button.utility { border-color: transparent; background: transparent; }
 .daily .daily-content button.utility:hover { background: @ryugu_daily_control; }
@@ -73,3 +72,13 @@
 .chat-grip:hover > box, .chat-grip:focus-visible > box { background: @ryugu_accent; }
 .daily .worker-keys button { min-width: 24px; padding: 2px 7px; }
 .daily .worker-keys button:hover { background: @ryugu_daily_selected; }
+
+/* Standard action box: 96 × 32 minimum including padding and border.
+   Let the line box set the height for larger accessibility fonts. */
+button.compact-action, .daily button.compact-action {
+    min-width: 72px; min-height: 26px;
+    padding: 2px 11px; border-width: 1px; border-style: solid;
+}
+.daily flowbox.action-group > flowboxchild {
+    padding: 0; margin: 0; background: transparent; border: none;
+}

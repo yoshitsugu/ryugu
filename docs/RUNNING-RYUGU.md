@@ -84,7 +84,7 @@ Press Enter after typing to submit the message. The on-screen buttons
 also send one key each to the displayed attempt. Ryugu never answers a
 trust prompt automatically. Older local daemons without key support can
 use the local Rex CLI when the live block is uniquely identified.
-Use **概要へ戻る** to return to the task without closing its terminal.
+Use **Back to overview** to return to the task without closing its terminal.
 
 ## Connect to another manager
 

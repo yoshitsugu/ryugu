@@ -3,7 +3,7 @@
 [![CI](https://github.com/yoshitsugu/ryugu/actions/workflows/ci.yml/badge.svg)](https://github.com/yoshitsugu/ryugu/actions/workflows/ci.yml)
 
 Ryugu (竜宮) is a Linux desktop app for managing coding agents.
-Give the manager a request, then open **今日** (Today) to see which workers
+Give the manager a request, then open **Today** to see which workers
 need your input. You can answer a question, review a result and ask the
 same worker to continue without repeating the task.
 
@@ -34,10 +34,14 @@ cargo build --workspace
 ./target/debug/ryugu-app
 ```
 
+Ryugu starts in Japanese. To switch to English, press **Ctrl+,** and
+choose **English** in the first row (Language). Close Settings to apply
+your choice. Ryugu remembers it on this device.
+
 **3. Send a request.** Press **Alt+M**, type `Add tests for authentication`
-and press Enter. Open **今日** with **Alt+1**. The demo asks for permission
+and press Enter. Open **Today** with **Alt+1**. The demo asks for permission
 to create `ryugu-result.txt` in the task workspace. Review the request,
-then allow or deny it. If you allow it, open **レビュー** with **Alt+3**
+then allow or deny it. If you allow it, open **Review** with **Alt+3**
 to read the report.
 
 <details>
@@ -58,22 +62,23 @@ Workers run as your user. Use trusted repositories and review the
 
 | I want to… | Open | Shortcut |
 | --- | --- | --- |
-| Ask the manager to start work | Manager と会話 | Alt+M |
-| Answer a question, retry a failure or manage TODOs | 今日 | Alt+1 |
-| Check progress or inspect a worker | 作業状況 | Alt+2 |
-| Review a report or a diff | レビュー | Alt+3 |
-| Catch up on changes and past decisions | 引き継ぎ | Alt+4 |
-| Manage workers, queues, inbox and schedules | ワーカーとキュー | Alt+5 |
+| Ask the manager to start work | Chat with manager | Alt+M |
+| Answer a question, retry a failure or manage TODOs | Today | Alt+1 |
+| Check progress or inspect a worker | Work | Alt+2 |
+| Review a report or a diff | Review | Alt+3 |
+| Catch up on changes and past decisions | Handoff | Alt+4 |
+| Manage workers, queues, inbox and schedules | Workers & queue | Alt+5 |
+| Change language, theme or fonts | Settings | Ctrl+, |
 
 - **Answer questions.** Move with Alt+↑ / Alt+↓. Press A–D to focus a choice,
   then Enter to send. Permission requests require a separate explicit decision.
-- **Recover context.** Expand **元の依頼** for the task brief when available.
+- **Recover context.** Expand **Original request** for the task brief when available.
   You can read cards and compare choices without calling the model.
-- **Defer an item.** Use **あとで** for questions, decisions and personal TODOs.
+- **Defer an item.** Use **Later** for questions, decisions and personal TODOs.
   Times are local. TODOs return silently. A waiting worker still uses its slot.
 - **Recover a failure.** Failed tasks stay in Today until you retry or dismiss them.
-- **Continue a task.** Choose **同じワーカーに続きを頼む** in work status or reviews.
-  **質問だけする** asks for an answer without changes. Ryugu records a new task
+- **Continue a task.** Choose **Continue with this worker** in Work or Review.
+  Choose **Ask only** for an answer without changes. Ryugu records a new task
   and resumes the worker session when available.
 - **Talk directly to a worker.** Select it in the sidebar.
   [Interactive Rex workers](docs/RUNNING-RYUGU.md#interactive-terminals) accept

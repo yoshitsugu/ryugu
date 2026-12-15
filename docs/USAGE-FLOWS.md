@@ -1,15 +1,15 @@
 # Ryugu daily usage flows
 
 For current controls and shortcuts, see [Daily controls](../README.md#daily-controls).
-Some examples below use older panel names. Open **Manager と会話** with Alt+M
-for reception and **ワーカーとキュー** with Alt+5 for the full inbox and queue.
+Some examples below use older panel names. Open **Chat with manager** with Alt+M
+for reception and **Workers & queue** with Alt+5 for the full inbox and queue.
 
 ## Daily setup
 
 - Keep the daemon running. Open the app when you need it.
 - Send requests to the manager. The animated dots above the input show
   when a message is sending or waiting for a reply.
-- Open **今日** with Alt+1 for questions, permissions, failed tasks and TODOs.
+- Open **Today** with Alt+1 for questions, permissions, failed tasks and TODOs.
 
 The chat follows new messages when you are at the bottom. Scroll up to
 read earlier messages and return to the bottom to resume following.

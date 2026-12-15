@@ -375,7 +375,7 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
         button(
             ui,
             &slot(),
-            tr!("Manager に聞く", "Ask manager"),
+            tr!("Chief に聞く", "Ask Chief"),
             false,
             move |ui| {
                 super::draft(ui, &draft);

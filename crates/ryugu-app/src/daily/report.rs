@@ -83,7 +83,7 @@ fn priority(p: &Panel, body: &str, links: &Links) {
 pub(super) fn render(p: &Panel, summary: &str, digest: &super::Value) {
     let links = Links::new(summary);
     if let Some(lead) = digest["lead"].as_str() {
-        label(p, tr!("Manager の要約", "Manager summary"), "brief-head");
+        label(p, tr!("Chief の要約", "Chief summary"), "brief-head");
         links.label(p, lead, "heading", false);
         for next in super::items(&digest["actions"])
             .iter()

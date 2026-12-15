@@ -326,20 +326,16 @@ pub(super) fn space_caption(snap: &Value) -> Option<&str> {
 fn show_title(ui: &Ui, snap: &Value) {
     let space = &snap["space"];
     let Some(_) = space["name"].as_str() else {
-        set_title_text(ui, tr!("Manager", "MANAGER"), false);
+        set_title_text(ui, "Chief", false);
         ui.chat_title.set_tooltip_text(None);
         ui.chat_title.set_sensitive(false);
         ui.chat_meta.set_visible(false);
         return;
     };
     if let Some(name) = space_caption(snap) {
-        set_title_text(
-            ui,
-            &tr_format!("Manager · {name}", "MANAGER · {name}"),
-            true,
-        );
+        set_title_text(ui, &format!("Chief · {name}"), true);
     } else {
-        set_title_text(ui, tr!("Manager", "MANAGER"), true);
+        set_title_text(ui, "Chief", true);
     }
     ui.chat_title.set_sensitive(true);
     ui.chat_title.set_tooltip_text(Some(tr!(
@@ -1411,11 +1407,11 @@ fn open_space_dialog(ui: &Rc<Ui>, editing: Option<&Value>) {
     instructions_scroll.set_height_request(64);
     instructions_scroll.add_css_class("text-area");
     content.append(&field(
-        tr!("Manager への指示", "Instructions for the manager"),
+        tr!("Chief への指示", "Instructions for Chief"),
         &instructions_scroll,
         Some(tr!(
-            "このスペースの Manager だけが参照します。",
-            "Only this space's manager reads them."
+            "このスペースの Chief だけが参照します。",
+            "Chief uses these instructions only in this space."
         )),
     ));
 

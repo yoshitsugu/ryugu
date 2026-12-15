@@ -248,11 +248,11 @@ from pathlib import Path
 args = sys.argv[1:]
 prompt = ""
 for arg in args:
-    if "You are the Ryugu manager agent" in arg or "You are a Ryugu worker" in arg:
+    if arg.startswith(("You are the user's Chief of Staff", "You are a Ryugu worker")):
         prompt = arg
         break
 
-if "You are the Ryugu manager agent" in prompt:
+if prompt.startswith("You are the user's Chief of Staff") and "Input JSON:\n" in prompt:
     raw = prompt.split("Input JSON:\n", 1)[1].split("\n\nReply with ONLY", 1)[0]
     data = json.loads(raw)
     body = data["current_turn"]["body"]

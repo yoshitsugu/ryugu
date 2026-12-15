@@ -8,6 +8,15 @@ pub enum Provider {
     Codex,
 }
 
+/// Daemons still send the original role labels. Preserve operator-defined names.
+pub fn chief_label(label: Option<&str>) -> &str {
+    match label {
+        None | Some("" | "manager" | "manager (claude)" | "manager (codex)") => "Chief",
+        Some("manager (simulated)") => "Chief (simulated)",
+        Some(name) => name,
+    }
+}
+
 impl Provider {
     pub fn identify(snapshot: &Value) -> Option<Self> {
         let args = snapshot["diagnostics"]["reception_argv"].as_array();
@@ -95,6 +104,23 @@ impl Provider {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn chief_display_name_preserves_custom_labels_and_demo_warning() {
+        for name in [
+            None,
+            Some("manager"),
+            Some("manager (claude)"),
+            Some("manager (codex)"),
+        ] {
+            assert_eq!(super::chief_label(name), "Chief");
+        }
+        assert_eq!(
+            super::chief_label(Some("manager (simulated)")),
+            "Chief (simulated)"
+        );
+        assert_eq!(super::chief_label(Some("Team lead")), "Team lead");
+    }
 
     #[test]
     fn worker_override_wins_over_default() {

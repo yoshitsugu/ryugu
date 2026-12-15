@@ -233,7 +233,7 @@ fn task_by_id<'a>(snap: &'a Value, task_id: &str) -> Option<&'a Value> {
 /// the manager for an item without a task.
 pub fn inbox_owner(snap: &Value, item: &Value) -> String {
     let Some(task_id) = item["task_id"].as_str() else {
-        return "manager".to_owned();
+        return "Chief".to_owned();
     };
     task_by_id(snap, task_id)
         .and_then(|task| task["worker_id"].as_str())
@@ -307,7 +307,7 @@ fn watched(snap: &Value) -> (Vec<WatchedRequest>, Vec<WatchedTask>) {
                     space_id: r["space_id"].as_str().map(str::to_owned),
                     kind: str_field(r, "kind"),
                     owner: if r["task_id"].is_null() {
-                        "manager".to_owned()
+                        "Chief".to_owned()
                     } else {
                         r["worker"].as_str().unwrap_or("worker").to_owned()
                     },
@@ -598,7 +598,7 @@ mod tests {
             &json!([{"task_id": "t1", "worker_id": "w1", "status": "active"}]),
         );
         assert_eq!(inbox_owner(&s, &json!({"task_id": "t1"})), "auth-tests");
-        assert_eq!(inbox_owner(&s, &json!({"task_id": null})), "manager");
+        assert_eq!(inbox_owner(&s, &json!({"task_id": null})), "Chief");
         assert_eq!(inbox_owner(&s, &json!({"task_id": "gone"})), "worker");
     }
 
@@ -654,7 +654,7 @@ mod tests {
                 Notice::Request {
                     space_id: None,
                     request_id: "r3".into(),
-                    title: "Permission: manager".into(),
+                    title: "Permission: Chief".into(),
                     body: "Run a command".into(),
                 },
                 Notice::Done {
@@ -754,7 +754,7 @@ mod tests {
                 Notice::Request {
                     space_id: Some("s_home".into()),
                     request_id: "r2".into(),
-                    title: "[default] Question: manager".into(),
+                    title: "[default] Question: Chief".into(),
                     body: "Which repo?".into(),
                 },
                 Notice::Attention {

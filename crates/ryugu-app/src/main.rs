@@ -945,7 +945,7 @@ fn clear_connection_view(ui: &Rc<Ui>) {
         .set_text(tr!("項目を選択してください", "Select an item"));
     ui.chat_entry.set_text("");
     ui.chat_entry
-        .set_placeholder_text(Some(tr!("Manager に相談…", "Ask manager…")));
+        .set_placeholder_text(Some(tr!("Chief に相談…", "Ask Chief…")));
     ui.placement_dropdown
         .set_model(Some(&gtk4::StringList::new(&["⌂ local"])));
     ui.placement_dropdown.set_selected(0);
@@ -1112,7 +1112,7 @@ fn build_ui(app: &adw::Application) {
     });
     let chat_entry = gtk4::Entry::new();
     crate::language::bind(&chat_entry, |w| {
-        w.set_placeholder_text(Some(tr!("Manager に相談…", "Ask manager…")));
+        w.set_placeholder_text(Some(tr!("Chief に相談…", "Ask Chief…")));
     });
     chat_entry.set_hexpand(true);
     let placement_dropdown = gtk4::DropDown::from_strings(&["⌂ local"]);
@@ -1134,7 +1134,7 @@ fn build_ui(app: &adw::Application) {
     // An explicit label: the one a button makes from set_label() does not
     // keep its ellipsis, and a long space name would widen the column.
     // The arrow sits apart so that the ellipsis never hides it.
-    let chat_title_label = gtk4::Label::new(Some(tr!("Manager", "MANAGER")));
+    let chat_title_label = gtk4::Label::new(Some("Chief"));
     chat_title_label.set_width_chars(10);
     chat_title_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     let chat_title_arrow = gtk4::Label::new(Some("▾"));
@@ -1830,7 +1830,7 @@ fn build_ui(app: &adw::Application) {
                                 &ui3,
                                 tr!(
                                     "送信結果が不明です。再試行時は同じ操作として送信します",
-                                    "Manager send result unknown; retry will reuse the same operation"
+                                    "Delivery to Chief is unconfirmed. Retrying will reuse this operation."
                                 ),
                             );
                         } else {
@@ -2199,7 +2199,7 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
         mark_selected_seen(&ui2);
         let unknown = snap["unknown_attempts"].as_u64().unwrap_or(0);
         let busy = if snap["reception_busy"] == true {
-            tr!(" · Manager が応答中…", " · manager thinking…")
+            tr!(" · Chief が応答中…", " · Chief is thinking…")
         } else {
             ""
         };
@@ -2611,14 +2611,10 @@ fn rebuild_chat(ui: &Rc<Ui>, snap: &Value) {
         let is_manager = m["role"] == "reception";
         let (who, color) = match m["role"].as_str() {
             Some("user") => (tr!("❯ あなた", "❯ you"), "@cyan"),
-            Some("reception") => {
-                let label = snap["reception_label"].as_str().unwrap_or("manager");
-                let name = match (label, &icon) {
-                    ("manager (claude)" | "manager (codex)", Some(_)) => "manager",
-                    _ => label,
-                };
-                (name, "@accent")
-            }
+            Some("reception") => (
+                provider::chief_label(snap["reception_label"].as_str()),
+                "@accent",
+            ),
             _ => (tr!("システム", "system"), "@orange"),
         };
         let message = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -5122,11 +5118,11 @@ fn update_chat_placeholder(ui: &Ui) {
     let host = selected_placement_host(ui);
     if host == "local" {
         ui.chat_entry
-            .set_placeholder_text(Some(tr!("Manager に相談…", "Ask manager…")));
+            .set_placeholder_text(Some(tr!("Chief に相談…", "Ask Chief…")));
     } else {
         ui.chat_entry.set_placeholder_text(Some(&tr_format!(
-            "Manager に相談（新しいワーカーは {host} で実行）…",
-            "Ask manager (new workers on {host})…"
+            "Chief に相談（新しいワーカーは {host} で実行）…",
+            "Ask Chief (new workers on {host})…"
         )));
     }
 }

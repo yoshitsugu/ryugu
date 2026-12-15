@@ -93,12 +93,9 @@ impl Daily {
         let sidebar = Panel::new(Vertical, 0);
         sidebar.add_css_class("daily-nav");
         row.append(&sidebar);
-        let manager = gtk4::ToggleButton::with_label(tr!("Manager と会話", "Chat with manager"));
+        let manager = gtk4::ToggleButton::with_label(tr!("Chief と会話", "Chat with Chief"));
         crate::language::bind(&manager, |w| {
-            w.set_tooltip_text(Some(tr!(
-                "Manager と会話　Alt+M",
-                "Chat with manager  Alt+M"
-            )));
+            w.set_tooltip_text(Some(tr!("Chief と会話　Alt+M", "Chat with Chief  Alt+M")));
         });
         manager.add_css_class("chat-start");
         sidebar.append(&manager);
@@ -201,7 +198,7 @@ impl Daily {
                 Some("win.operations"),
             );
             menu.append(
-                Some(tr!("Manager と会話", "Chat with manager")),
+                Some(tr!("Chief と会話", "Chat with Chief")),
                 Some("win.daily-m"),
             );
         });
@@ -270,8 +267,8 @@ impl Daily {
             row.append(&image);
         }
         row.append(&gtk4::Label::new(Some(tr!(
-            "Manager と会話",
-            "Chat with manager"
+            "Chief と会話",
+            "Chat with Chief"
         ))));
         self.manager.set_child(Some(&row));
     }
@@ -1603,8 +1600,8 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
                 ui,
                 p,
                 tr!(
-                    "修正方針を Manager に相談（下書き）",
-                    "Draft a message about the fix"
+                    "修正方針を Chief に相談（下書き）",
+                    "Draft a question for Chief"
                 ),
                 false,
                 move |ui| {

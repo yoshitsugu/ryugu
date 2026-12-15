@@ -637,15 +637,12 @@ pub fn refresh(ui: &Rc<Ui>) {
     let tasks = items(&s["tasks"]);
     let counts = [
         attention::needs_you_count(s),
-        tasks
-            .iter()
-            .filter(|t| !matches!(field(t, "status"), "done" | "failed" | "cancelled"))
-            .count(),
+        0,
         w["unchecked"]
             .as_u64()
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or_default(),
-        items(&w["changes"]).len(),
+        0,
     ];
     layout::navigation(ui, s, page, counts);
     let title = spaces::space_caption(s).map_or_else(
@@ -800,7 +797,7 @@ pub fn refresh(ui: &Rc<Ui>) {
             ui.daily.selected().replace(row_id.clone());
             refresh(ui);
         });
-        layout::item(&b, page, row, title, &tag, selected);
+        layout::item(&b, page, row, title, &tag);
     }
     if page == 2 {
         let running = tasks
@@ -1051,9 +1048,7 @@ fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
         },
         "pane-title",
     );
-    for e in items(&w["changes"]) {
-        layout::change(&d.list, e, true);
-    }
+    layout::changes(&d.list, items(&w["changes"]).iter(), true);
     label(
         p,
         &format!("要対応 {} 件　未レビュー {} 件", counts[0], counts[2]),
@@ -1069,38 +1064,31 @@ fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
     } else {
         label(&d.list, "新しい変更はありません", "");
     }
-    for task in items(&s["tasks"])
-        .iter()
-        .filter(|t| matches!(field(t, "status"), "needs_attention" | "failed"))
-    {
-        jump(
-            ui,
-            p,
-            &format!("{}　{}", status(task), field(task, "title")),
-            1,
-            &task["task_id"],
-        );
-    }
-    for row in items(&s["inbox"]) {
-        let id = field(row, "request_id").to_owned();
+    let tags = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+    let link = |list: &Panel, tag: &str, title: &str, detail: &str, page: usize, id: &str| {
+        let id = id.to_owned();
+        layout::handoff_link(ui, list, &tags, tag, title, detail, move |ui| {
+            ui.daily.page.set(page);
+            ui.daily.selected().replace(id.clone());
+            refresh(ui);
+        });
+    };
+    let links = Panel::new(Vertical, 0);
+    for row in briefing::ordered(s) {
         let tag = if row["remind_at"].is_number() {
-            &format!("保留　{}", time(&row["remind_at"]))
+            "保留"
         } else if row["kind"] == "todo" {
             "TODO"
+        } else if attention::stuck(row) {
+            status(row)
+        } else if row["kind"] == "permission" {
+            "権限確認"
         } else {
             "要対応"
         };
-        button(
-            ui,
-            p,
-            &format!("{tag}　{}", field(&row["payload"], "summary")),
-            false,
-            move |ui| {
-                ui.daily.page.set(0);
-                ui.daily.selected().replace(id.clone());
-                refresh(ui);
-            },
-        );
+        let title = briefing::title(row);
+        let detail = time(&row["remind_at"]);
+        link(&links, tag, title, &detail, 0, briefing::id(row));
     }
     for (kind, title) in [("changes", "要修正"), ("", "未確認の報告")] {
         let rows = items(&w["reviews"])
@@ -1110,61 +1098,64 @@ fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
         if rows.is_empty() {
             continue;
         }
-        label(p, title, "heading");
         for r in rows.iter().take(5) {
-            jump(ui, p, field(r, "title"), 2, &r["task_id"]);
+            link(
+                &links,
+                title,
+                field(r, "title"),
+                r["digest"]["lead"]
+                    .as_str()
+                    .unwrap_or_else(|| field(r, "summary").lines().next().unwrap_or("")),
+                2,
+                field(r, "task_id"),
+            );
         }
         if rows.len() > 5 {
-            jump(ui, p, "続きをレビューで見る →", 2, &rows[5]["task_id"]);
+            jump(ui, &links, "続きをレビューで見る →", 2, &rows[5]["task_id"]);
         }
     }
+    if links.first_child().is_some() {
+        p.append(&links);
+    }
+    if items(&w["answers"]).is_empty() {
+        return;
+    }
     label(p, "最近の判断と回答", "heading");
+    let history = Panel::new(Vertical, 0);
+    p.append(&history);
     let mut shown = std::collections::HashSet::new();
     for a in items(&w["answers"]) {
+        let stamp = time(&a["answered_at"]);
         if let Some(group) = a["group_id"].as_str() {
             if !shown.insert(group) {
                 continue;
             }
-            label(
-                p,
-                &format!("{}　一括回答", time(&a["answered_at"])),
-                "dim-label",
+            link(
+                &history,
+                &stamp,
+                field(a, "text"),
+                "一括回答",
+                0,
+                field(a, "request_id"),
             );
-            jump(ui, p, field(a, "text"), 0, &a["request_id"]);
             for target in items(&w["answers"])
                 .iter()
                 .filter(|r| r["group_id"] == group)
             {
-                label(
-                    p,
-                    &format!(
-                        "{}　{}　{}",
-                        receipt(target),
-                        field(target, "title"),
-                        field(target, "summary")
-                    ),
-                    "brief-note",
+                link(
+                    &history,
+                    &receipt(target),
+                    field(target, "title"),
+                    field(target, "summary"),
+                    0,
+                    field(target, "request_id"),
                 );
             }
             continue;
         }
-        label(
-            p,
-            &format!(
-                "{}　{}　{}",
-                time(&a["answered_at"]),
-                receipt(a),
-                field(a, "title")
-            ),
-            "dim-label",
-        );
-        jump(
-            ui,
-            p,
-            &format!("{}　{}", field(a, "summary"), field(a, "text")),
-            0,
-            &a["request_id"],
-        );
+        let title = format!("{}　{}", field(a, "summary"), field(a, "text"));
+        let detail = format!("{}　{}", receipt(a), field(a, "title"));
+        link(&history, &stamp, &title, &detail, 0, field(a, "request_id"));
     }
 }
 
@@ -1392,6 +1383,7 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
             label(p, &format!("選んだ仕様　{choice}"), "brief-head");
         }
         evidence::review(p, row);
+        card::original(p, s, row);
         if row["decision_id"].is_string() {
             let related = evidence::related(s, row);
             if related.len() > 1 {
@@ -1455,10 +1447,8 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
                 "dim-label",
             );
             let slot = action_group(p);
-            for (text, outcome) in [
-                ("報告を確認済みにする", "accepted"),
-                ("要修正として記録", "changes"),
-            ] {
+            for (text, outcome) in [("確認済みにする", "accepted"), ("要修正と記録", "changes")]
+            {
                 let btn = action_in(
                     ui,
                     &slot(),

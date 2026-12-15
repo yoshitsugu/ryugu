@@ -65,7 +65,7 @@
 .daily .daily-nav button.chat-start:checked, .daily button.suggested-action.daily-item:hover,
 .daily .daily-nav button.suggested-action:hover { background: alpha(@ryugu_accent,0.21); }
 .daily expander > title { border-radius: 4px; padding: 3px 4px; }
-.daily button:disabled { opacity: 0.5; }
+.daily button:disabled { opacity: 0.8; }
 .chat-grip { background: @ryugu_daily_frame; border-left: 1px solid @ryugu_daily_rule; }
 .chat-grip > box { background: @ryugu_track; border-radius: 3px; }
 .chat-grip:hover, .chat-grip:focus-visible { background: alpha(@ryugu_accent,0.14); }
@@ -82,3 +82,8 @@ button.compact-action, .daily button.compact-action, .daily menubutton.reminder-
 .daily flowbox.action-group > flowboxchild {
     padding: 0; margin: 0; background: transparent; border: none;
 }
+.daily .daily-content button.handoff-link {
+    background: transparent; border: none; border-radius: 0;
+    border-bottom: 1px solid @ryugu_daily_rule; padding: 6px 0;
+}
+.daily .daily-content button.handoff-link:hover { background: @ryugu_daily_selected; }

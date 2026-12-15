@@ -6,14 +6,14 @@ use super::{
 use crate::provider::Provider;
 use gtk4::{Orientation::Horizontal, prelude::*};
 
-fn pair(p: &Panel, key: &str, value: &str) {
+fn pair(keys: &gtk4::SizeGroup, p: &Panel, key: &str, value: &str) {
     if value.is_empty() {
         return;
     }
     let row = Panel::new(Horizontal, 10);
     let key_label = gtk4::Label::new(Some(key));
     key_label.set_xalign(0.);
-    key_label.set_width_chars(10);
+    keys.add_widget(&key_label);
     key_label.set_valign(gtk4::Align::Start);
     key_label.add_css_class("brief-note");
     row.append(&key_label);
@@ -151,6 +151,8 @@ pub(super) fn work(p: &Panel, s: &Value, row: &Value) {
     );
     let facts = Panel::new(Vertical, 6);
     facts.add_css_class("facts");
+    let keys = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+    let pair = |p: &Panel, key: &str, value: &str| pair(&keys, p, key, value);
     pair(&facts, "担当", &owner);
     pair(&facts, "選んだ仕様", field(row, "choice"));
     pair(&facts, "確認する点", field(row, "expected"));
@@ -171,6 +173,8 @@ pub(super) fn work(p: &Panel, s: &Value, row: &Value) {
         );
         let chart = Panel::new(Vertical, 7);
         chart.add_css_class("comparison");
+        let states = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+        let durations = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
         for task in tasks {
             let seconds = elapsed(task, now);
             let duration =
@@ -181,11 +185,13 @@ pub(super) fn work(p: &Panel, s: &Value, row: &Value) {
             title.set_hexpand(true);
             title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             line.append(&title);
-            label(
-                &line,
-                &format!("{}　{duration}", status(task)),
-                "brief-note",
-            );
+            for (text, group) in [(status(task), &states), (duration.as_str(), &durations)] {
+                let value = gtk4::Label::new(Some(text));
+                value.set_xalign(1.);
+                value.add_css_class("brief-note");
+                group.add_widget(&value);
+                line.append(&value);
+            }
             chart.append(&line);
             let bar = gtk4::ProgressBar::new();
             bar.add_css_class("elapsed");

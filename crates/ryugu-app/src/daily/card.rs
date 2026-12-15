@@ -90,6 +90,7 @@ fn explain(p: &Panel, q: &Value) {
     label(p, field(q, "background"), "dim-label");
     let facts = Panel::new(Vertical, 7);
     facts.add_css_class("facts");
+    let keys = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
     for (caption, value, style) in [
         ("今決める理由", field(data, "why_now"), "dim-label"),
         ("おすすめ", field(q, "recommendation"), "brief-head"),
@@ -100,7 +101,7 @@ fn explain(p: &Panel, q: &Value) {
         }
         let row = Panel::new(gtk4::Orientation::Horizontal, 12);
         let key = gtk4::Label::new(Some(caption));
-        key.set_width_chars(10);
+        keys.add_widget(&key);
         key.set_xalign(0.);
         key.set_valign(gtk4::Align::Start);
         key.add_css_class(style);
@@ -230,7 +231,13 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
         p.append(&entry);
         let args = base.clone();
         let input = entry.clone();
-        button(ui, p, "この質問に回答", true, move |ui| {
+        let recommended = ui
+            .daily
+            .choices
+            .borrow()
+            .iter()
+            .any(|b| b.has_css_class("suggested-action"));
+        let send = button(ui, p, "この質問に回答", false, move |ui| {
             let entry = &input;
             let text = entry.text();
             if text.trim().is_empty() {
@@ -242,6 +249,17 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
             params["space"] = ui.state.borrow().snapshot["space"]["space_id"].clone();
             submit(ui, "answer_inbox", params);
         });
+        let update = move |entry: &gtk4::Entry| {
+            let ready = !entry.text().trim().is_empty();
+            send.set_sensitive(ready);
+            if ready && !recommended {
+                send.add_css_class("suggested-action");
+            } else {
+                send.remove_css_class("suggested-action");
+            }
+        };
+        update(&entry);
+        entry.connect_changed(update);
         batch(ui, row, &entry);
     } else if row["kind"] == "permission" {
         label(
@@ -299,7 +317,17 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
             action_in(ui, &slot(), "登録せず取り下げる", "decide_plan", args)
                 .add_css_class("utility");
         }
+        original(p, &st.snapshot, row);
         context(p, q);
+    }
+}
+
+pub(super) fn original(p: &Panel, s: &Value, row: &Value) {
+    if let Some(id) = row["task_id"].as_str()
+        && let Some(task) = items(&s["tasks"]).iter().find(|t| t["task_id"] == id)
+        && !field(task, "brief").trim().is_empty()
+    {
+        label(&expandable(p, "元の依頼"), field(task, "brief"), "");
     }
 }
 

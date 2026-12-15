@@ -131,14 +131,7 @@ pub(super) fn navigation(ui: &Rc<Ui>, s: &Value, page: usize, counts: [usize; 4]
     );
 }
 
-pub(super) fn item(
-    b: &gtk4::Button,
-    page: usize,
-    row: &Value,
-    title: &str,
-    tag: &str,
-    selected: bool,
-) {
+pub(super) fn item(b: &gtk4::Button, page: usize, row: &Value, title: &str, tag: &str) {
     b.add_css_class("daily-item");
     let body = Panel::new(Vertical, 3);
     let top = Panel::new(Horizontal, 6);
@@ -167,15 +160,6 @@ pub(super) fn item(
         format!("{tag}　·　{subtitle}")
     };
     body.append(&line(&details, "brief-note", true));
-    if selected && page == 0 {
-        for t in items(&q["work"]) {
-            body.append(&line(
-                &format!(" ├  {}", field(t, "title")),
-                "brief-note",
-                true,
-            ));
-        }
-    }
     b.set_tooltip_text(Some(&format!("{title}\n{details}")));
     b.set_child(Some(&body));
 }
@@ -186,30 +170,63 @@ pub(super) fn recent(ui: &Rc<Ui>, w: &Value) {
         return;
     }
     label(list, "最近の変更", "pane-title");
-    for e in changes.iter().rev().take(3) {
-        change(list, e, false);
-    }
+    self::changes(list, changes.iter().rev().take(3), false);
     button(ui, list, "引き継ぎを見る  →", false, |ui| {
         ui.daily.page.set(3);
         refresh(ui);
     });
 }
 
-pub(super) fn change(list: &Panel, e: &Value, show_date: bool) {
-    let row = Panel::new(Horizontal, 8);
-    row.add_css_class("change");
-    let date = time(&e["at"]);
-    let stamp = if show_date {
-        date.as_str()
-    } else {
-        date.split_whitespace().last().unwrap_or("")
-    };
-    row.append(&line(stamp, "brief-note", false));
-    let work = e["work"].as_str().map_or_default(|t| format!("{t}　"));
-    let text = format!("{work}{}", field(e, "title"));
-    let title = line(&text, "change-title", true);
-    title.set_tooltip_text(Some(&text));
-    row.append(&title);
-    row.append(&line(super::change_kind(e), "brief-note", false));
-    list.append(&row);
+pub(super) fn changes<'a>(list: &Panel, entries: impl Iterator<Item = &'a Value>, show_date: bool) {
+    let stamps = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+    let kinds = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+    for e in entries {
+        let row = Panel::new(Horizontal, 8);
+        row.add_css_class("change");
+        let date = time(&e["at"]);
+        let stamp = if show_date {
+            date.as_str()
+        } else {
+            date.split_whitespace().last().unwrap_or("")
+        };
+        let when = line(stamp, "brief-note", false);
+        stamps.add_widget(&when);
+        row.append(&when);
+        let work = e["work"].as_str().map_or_default(|t| format!("{t}　"));
+        let text = format!("{work}{}", field(e, "title"));
+        let title = line(&text, "change-title", true);
+        title.set_tooltip_text(Some(&text));
+        row.append(&title);
+        let kind = line(super::change_kind(e), "brief-note", false);
+        kinds.add_widget(&kind);
+        row.append(&kind);
+        list.append(&row);
+    }
+}
+
+pub(super) fn handoff_link(
+    ui: &Rc<Ui>,
+    list: &Panel,
+    tags: &gtk4::SizeGroup,
+    tag: &str,
+    title: &str,
+    detail: &str,
+    open: impl Fn(&Rc<Ui>) + 'static,
+) {
+    let b = button(ui, list, "", false, open);
+    b.remove_css_class("compact-action");
+    b.set_halign(gtk4::Align::Fill);
+    b.add_css_class("handoff-link");
+    let row = Panel::new(Horizontal, 12);
+    let kind = line(tag, "brief-note", false);
+    tags.add_widget(&kind);
+    row.append(&kind);
+    let body = Panel::new(Vertical, 2);
+    body.append(&line(title, "heading", true));
+    if !detail.is_empty() {
+        body.append(&line(detail, "brief-note", true));
+    }
+    row.append(&body);
+    b.set_tooltip_text(Some(title));
+    b.set_child(Some(&row));
 }

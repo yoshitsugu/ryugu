@@ -49,7 +49,7 @@ fn priority(p: &Panel, body: &str, links: &Links) {
     let Some(rows) =
         priority_rows(body).filter(|rows| !rows.iter().any(|(id, _, _)| links.ambiguous(id)))
     else {
-        label(p, "優先", "heading");
+        label(p, tr!("優先", "Priority"), "heading");
         links.label(p, body, "", true);
         return;
     };
@@ -61,20 +61,29 @@ fn priority(p: &Panel, body: &str, links: &Links) {
             groups.push((id, title, vec![next]));
         }
     }
-    label(p, &format!("優先　{}件のPR", groups.len()), "brief-head");
+    label(
+        p,
+        &tr_format!("優先　{}件のPR", "Priority PRs: {}", groups.len()),
+        "brief-head",
+    );
     for (id, title, actions) in groups {
         links.label(p, &format!("PR #{id}　{title}"), "heading", false);
         for next in actions {
             links.label(p, &format!("• {next}"), "", false);
         }
     }
-    links.label(&expandable(p, "優先項目の根拠とリンク"), body, "", true);
+    links.label(
+        &expandable(p, tr!("優先項目の根拠とリンク", "Evidence and links")),
+        body,
+        "",
+        true,
+    );
 }
 
 pub(super) fn render(p: &Panel, summary: &str, digest: &super::Value) {
     let links = Links::new(summary);
     if let Some(lead) = digest["lead"].as_str() {
-        label(p, "Manager の要約", "brief-head");
+        label(p, tr!("Manager の要約", "Manager summary"), "brief-head");
         links.label(p, lead, "heading", false);
         for next in super::items(&digest["actions"])
             .iter()
@@ -84,7 +93,12 @@ pub(super) fn render(p: &Panel, summary: &str, digest: &super::Value) {
         }
         links.label(p, super::field(digest, "context"), "brief-note", false);
         chart::draw(p, summary, &links, false);
-        links.label(&expandable(p, "ワーカーの原文と根拠"), summary, "", true);
+        links.label(
+            &expandable(p, tr!("ワーカーの原文と根拠", "Worker report and evidence")),
+            summary,
+            "",
+            true,
+        );
         return;
     }
     let mut sections = summary.split("\n■ ");
@@ -105,7 +119,12 @@ pub(super) fn render(p: &Panel, summary: &str, digest: &super::Value) {
         .unwrap_or((intro, ""));
     links.label(p, lead, "heading", false);
     if !context.is_empty() {
-        links.label(&expandable(p, "調査の範囲と補足"), context, "", true);
+        links.label(
+            &expandable(p, tr!("調査の範囲と補足", "Scope and notes")),
+            context,
+            "",
+            true,
+        );
     }
     for section in rest {
         let (title, body) = section.split_once('\n').unwrap_or((section, ""));

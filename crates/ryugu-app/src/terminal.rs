@@ -88,7 +88,10 @@ impl Keys {
             if let Some(ui) = self.ui.upgrade() {
                 set_status(
                     &ui,
-                    "端末入力が混み合っています。選択位置を確認してください。",
+                    tr!(
+                        "端末入力が混み合っています。選択位置を確認してください。",
+                        "Terminal input is busy. Check the selection."
+                    ),
                 );
             }
             return;
@@ -125,7 +128,10 @@ impl Keys {
                     super::mark_request_error(&target, e);
                     set_status(
                         &target,
-                        &format!("端末キーの送信を確認できませんでした　{e}"),
+                        &tr_format!(
+                            "端末キーの送信を確認できませんでした　{e}",
+                            "Could not confirm terminal key delivery: {e}"
+                        ),
                     );
                 }
                 input.finish(&target, result.is_ok());
@@ -169,15 +175,29 @@ pub(super) fn controls(
         pending: RefCell::default(),
     });
     for (caption, key, hint) in [
-        ("↑", "up", "上へ"),
-        ("↓", "down", "下へ"),
-        ("←", "left", "左へ"),
-        ("→", "right", "右へ"),
-        ("Enter", "enter", "端末の選択を確定"),
-        ("Esc", "escape", "端末に Escape を送信"),
+        ("↑", "up", ("上へ", "Up")),
+        ("↓", "down", ("下へ", "Down")),
+        ("←", "left", ("左へ", "Left")),
+        ("→", "right", ("右へ", "Right")),
+        (
+            "Enter",
+            "enter",
+            ("端末の選択を確定", "Confirm terminal selection"),
+        ),
+        (
+            "Esc",
+            "escape",
+            ("端末に Escape を送信", "Send Escape to terminal"),
+        ),
     ] {
         let button = gtk4::Button::with_label(caption);
-        button.set_tooltip_text(Some(hint));
+        crate::language::bind(&button, move |b| {
+            b.set_tooltip_text(Some(if crate::language::english() {
+                hint.1
+            } else {
+                hint.0
+            }));
+        });
         let input = input.clone();
         button.connect_clicked(move |_| input.push(key));
         bar.append(&button);
@@ -209,7 +229,12 @@ pub(super) fn controls(
         glib::Propagation::Proceed
     });
     screen.add_controller(click);
-    entry.set_placeholder_text(Some("↑ ↓ ← →  Enter  Esc  ·  文字入力後は Enter で送信"));
+    crate::language::bind(entry, |entry| {
+        entry.set_placeholder_text(Some(tr!(
+            "↑ ↓ ← →  Enter  Esc  ·  文字入力後は Enter で送信",
+            "↑ ↓ ← →  Enter  Esc · Type and press Enter to send"
+        )));
+    });
     let composing = Rc::new(Cell::new(false));
     if let Some(text) = entry.delegate().and_downcast::<gtk4::Text>() {
         let preedit = composing.clone();
@@ -290,7 +315,13 @@ fn legacy_key(
             gio::spawn_blocking(move || cmd.output().is_ok_and(|out| out.status.success())).await;
 
         if !matches!(ok, Ok(true)) {
-            set_status(&ui, "Rex へのキー送信を確認できませんでした。");
+            set_status(
+                &ui,
+                tr!(
+                    "Rex へのキー送信を確認できませんでした。",
+                    "Could not confirm key delivery to Rex."
+                ),
+            );
         }
         input.finish(&ui, matches!(ok, Ok(true)));
     });

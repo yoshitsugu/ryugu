@@ -256,10 +256,15 @@ fn meter(key: &str, used: f64) -> gtk4::ProgressBar {
 fn remaining(seconds: i64) -> String {
     let minutes = seconds.saturating_add(59) / 60;
     match minutes {
-        ..=0 => "Reset due".into(),
-        1..60 => format!("in {minutes}m"),
-        60..1440 => format!("in {}h {}m", minutes / 60, minutes % 60),
-        _ => format!("in {}d {}h", minutes / 1440, minutes / 60 % 24),
+        ..=0 => tr!("リセット予定", "Reset due").into(),
+        1..60 => tr_format!("あと{minutes}分", "in {minutes}m"),
+        60..1440 => tr_format!("あと{}時間{}分", "in {}h {}m", minutes / 60, minutes % 60),
+        _ => tr_format!(
+            "あと{}日{}時間",
+            "in {}d {}h",
+            minutes / 1440,
+            minutes / 60 % 24
+        ),
     }
 }
 
@@ -270,7 +275,11 @@ fn attach_tooltip(group: &gtk4::Box, provider: Provider, report: Option<&UsageRe
     if let Some(texture) = provider.icon() {
         header.append(&provider.image(&texture));
     }
-    let title = gtk4::Label::new(Some(&format!("{} usage", provider.name())));
+    let title = gtk4::Label::new(Some(&tr_format!(
+        "{} の使用量",
+        "{} usage",
+        provider.name()
+    )));
     title.add_css_class("usage-heading");
     header.append(&title);
     card.append(&header);
@@ -288,23 +297,34 @@ fn attach_tooltip(group: &gtk4::Box, provider: Provider, report: Option<&UsageRe
         value
     };
     if let Some(report) = report {
-        for (key, window) in ["5 hours", "7 days"].into_iter().zip(report.windows) {
+        for (key, window) in [tr!("5時間", "5 hours"), tr!("7日", "7 days")]
+            .into_iter()
+            .zip(report.windows)
+        {
             let Some(w) = window.filter(|w| w.reset > now) else {
                 continue;
             };
             let used = w.used.round();
-            let row = format!("{used:.0}% used  ·  {:.0}% left", 100.0 - used);
+            let row = tr_format!(
+                "使用 {used:.0}%  ·  残り {:.0}%",
+                "{used:.0}% used  ·  {:.0}% left",
+                100.0 - used
+            );
             pair(key, &row, "usage-values");
             card.append(&meter(key, w.used));
-            let reset = format!("Resets {}", local_time(w.reset, "%m/%d %H:%M"));
+            let reset = tr_format!(
+                "リセット {}",
+                "Resets {}",
+                local_time(w.reset, "%m/%d %H:%M")
+            );
             countdowns.push((w.reset, pair(&reset, "", "usage-reset")));
         }
         let footer = if countdowns.is_empty() {
-            "Awaiting update"
+            tr!("更新待ち", "Awaiting update")
         } else if now.saturating_sub(report.updated) > 900 {
-            "Stale cache"
+            tr!("古い記録", "Stale cache")
         } else {
-            "Local cache"
+            tr!("ローカルの記録", "Local cache")
         };
         pair(
             footer,
@@ -312,7 +332,10 @@ fn attach_tooltip(group: &gtk4::Box, provider: Provider, report: Option<&UsageRe
             "usage-footer",
         );
     } else {
-        card.append(&gtk4::Label::new(Some("No local usage data")));
+        card.append(&gtk4::Label::new(Some(tr!(
+            "ローカルの使用記録なし",
+            "No local usage data"
+        ))));
     }
     group.set_has_tooltip(true);
     group.connect_query_tooltip(move |_, _, _, _, tooltip| {
@@ -325,7 +348,7 @@ fn attach_tooltip(group: &gtk4::Box, provider: Provider, report: Option<&UsageRe
     });
 }
 
-fn render(ui: &Ui) {
+pub(super) fn render(ui: &Ui) {
     let mut usage = ui.usage.borrow_mut();
     let now = crate::now_unix();
     let width = ui.window.width();
@@ -343,7 +366,7 @@ fn render(ui: &Ui) {
     let label = |text: &str| strip.append(&gtk4::Label::new(Some(text)));
     let mut redraw_at = i64::MAX;
     if !usage.data.is_empty() {
-        label("Used");
+        label(tr!("使用量", "Used"));
     }
     for (i, (provider, report)) in usage.data.iter().enumerate() {
         if i > 0 {
@@ -449,6 +472,7 @@ mod tests {
 
     #[test]
     fn reset_countdown_rounds_partial_minutes_up() {
+        crate::Language::English.activate();
         assert_eq!(remaining(0), "Reset due");
         assert_eq!(remaining(1), "in 1m");
         assert_eq!(remaining(3599), "in 1h 0m");

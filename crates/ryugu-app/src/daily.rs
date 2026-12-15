@@ -15,7 +15,14 @@ use adw::prelude::BreakpointBinExt;
 use gtk4::prelude::*;
 use gtk4::{Box as Panel, Orientation::Vertical};
 
-const PAGES: [&str; 4] = ["今日", "作業状況", "レビュー", "引き継ぎ"];
+fn page_names() -> [&'static str; 4] {
+    [
+        tr!("今日", "Today"),
+        tr!("作業状況", "Work"),
+        tr!("レビュー", "Review"),
+        tr!("引き継ぎ", "Handoff"),
+    ]
+}
 pub(super) struct Daily {
     pub root: adw::BreakpointBin,
     split: adw::OverlaySplitView,
@@ -86,8 +93,13 @@ impl Daily {
         let sidebar = Panel::new(Vertical, 0);
         sidebar.add_css_class("daily-nav");
         row.append(&sidebar);
-        let manager = gtk4::ToggleButton::with_label("Manager と会話");
-        manager.set_tooltip_text(Some("Manager と会話　Alt+M"));
+        let manager = gtk4::ToggleButton::with_label(tr!("Manager と会話", "Chat with manager"));
+        crate::language::bind(&manager, |w| {
+            w.set_tooltip_text(Some(tr!(
+                "Manager と会話　Alt+M",
+                "Chat with manager  Alt+M"
+            )));
+        });
         manager.add_css_class("chat-start");
         sidebar.append(&manager);
         let (nav, _) = panel(&sidebar, "daily-nav", 174);
@@ -110,10 +122,16 @@ impl Daily {
         list_title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         list_title.add_css_class("heading");
         top.append(&list_title);
-        let todo = gtk4::Button::with_label("＋ TODOを追加");
+        let todo = gtk4::Button::new();
+        crate::language::bind(&todo, |b| b.set_label(tr!("＋ TODOを追加", "＋ Add TODO")));
         todo.add_css_class("todo-add");
         todo.set_sensitive(false);
-        todo.set_tooltip_text(Some("ワーカーを起動せずに自分の作業を追加　Ctrl+N"));
+        crate::language::bind(&todo, |w| {
+            w.set_tooltip_text(Some(tr!(
+                "ワーカーを起動せずに自分の作業を追加　Ctrl+N",
+                "Add a personal task without a worker  Ctrl+N"
+            )));
+        });
         top.append(&todo);
         column.append(&top);
         let (list, index) = panel(&column, "daily-index", 392);
@@ -129,7 +147,10 @@ impl Daily {
         let (detail, _) = panel(&overview, "daily-content", 0);
         detail_stack.add_named(&overview, Some("overview"));
         let tools = Panel::new(Vertical, 0);
-        let back = gtk4::Button::with_label("← 概要へ戻る");
+        let back = gtk4::Button::new();
+        crate::language::bind(&back, |b| {
+            b.set_label(tr!("← 概要へ戻る", "← Back to overview"));
+        });
         back.set_halign(gtk4::Align::Start);
         back.add_css_class("flat");
         let weak_index = index_stack.downgrade();
@@ -167,16 +188,28 @@ impl Daily {
         let pages = gtk4::MenuButton::builder()
             .icon_name("view-list-symbolic")
             .visible(false)
-            .tooltip_text("ページを移動")
             .build();
         let menu = gtk4::gio::Menu::new();
-        for (i, name) in PAGES.iter().enumerate() {
-            menu.append(Some(name), Some(&format!("win.daily-{}", i + 1)));
-        }
-        menu.append(Some("ワーカーとキュー"), Some("win.operations"));
-        menu.append(Some("Manager と会話"), Some("win.daily-m"));
+        crate::language::bind(&menu, |menu| {
+            menu.remove_all();
+
+            for (i, name) in page_names().iter().enumerate() {
+                menu.append(Some(name), Some(&format!("win.daily-{}", i + 1)));
+            }
+            menu.append(
+                Some(tr!("ワーカーとキュー", "Workers & queue")),
+                Some("win.operations"),
+            );
+            menu.append(
+                Some(tr!("Manager と会話", "Chat with manager")),
+                Some("win.daily-m"),
+            );
+        });
         pages.set_menu_model(Some(&menu));
         header.pack_start(&pages);
+        crate::language::bind(&pages, |b| {
+            b.set_tooltip_text(Some(tr!("ページを移動", "Switch pages")));
+        });
         small.add_setter(&pages, "visible", Some(&true.to_value()));
         small.add_setter(&index, "width-request", Some(&228i32.to_value()));
         responsive.add_breakpoint(small);
@@ -236,7 +269,10 @@ impl Daily {
             image.set_pixel_size(16);
             row.append(&image);
         }
-        row.append(&gtk4::Label::new(Some("Manager と会話")));
+        row.append(&gtk4::Label::new(Some(tr!(
+            "Manager と会話",
+            "Chat with manager"
+        ))));
         self.manager.set_child(Some(&row));
     }
     pub fn chat_shown(&self) -> bool {
@@ -244,6 +280,10 @@ impl Daily {
     }
     fn show_chat(&self) {
         self.split.set_show_sidebar(true);
+    }
+    pub fn relabel(&self) {
+        self.rendered.replace(Value::Null);
+        self.detail_key.replace(Value::Null);
     }
     pub fn clear(&self) {
         self.overview();
@@ -291,7 +331,7 @@ pub fn connect(ui: &Rc<Ui>, app: &adw::Application) {
             let Some(ui) = weak.upgrade() else { return };
             let d = &ui.daily;
 
-            if index < PAGES.len() {
+            if index < page_names().len() {
                 d.overview();
                 d.page.set(index);
 
@@ -520,7 +560,13 @@ fn action_in(
 
 fn submit(ui: &Rc<Ui>, method: &str, params: Value) {
     if !super::can_mutate(ui) {
-        set_status(ui, "接続を確認してからもう一度操作してください。");
+        set_status(
+            ui,
+            tr!(
+                "接続を確認してからもう一度操作してください。",
+                "Check your connection and try again."
+            ),
+        );
         force_refresh(ui);
         return;
     }
@@ -538,10 +584,16 @@ fn submit(ui: &Rc<Ui>, method: &str, params: Value) {
         target.daily.pending.set(false);
         target.daily.detail.set_sensitive(true);
         match result {
-            Ok(_) => set_status(&target, "保存しました"),
+            Ok(_) => set_status(&target, tr!("保存しました", "Saved")),
             Err(e) => {
                 mark_request_error(&target, &e);
-                set_status(&target, &format!("保存結果を再確認します　{e}"));
+                set_status(
+                    &target,
+                    &tr_format!(
+                        "保存結果を再確認します　{e}",
+                        "Checking whether changes were saved: {e}"
+                    ),
+                );
             }
         }
         force_refresh(&target);
@@ -550,37 +602,37 @@ fn submit(ui: &Rc<Ui>, method: &str, params: Value) {
 fn receipt(a: &Value) -> String {
     if let Some(n) = a["queued"].as_u64() {
         return if n == 0 {
-            "取り下げ".into()
+            tr!("取り下げ", "Dismissed").into()
         } else {
-            format!("{n}件を登録済み")
+            tr_format!("{n}件を登録済み", "Queued: {n}")
         };
     }
     if a["completed"] == true {
-        return "完了報告を受信".into();
+        return tr!("完了報告を受信", "Report received").into();
     }
     if a["resumed_at"].is_number() {
-        "作業再開を確認"
+        tr!("作業再開を確認", "Work resumed")
     } else if a["received_at"].is_number() {
-        "ワーカーが受取済み"
+        tr!("ワーカーが受取済み", "Worker received your answer")
     } else {
-        "回答を保存済み"
+        tr!("回答を保存済み", "Answer saved")
     }
     .into()
 }
 fn status(v: &Value) -> &str {
     match field(v, "status") {
-        "queued" => "順番待ち",
+        "queued" => tr!("順番待ち", "Queued"),
         "active" => match field(&v["attempt"], "agent_state") {
-            "waiting_permission" => "権限確認待ち",
-            "waiting_question" => "回答待ち",
-            "unknown" => "状態確認中",
-            _ => "実行中",
+            "waiting_permission" => tr!("権限確認待ち", "Awaiting permission"),
+            "waiting_question" => tr!("回答待ち", "Awaiting answer"),
+            "unknown" => tr!("状態確認中", "Checking status"),
+            _ => tr!("実行中", "Running"),
         },
-        "held" => "保留中",
-        "done" => "完了",
-        "failed" => "失敗",
-        "needs_attention" => "要確認",
-        "cancelled" => "中止",
+        "held" => tr!("保留中", "On hold"),
+        "done" => tr!("完了", "Done"),
+        "failed" => tr!("失敗", "Failed"),
+        "needs_attention" => tr!("要確認", "Needs attention"),
+        "cancelled" => tr!("中止", "Canceled"),
         other => other,
     }
 }
@@ -597,7 +649,14 @@ pub fn refresh(ui: &Rc<Ui>) {
     let s = &st.snapshot;
     if !s["inbox"].is_array() {
         empty(&d.list);
-        label(&d.list, "接続先の情報を待っています…", "brief-note");
+        label(
+            &d.list,
+            tr!(
+                "接続先の情報を待っています…",
+                "Waiting for connection details…"
+            ),
+            "brief-note",
+        );
         return;
     }
     let w = &s["workflow"];
@@ -646,14 +705,21 @@ pub fn refresh(ui: &Rc<Ui>) {
     ];
     layout::navigation(ui, s, page, counts);
     let title = spaces::space_caption(s).map_or_else(
-        || PAGES[page].to_owned(),
-        |space| format!("{}　·　{space}", PAGES[page]),
+        || page_names()[page].to_owned(),
+        |space| format!("{}　·　{space}", page_names()[page]),
     );
     d.list_title.set_text(&title);
     d.todo.set_visible(page == 0);
     let p = &d.detail;
     if page == 2 && items(&w["reviews"]).len() == 100 {
-        label(&d.list, "未確認を優先して100件まで表示", "dim-label");
+        label(
+            &d.list,
+            tr!(
+                "未確認を優先して100件まで表示",
+                "Showing up to 100 reports, unread first"
+            ),
+            "dim-label",
+        );
     }
     if !w.is_object() && page >= 2 {
         empty(p);
@@ -661,9 +727,12 @@ pub fn refresh(ui: &Rc<Ui>) {
         label(
             p,
             if s["workflow_supported"] == true {
-                "読込中…"
+                tr!("読込中…", "Loading…")
             } else {
-                "接続先でこの機能を利用できません。"
+                tr!(
+                    "接続先でこの機能を利用できません。",
+                    "This connection does not support this feature."
+                )
             },
             "heading",
         );
@@ -684,15 +753,24 @@ pub fn refresh(ui: &Rc<Ui>) {
             })
             .count();
         if running > 0 && counts[0] > 0 {
-            reason = format!("{reason}\nほかに{running}件が作業中です。");
+            reason = tr_format!(
+                "{reason}\nほかに{running}件が作業中です。",
+                "{reason}\nOther tasks running: {running}"
+            );
         }
         layout::summary(&d.list, &headline, &reason);
         if counts[0] == 0 && counts[2] > 0 {
-            button(ui, &d.list, "完了報告を見る →", false, |ui| {
-                ui.daily.page.set(2);
+            button(
+                ui,
+                &d.list,
+                tr!("完了報告を見る →", "View reports →"),
+                false,
+                |ui| {
+                    ui.daily.page.set(2);
 
-                refresh(ui);
-            });
+                    refresh(ui);
+                },
+            );
         }
         d.list
             .append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
@@ -740,25 +818,25 @@ pub fn refresh(ui: &Rc<Ui>) {
     for row in &rows {
         let group = if page == 1 {
             match field(row, "status") {
-                "needs_attention" => "要確認",
-                "active" => "実行中・回答待ち",
-                "queued" | "held" => "開始前",
-                _ => "終了した作業",
+                "needs_attention" => tr!("要確認", "Needs attention"),
+                "active" => tr!("実行中・回答待ち", "Running or waiting"),
+                "queued" | "held" => tr!("開始前", "Not started"),
+                _ => tr!("終了した作業", "Finished"),
             }
         } else if page == 2 {
             match field(row, "outcome") {
-                "changes" => "要修正",
-                "accepted" => "確認済み",
-                _ => "未確認",
+                "changes" => tr!("要修正", "Changes requested"),
+                "accepted" => tr!("確認済み", "Reviewed"),
+                _ => tr!("未確認", "Unreviewed"),
             }
         } else if row["remind_at"].is_number() {
-            "保留中"
+            tr!("保留中", "On hold")
         } else if row["kind"] == "todo" {
-            "手作業"
+            tr!("手作業", "Personal tasks")
         } else if attention::stuck(row) {
-            "止まった作業"
+            tr!("止まった作業", "Stopped work")
         } else {
-            "回答待ち"
+            tr!("回答待ち", "Awaiting answer")
         };
         if group != previous {
             label(&d.list, group, "pane-title");
@@ -771,24 +849,32 @@ pub fn refresh(ui: &Rc<Ui>) {
             field(row, "title")
         };
         let tag = match page {
-            0 if row["remind_at"].is_number() => format!("保留　{}", time(&row["remind_at"])),
+            0 if row["remind_at"].is_number() => {
+                tr_format!("保留　{}", "On hold until {}", time(&row["remind_at"]))
+            }
             0 if attention::stuck(row) => status(row).into(),
             0 if briefing::waiting(s, row) && row["kind"] == "question" => {
                 briefing::owner(s, row).to_owned()
             }
             0 if row["kind"] == "decision" => {
-                format!("判断 · {}件", items(&row["payload"]["work"]).len())
+                tr_format!(
+                    "判断 · {}件",
+                    "Decision · {} tasks",
+                    items(&row["payload"]["work"]).len()
+                )
             }
             0 => match field(row, "kind") {
-                "decision" => "判断",
-                "permission" => "権限の確認",
+                "decision" => tr!("判断", "Decision"),
+                "permission" => tr!("権限の確認", "Permission"),
                 "todo" => "TODO",
-                _ => "質問",
+                _ => tr!("質問", "Question"),
             }
             .into(),
             1 => status(row).into(),
-            2 if row["diff_checked_at"].is_number() => "差分確認歴あり".into(),
-            2 => "報告".into(),
+            2 if row["diff_checked_at"].is_number() => {
+                tr!("差分確認歴あり", "Diff reviewed before").into()
+            }
+            2 => tr!("報告", "Report").into(),
             _ => unreachable!(),
         };
         let selected = current.is_some_and(|r| id(r) == row_id);
@@ -805,7 +891,11 @@ pub fn refresh(ui: &Rc<Ui>) {
             .filter(|t| matches!(field(t, "status"), "queued" | "active" | "held"))
             .collect::<Vec<_>>();
         if !running.is_empty() {
-            label(&d.list, "レビューの準備", "pane-title");
+            label(
+                &d.list,
+                tr!("レビューの準備", "Preparing review"),
+                "pane-title",
+            );
             for t in running.iter().take(8) {
                 jump(
                     ui,
@@ -869,8 +959,12 @@ pub fn refresh(ui: &Rc<Ui>) {
             return;
         }
         if !rows.is_empty() {
-            layout::bar(p, PAGES[page], "");
-            label(p, "この項目は対応済みです", "title-3");
+            layout::bar(p, page_names()[page], "");
+            label(
+                p,
+                tr!("この項目は対応済みです", "Already handled"),
+                "title-3",
+            );
             next_step(ui, &rows);
             return;
         }
@@ -883,9 +977,9 @@ pub fn refresh(ui: &Rc<Ui>) {
                     ui,
                     p,
                     if destination == 1 {
-                        "作業状況を見る"
+                        tr!("作業状況を見る", "View work")
                     } else {
-                        "完了報告を確認する"
+                        tr!("完了報告を確認する", "Review reports")
                     },
                     true,
                     move |ui| {
@@ -917,7 +1011,11 @@ pub fn refresh(ui: &Rc<Ui>) {
         }
         label(
             p,
-            ["", "仕事はありません", "レビュー対象はありません"][page],
+            [
+                "",
+                tr!("仕事はありません", "No tasks"),
+                tr!("レビュー対象はありません", "Nothing to review"),
+            ][page],
             "title-3",
         );
         return;
@@ -935,7 +1033,10 @@ fn next_step(ui: &Rc<Ui>, rows: &[&Value]) {
     let Some(next) = briefing::next(rows, ui.daily.place.get()) else {
         label(
             &ui.daily.detail,
-            "今できる対応はすべて終わりました。",
+            tr!(
+                "今できる対応はすべて終わりました。",
+                "All caught up for now."
+            ),
             "brief-note",
         );
         return;
@@ -946,7 +1047,7 @@ fn next_step(ui: &Rc<Ui>, rows: &[&Value]) {
     let open = button(
         ui,
         &ui.daily.detail,
-        &format!("次へ　{}", briefing::title(next)),
+        &tr_format!("次へ　{}", "Next: {}", briefing::title(next)),
         true,
         move |ui| {
             ui.daily.selected().replace(id.clone());
@@ -973,11 +1074,15 @@ fn answer_detail(ui: &Rc<Ui>, s: &Value, answer: &Value) {
     let p = &ui.daily.detail;
     let batch = answer["group_id"].is_string();
     let heading = if batch {
-        "一括回答を保存済み".into()
+        tr!("一括回答を保存済み", "Group answer saved").into()
     } else {
         receipt(answer)
     };
-    layout::bar(p, "回答の記録", &time(&answer["answered_at"]));
+    layout::bar(
+        p,
+        tr!("回答の記録", "Answer history"),
+        &time(&answer["answered_at"]),
+    );
     label(p, &heading, "title-3");
     label(p, field(answer, "summary"), "heading");
     label(p, field(answer, "text"), "");
@@ -1020,15 +1125,15 @@ fn answer_detail(ui: &Rc<Ui>, s: &Value, answer: &Value) {
 
 fn change_kind(e: &Value) -> &str {
     match field(e, "kind") {
-        "task_done" => "完了",
+        "task_done" => tr!("完了", "Done"),
         "worker_exited" => status(e),
-        "task_cancelled" => "中止",
-        "task_enqueued" => "登録",
-        "inbox_opened" => "新着",
-        "answer_received" => "受取",
-        "inbox_answered" => "回答",
-        "result_checked" => "報告確認",
-        "diff_checked" => "差分確認",
+        "task_cancelled" => tr!("中止", "Canceled"),
+        "task_enqueued" => tr!("登録", "Queued"),
+        "inbox_opened" => tr!("新着", "New"),
+        "answer_received" => tr!("受取", "Received"),
+        "inbox_answered" => tr!("回答", "Answered"),
+        "result_checked" => tr!("報告確認", "Reviewed"),
+        "diff_checked" => tr!("差分確認", "Diff checked"),
         k => k,
     }
 }
@@ -1038,31 +1143,43 @@ fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
     let w = &s["workflow"];
     empty(p);
     d.detail_key.replace(Value::Null);
-    layout::bar(p, "引き継ぎ　/　次に確認すること", "");
+    layout::bar(
+        p,
+        tr!("引き継ぎ　/　次に確認すること", "Handoff / Next steps"),
+        "",
+    );
     label(
         &d.list,
         if w["cursor"].is_null() {
-            "最近の変更（最大50件）"
+            tr!("最近の変更（最大50件）", "Recent changes (up to 50)")
         } else {
-            "前回の確認からの変更（最大50件）"
+            tr!(
+                "前回の確認からの変更（最大50件）",
+                "Changes since last check (up to 50)"
+            )
         },
         "pane-title",
     );
     layout::changes(&d.list, items(&w["changes"]).iter(), true);
     label(
         p,
-        &format!("要対応 {} 件　未レビュー {} 件", counts[0], counts[2]),
+        &tr_format!(
+            "要対応 {} 件　未レビュー {} 件",
+            "Needs you: {} · Unreviewed: {}",
+            counts[0],
+            counts[2]
+        ),
         "title-3",
     );
     if let Some(e) = items(&w["changes"]).last() {
         action(
             ui,
-            "表示した変更を確認済みにする",
+            tr!("表示した変更を確認済みにする", "Mark these changes as read"),
             "acknowledge_day",
             json!({"through_seq":e["seq"]}),
         );
     } else {
-        label(&d.list, "新しい変更はありません", "");
+        label(&d.list, tr!("新しい変更はありません", "No new changes"), "");
     }
     let tags = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
     let link = |list: &Panel, tag: &str, title: &str, detail: &str, page: usize, id: &str| {
@@ -1076,21 +1193,24 @@ fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
     let links = Panel::new(Vertical, 0);
     for row in briefing::ordered(s) {
         let tag = if row["remind_at"].is_number() {
-            "保留"
+            tr!("保留", "Deferred")
         } else if row["kind"] == "todo" {
             "TODO"
         } else if attention::stuck(row) {
             status(row)
         } else if row["kind"] == "permission" {
-            "権限確認"
+            tr!("権限確認", "Permission")
         } else {
-            "要対応"
+            tr!("要対応", "Needs you")
         };
         let title = briefing::title(row);
         let detail = time(&row["remind_at"]);
         link(&links, tag, title, &detail, 0, briefing::id(row));
     }
-    for (kind, title) in [("changes", "要修正"), ("", "未確認の報告")] {
+    for (kind, title) in [
+        ("changes", tr!("要修正", "Changes requested")),
+        ("", tr!("未確認の報告", "Unreviewed")),
+    ] {
         let rows = items(&w["reviews"])
             .iter()
             .filter(|r| field(r, "outcome") == kind)
@@ -1111,7 +1231,13 @@ fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
             );
         }
         if rows.len() > 5 {
-            jump(ui, &links, "続きをレビューで見る →", 2, &rows[5]["task_id"]);
+            jump(
+                ui,
+                &links,
+                tr!("続きをレビューで見る →", "More in Review →"),
+                2,
+                &rows[5]["task_id"],
+            );
         }
     }
     if links.first_child().is_some() {
@@ -1120,7 +1246,11 @@ fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
     if items(&w["answers"]).is_empty() {
         return;
     }
-    label(p, "最近の判断と回答", "heading");
+    label(
+        p,
+        tr!("最近の判断と回答", "Recent decisions and answers"),
+        "heading",
+    );
     let history = Panel::new(Vertical, 0);
     p.append(&history);
     let mut shown = std::collections::HashSet::new();
@@ -1134,7 +1264,7 @@ fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
                 &history,
                 &stamp,
                 field(a, "text"),
-                "一括回答",
+                tr!("一括回答", "Group answer"),
                 0,
                 field(a, "request_id"),
             );
@@ -1172,7 +1302,7 @@ pub(super) fn ask_worker(ui: &Rc<Ui>, id: &str) {
     drop(state);
     let generation = *ui.generation.borrow();
     let dialog = gtk4::Window::builder()
-        .title("同じワーカーに続きを頼む")
+        .title(tr!("同じワーカーに続きを頼む", "Continue with this worker"))
         .modal(true)
         .transient_for(&ui.window)
         .default_width(480)
@@ -1184,18 +1314,26 @@ pub(super) fn ask_worker(ui: &Rc<Ui>, id: &str) {
     panel.set_margin_end(16);
     label(&panel, &title, "heading");
     let entry = gtk4::Entry::builder()
-        .placeholder_text("例　指摘を直して draft PR まで進めて")
+        .placeholder_text(tr!(
+            "例　指摘を直して draft PR まで進めて",
+            "E.g. Fix the issues and open a draft PR"
+        ))
         .activates_default(true)
         .height_request(34)
         .build();
     panel.append(&entry);
-    let note = gtk4::Label::new(Some(
+    let note = gtk4::Label::new(Some(tr!(
         "会話を引き継ぎます。結果は「作業状況」に届きます。「質問だけする」では変更を加えないよう伝えます。",
-    ));
+        "Continue this conversation and see the result in Work. Ask only requests an answer without changes."
+    )));
     note.set_wrap(true);
     panel.append(&note);
     let slot = action_group(&panel);
-    let buttons = [("続きを頼む", true), ("質問だけする", false)].map(|(text, change)| {
+    let buttons = [
+        (tr!("続きを頼む", "Continue"), true),
+        (tr!("質問だけする", "Ask only"), false),
+    ]
+    .map(|(text, change)| {
         let b = gtk4::Button::with_label(text);
         compact_action(&b);
         slot().append(&b);
@@ -1224,7 +1362,10 @@ pub(super) fn ask_worker(ui: &Rc<Ui>, id: &str) {
             if *target.generation.borrow() != generation
                 || target.state.borrow().snapshot["space"]["space_id"] != space
             {
-                note.set_text("接続先が変わりました。作業を開き直してください。");
+                note.set_text(tr!(
+                    "接続先が変わりました。作業を開き直してください。",
+                    "Connection changed. Reopen the task."
+                ));
                 return;
             }
             let (kind, brief) = follow_up(&title, text, change);
@@ -1236,7 +1377,7 @@ pub(super) fn ask_worker(ui: &Rc<Ui>, id: &str) {
             for b in weak.iter().filter_map(glib::WeakRef::upgrade) {
                 b.set_sensitive(false);
             }
-            note.set_text("送信中…");
+            note.set_text(tr!("送信中…", "Sending…"));
             let ui = target.clone();
             let window = window.clone();
             let note = note.clone();
@@ -1260,8 +1401,9 @@ pub(super) fn ask_worker(ui: &Rc<Ui>, id: &str) {
                         }
                         Err(e) => {
                             mark_request_error(&ui, &e);
-                            note.set_text(&format!(
-                                "送信結果を確認できませんでした。同じ内容で再試行できます。　{e}"
+                            note.set_text(&tr_format!(
+                                "送信結果を確認できませんでした。同じ内容で再試行できます。　{e}",
+                                "Could not confirm delivery. Retry with the same message. {e}"
                             ));
                             button.set_sensitive(true);
                         }
@@ -1275,11 +1417,20 @@ pub(super) fn ask_worker(ui: &Rc<Ui>, id: &str) {
 
 fn follow_up(title: &str, text: &str, change: bool) -> (&'static str, String) {
     if change {
-        ("続き", format!("「{title}」の続きです。\n{text}"))
+        (
+            tr!("続き", "Follow-up"),
+            tr_format!(
+                "「{title}」の続きです。\n{text}",
+                "Continue “{title}”.\n{text}"
+            ),
+        )
     } else {
         (
-            "追加質問",
-            format!("「{title}」についての追加質問です。変更を加えずに回答してください。\n{text}"),
+            tr!("追加質問", "Question"),
+            tr_format!(
+                "「{title}」についての追加質問です。変更を加えずに回答してください。\n{text}",
+                "Follow-up on “{title}”. Answer without making changes.\n{text}"
+            ),
         )
     }
 }
@@ -1287,7 +1438,7 @@ fn follow_up(title: &str, text: &str, change: bool) -> (&'static str, String) {
 fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
     let p = &ui.daily.detail;
     let w = &s["workflow"];
-    layout::bar(p, PAGES[page], &time(&row["updated_at"]));
+    layout::bar(p, page_names()[page], &time(&row["updated_at"]));
     label(p, field(row, "title"), "title-3");
     if items(&s["tasks"]).iter().any(|t| {
         t["task_id"] == row["task_id"] && t["status"] == "done" && t["worker_id"].is_string()
@@ -1296,7 +1447,7 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
         button(
             ui,
             p,
-            "同じワーカーに続きを頼む",
+            tr!("同じワーカーに続きを頼む", "Continue with this worker"),
             false,
             move |ui| ask_worker(ui, &id),
         );
@@ -1312,7 +1463,11 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
             button(
                 ui,
                 p,
-                &format!("確認待ち　{}", field(&i["payload"], "summary")),
+                &tr_format!(
+                    "確認待ち　{}",
+                    "Waiting: {}",
+                    field(&i["payload"], "summary")
+                ),
                 true,
                 move |ui| {
                     ui.daily.page.set(0);
@@ -1325,7 +1480,13 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
             .iter()
             .find(|r| r["task_id"] == row["task_id"])
         {
-            jump(ui, p, "完了報告をレビューする →", 2, &r["task_id"]);
+            jump(
+                ui,
+                p,
+                tr!("完了報告をレビューする →", "Review report →"),
+                2,
+                &r["task_id"],
+            );
         }
         evidence::work(p, s, row);
         let terminal = super::has_worker_terminal(s, row);
@@ -1338,9 +1499,9 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
             let id = field(row, "task_id").to_owned();
             let name = field(row, "title").to_owned();
             let caption = if terminal {
-                "ワーカー端末を開く"
+                tr!("ワーカー端末を開く", "Open terminal")
             } else {
-                "実行ログを開く"
+                tr!("実行ログを開く", "Open log")
             };
             button(ui, p, caption, false, move |ui| {
                 ui.daily.show_tools();
@@ -1349,30 +1510,32 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
             });
         }
         if row["decision_id"].is_string() {
-            let brief = card::expandable(p, "依頼全文と決定事項");
+            let brief =
+                card::expandable(p, tr!("依頼全文と決定事項", "Full request and decisions"));
             label(&brief, field(row, "brief"), "");
         } else {
-            section(p, "依頼", &row["brief"]);
+            section(p, tr!("依頼", "Request"), &row["brief"]);
         }
         if let Some(summary) = row["result"]["summary"].as_str() {
-            label(p, "結果", "heading");
+            label(p, tr!("結果", "Result"), "heading");
             report::render(p, summary, &row["digest"]);
         }
     } else {
         label(
             p,
             match field(row, "outcome") {
-                "changes" => "要修正として記録済み",
-                "accepted" => "報告を確認済み",
-                _ => "報告は未確認",
+                "changes" => tr!("要修正として記録済み", "Changes requested"),
+                "accepted" => tr!("報告を確認済み", "Report reviewed"),
+                _ => tr!("報告は未確認", "Report not reviewed"),
             },
             "brief-note",
         );
         if let Some(answer) = row["last_answer"]["text"].as_str() {
             label(
                 p,
-                &format!(
+                &tr_format!(
                     "作業中の最終回答　{}",
+                    "Last answer: {}",
                     field(&row["last_answer"], "question")
                 ),
                 "dim-label",
@@ -1380,14 +1543,18 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
             label(p, answer, "heading");
         }
         if let Some(choice) = row["choice"].as_str() {
-            label(p, &format!("選んだ仕様　{choice}"), "brief-head");
+            label(
+                p,
+                &tr_format!("選んだ仕様　{choice}", "Selected option: {choice}"),
+                "brief-head",
+            );
         }
         evidence::review(p, row);
         card::original(p, s, row);
         if row["decision_id"].is_string() {
             let related = evidence::related(s, row);
             if related.len() > 1 {
-                label(p, "同じ判断に基づく作業", "heading");
+                label(p, tr!("同じ判断に基づく作業", "Related tasks"), "heading");
                 for task in related {
                     jump(
                         ui,
@@ -1402,8 +1569,9 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
         if row["diff_checked_at"].is_number() {
             label(
                 p,
-                &format!(
+                &tr_format!(
                     "{} に差分を確認。開くと現在の差分と照合します。",
+                    "Diff checked at {}. Open it to compare with the current diff.",
                     time(&row["diff_checked_at"])
                 ),
                 "dim-label",
@@ -1417,7 +1585,7 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
             button(
                 ui,
                 p,
-                "現在の作業ツリーの差分を開く",
+                tr!("現在の作業ツリーの差分を開く", "View worktree diff"),
                 false,
                 move |ui| {
                     ui.daily.show_tools();
@@ -1426,14 +1594,18 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
             );
         }
         if row["outcome"] == "changes" {
-            let prompt = format!(
+            let prompt = tr_format!(
                 "「{}」を要修正にしました。完了報告と期待結果を比較し、修正方針を提案して。まだ着手しないでください。",
+                "I requested changes to “{}”. Compare the report with the expected result and propose a fix. Do not start work yet.",
                 field(row, "title")
             );
             button(
                 ui,
                 p,
-                "修正方針を Manager に相談（下書き）",
+                tr!(
+                    "修正方針を Manager に相談（下書き）",
+                    "Draft a message about the fix"
+                ),
                 false,
                 move |ui| {
                     draft(ui, &prompt);
@@ -1443,12 +1615,17 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
         if row["outcome"].is_null() {
             label(
                 p,
-                "この完了報告への評価を記録します。再実行やマージは行いません。",
+                tr!(
+                    "この完了報告への評価を記録します。再実行やマージは行いません。",
+                    "Record your assessment. This will neither rerun nor merge the work."
+                ),
                 "dim-label",
             );
             let slot = action_group(p);
-            for (text, outcome) in [("確認済みにする", "accepted"), ("要修正と記録", "changes")]
-            {
+            for (text, outcome) in [
+                (tr!("確認済みにする", "Mark reviewed"), "accepted"),
+                (tr!("要修正と記録", "Request changes"), "changes"),
+            ] {
                 let btn = action_in(
                     ui,
                     &slot(),
@@ -1465,11 +1642,17 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
     }
     if row["archived"] != true {
         let id = field(row, "task_id").to_owned();
-        button(ui, p, "詳細を開く", false, move |ui| {
-            ui.daily.show_tools();
-            ui.notebook.set_current_page(Some(0));
-            select_task(ui, &id);
-        });
+        button(
+            ui,
+            p,
+            tr!("詳細を開く", "Open details"),
+            false,
+            move |ui| {
+                ui.daily.show_tools();
+                ui.notebook.set_current_page(Some(0));
+                select_task(ui, &id);
+            },
+        );
     }
 }
 fn recovery(ui: &Rc<Ui>, row: &Value) {
@@ -1483,7 +1666,10 @@ fn recovery(ui: &Rc<Ui>, row: &Value) {
     if unknown {
         label(
             p,
-            "前回の実行がまだ動いている可能性があります。ログを確かめてから選んでください。",
+            tr!(
+                "前回の実行がまだ動いている可能性があります。ログを確かめてから選んでください。",
+                "The previous run may still be active. Check the log before choosing."
+            ),
             "warning",
         );
     } else if row["status"] != "failed" {
@@ -1491,8 +1677,10 @@ fn recovery(ui: &Rc<Ui>, row: &Value) {
     }
     let slot = action_group(p);
     if unknown {
-        for (text, choice) in [("もう一度実行", "requeue"), ("失敗として終える", "fail")]
-        {
+        for (text, choice) in [
+            (tr!("もう一度実行", "Retry"), "requeue"),
+            (tr!("失敗として終える", "Mark failed"), "fail"),
+        ] {
             action_in(
                 ui,
                 &slot(),
@@ -1506,7 +1694,7 @@ fn recovery(ui: &Rc<Ui>, row: &Value) {
     action_in(
         ui,
         &slot(),
-        "もう一度実行",
+        tr!("もう一度実行", "Retry"),
         "retry_task",
         json!({"task_id":row["task_id"]}),
     );
@@ -1514,7 +1702,7 @@ fn recovery(ui: &Rc<Ui>, row: &Value) {
         action_in(
             ui,
             &slot(),
-            "対応せずに終える",
+            tr!("対応せずに終える", "Dismiss"),
             "mark_task_seen",
             json!({"task_id":row["task_id"],"revision":row["revision"]}),
         );
@@ -1527,7 +1715,7 @@ fn last_output(ui: &Rc<Ui>, attempt: &Value) {
     }
     let block = Panel::new(Vertical, 4);
     block.add_css_class("section");
-    label(&block, "停止直前の出力", "brief-note");
+    label(&block, tr!("停止直前の出力", "Last output"), "brief-note");
     ui.daily.detail.append(&block);
     let weak = block.downgrade();
     let target = Rc::clone(ui);
@@ -1542,13 +1730,16 @@ fn last_output(ui: &Rc<Ui>, attempt: &Value) {
                 Ok(v) => last_lines(field(&v, "log")),
                 Err(e) => {
                     mark_request_error(&target, &e);
-                    format!("ログを取得できませんでした　{e}")
+                    tr_format!(
+                        "ログを取得できませんでした　{e}",
+                        "Could not load the log: {e}"
+                    )
                 }
             };
             label(
                 &block,
                 if text.is_empty() {
-                    "出力はありません。"
+                    tr!("出力はありません。", "No output.")
                 } else {
                     &text
                 },
@@ -1572,7 +1763,10 @@ pub fn diff_review_bar(ui: &Rc<Ui>, bar: &Panel, worker: &str, diff: &Value) {
     if diff["truncated"] == true {
         label(
             bar,
-            "差分を一部省略しているため、確認を記録できません。",
+            tr!(
+                "差分を一部省略しているため、確認を記録できません。",
+                "The diff is incomplete. Review cannot be recorded."
+            ),
             "warning",
         );
         return;
@@ -1587,31 +1781,49 @@ pub fn diff_review_bar(ui: &Rc<Ui>, bar: &Panel, worker: &str, diff: &Value) {
     title.set_hexpand(true);
     bar.append(&title);
     if review["matches"] == true {
-        label(bar, "表示中の差分は確認済み", "heading");
+        label(
+            bar,
+            tr!("表示中の差分は確認済み", "Diff reviewed"),
+            "heading",
+        );
         return;
     }
     if review["prior"] == true {
-        label(bar, "確認後に差分が変わりました", "warning");
+        label(
+            bar,
+            tr!("確認後に差分が変わりました", "Diff changed since review"),
+            "warning",
+        );
     }
     let params = json!({
         "space":review["space"], "task_id":review["task_id"],
         "worker_id":worker, "expected_revision":review["expected_revision"],
         "expected_attempt_id":diff["attempt_id"],"expected_fingerprint":diff["fingerprint"]
     });
-    let check = gtk4::Button::with_label("表示した差分を確認済みにする");
-    compact_action(&check);
-    check.set_tooltip_text(Some(
-        "表示した Git の差分だけを記録します。報告の評価やマージは行いません。",
+    let check = gtk4::Button::with_label(tr!(
+        "表示した差分を確認済みにする",
+        "Mark this diff as reviewed"
     ));
+    compact_action(&check);
+    check.set_tooltip_text(Some(tr!(
+        "表示した Git の差分だけを記録します。報告の評価やマージは行いません。",
+        "Records only the displayed Git diff. The report and merge status stay unchanged."
+    )));
     let weak = Rc::downgrade(ui);
     check.connect_clicked(move |btn| {
         let Some(ui) = weak.upgrade() else { return };
         if params["space"] != ui.state.borrow().snapshot["space"]["space_id"] {
-            set_status(&ui, "元のスペースで差分を開き直してください。");
+            set_status(
+                &ui,
+                tr!(
+                    "元のスペースで差分を開き直してください。",
+                    "Reopen the diff in its original space."
+                ),
+            );
             return;
         }
         btn.set_sensitive(false);
-        btn.set_label("差分を照合中…");
+        btn.set_label(tr!("差分を照合中…", "Comparing diffs…"));
         let btn = btn.clone();
         let target = Rc::clone(&ui);
         call_async(
@@ -1621,10 +1833,10 @@ pub fn diff_review_bar(ui: &Rc<Ui>, bar: &Panel, worker: &str, diff: &Value) {
             MUTATION_TIMEOUT,
             move |result| {
                 match result {
-                    Ok(_) => btn.set_label("表示中の差分は確認済み"),
+                    Ok(_) => btn.set_label(tr!("表示中の差分は確認済み", "Diff reviewed")),
                     Err(e) => {
                         mark_request_error(&target, &e);
-                        btn.set_label("差分を再読み込みしてください");
+                        btn.set_label(tr!("差分を再読み込みしてください", "Reload the diff"));
                         set_status(&target, &e.to_string());
                     }
                 }
@@ -1640,7 +1852,7 @@ fn draft(ui: &Rc<Ui>, text: &str) {
     if ui.chat_entry.text().is_empty() {
         ui.chat_entry.set_text(text);
     } else {
-        set_status(ui, "入力中の下書きを残しました");
+        set_status(ui, tr!("入力中の下書きを残しました", "Draft preserved"));
     }
     ui.chat_entry.grab_focus_without_selecting();
     ui.chat_entry.set_position(0);

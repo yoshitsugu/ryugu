@@ -83,17 +83,31 @@ pub(super) fn next<'a>(rows: &[&'a Value], place: usize) -> Option<&'a Value> {
 
 pub(super) fn reason(s: &Value, r: &Value) -> String {
     if r["kind"] == "permission" {
-        return "実行する操作と対象を確認してください。".into();
+        return tr!(
+            "実行する操作と対象を確認してください。",
+            "Check the action and its target."
+        )
+        .into();
     }
     if waiting(s, r) {
-        return "回答を待つ作業が実行枠を使っています。".into();
+        return tr!(
+            "回答を待つ作業が実行枠を使っています。",
+            "A worker waiting for your answer still occupies a slot."
+        )
+        .into();
     }
     let n = releases(r);
     if n > 0 {
         return if s["paused"] == true {
-            format!("選ぶと{n}件を登録。キューは停止中です。")
+            tr_format!(
+                "選ぶと{n}件を登録。キューは停止中です。",
+                "This queues {n} tasks. The queue is paused."
+            )
         } else {
-            format!("この判断で{n}件をキューに登録できます。")
+            tr_format!(
+                "この判断で{n}件をキューに登録できます。",
+                "This decision can queue {n} tasks."
+            )
         };
     }
     let q = &r["payload"];
@@ -116,35 +130,48 @@ pub(super) fn summary(s: &Value, rows: &[&Value]) -> (String, String) {
         && open > stuck
     {
         let priority = if r["kind"] == "permission" {
-            "権限の確認"
+            tr!("権限の確認", "Review a permission request")
         } else if waiting(s, r) {
-            "回答待ちの作業"
+            tr!("回答待ちの作業", "A worker is waiting for your answer")
         } else {
-            "判断"
+            tr!("判断", "Make a decision")
         };
         return (
             if open == 1 {
-                format!("{priority}が1件あります")
+                tr_format!("{priority}が1件あります", "{priority}")
             } else {
-                format!("要対応{open}件　まずは{priority}")
+                tr_format!(
+                    "要対応{open}件　まずは{priority}",
+                    "Needs you: {open} · {priority}"
+                )
             },
             reason(s, r),
         );
     }
     if stuck > 0 {
         return (
-            format!("{stuck}件の作業に確認が必要です"),
-            "原因を見て、やり直すか終えるかを選んでください。".into(),
+            tr_format!("{stuck}件の作業に確認が必要です", "Tasks to check: {stuck}"),
+            tr!(
+                "原因を見て、やり直すか終えるかを選んでください。",
+                "Check the cause, then retry or dismiss."
+            )
+            .into(),
         );
     }
     if s["workflow_supported"] == true && !s["workflow"].is_object() {
-        return ("確認事項を読み込んでいます…".into(), String::new());
+        return (
+            tr!("確認事項を読み込んでいます…", "Loading items…").into(),
+            String::new(),
+        );
     }
     let pending = s["workflow"]["unchecked"].as_u64().unwrap_or(0);
     if pending > 0 {
         return (
-            format!("次は完了報告の確認　{pending}件"),
-            "回答待ちの質問はありません。".into(),
+            tr_format!(
+                "次は完了報告の確認　{pending}件",
+                "Reports to review: {pending}"
+            ),
+            tr!("回答待ちの質問はありません。", "No questions waiting.").into(),
         );
     }
     let deferred = rows.iter().filter(|r| r["remind_at"].is_number()).count();
@@ -153,27 +180,34 @@ pub(super) fn summary(s: &Value, rows: &[&Value]) -> (String, String) {
         && r["remind_at"].is_null()
     {
         return (
-            format!("次は手作業の TODO　{}件", rows.len() - deferred),
-            "新しい回答依頼はありません。".into(),
+            tr_format!(
+                "次は手作業の TODO　{}件",
+                "Personal TODOs: {}",
+                rows.len() - deferred
+            ),
+            tr!("新しい回答依頼はありません。", "No new requests.").into(),
         );
     }
     if deferred > 0 {
         return (
-            format!("{deferred}件を保留中"),
-            "期限が来ると一覧の上に戻ります。".into(),
+            tr_format!("{deferred}件を保留中", "Deferred: {deferred}"),
+            tr!("期限が来ると一覧の上に戻ります。", "Items return when due.").into(),
         );
     }
     if s["paused"] == true {
         return (
-            "キューは停止中です".into(),
-            "新しい回答依頼はありません。".into(),
+            tr!("キューは停止中です", "Queue paused").into(),
+            tr!("新しい回答依頼はありません。", "No new requests.").into(),
         );
     }
     let active = tasks.iter().filter(|t| t["status"] == "active").count();
     let queued = tasks.iter().filter(|t| t["status"] == "queued").count();
     (
-        "今すぐの回答は不要です".into(),
-        format!("実行中 {active}件　順番待ち {queued}件"),
+        tr!("今すぐの回答は不要です", "No action needed").into(),
+        tr_format!(
+            "実行中 {active}件　順番待ち {queued}件",
+            "Running: {active} · Queued: {queued}"
+        ),
     )
 }
 

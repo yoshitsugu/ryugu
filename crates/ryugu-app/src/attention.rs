@@ -209,8 +209,8 @@ pub fn format_wait(secs: i64) -> String {
     match minutes {
         0 => "<1m".to_owned(),
         1..=59 => format!("{minutes}m"),
-        60..=1439 => format!("{}h {}m", minutes / 60, minutes % 60),
-        _ => format!("{}d {}h", minutes / 1440, minutes % 1440 / 60),
+        60..=1439 => tr_format!("{}時間{}分", "{}h {}m", minutes / 60, minutes % 60),
+        _ => tr_format!("{}日{}時間", "{}d {}h", minutes / 1440, minutes % 1440 / 60),
     }
 }
 
@@ -409,8 +409,10 @@ impl Watch {
             }
             let prefix = space_prefix(snap, item.space_id.as_deref());
             let title = match item.kind.as_str() {
-                "permission" => format!("{prefix}Permission: {}", item.owner),
-                _ => format!("{prefix}Question: {}", item.owner),
+                "permission" => {
+                    tr_format!("{prefix}権限確認　{}", "{prefix}Permission: {}", item.owner)
+                }
+                _ => tr_format!("{prefix}質問　{}", "{prefix}Question: {}", item.owner),
             };
             notices.push(Notice::Request {
                 space_id: item.space_id,
@@ -437,13 +439,16 @@ impl Watch {
                 "failed" => notices.push(Notice::Attention {
                     space_id: task.space_id,
                     task_id: task.task_id,
-                    title: format!("{prefix}Failed: {label}"),
+                    title: tr_format!("{prefix}失敗　{label}", "{prefix}Failed: {label}"),
                     body: task.summary,
                 }),
                 "needs_attention" => notices.push(Notice::Attention {
                     space_id: task.space_id,
                     task_id: task.task_id,
-                    title: format!("{prefix}Needs attention: {label}"),
+                    title: tr_format!(
+                        "{prefix}要確認　{label}",
+                        "{prefix}Needs attention: {label}"
+                    ),
                     body: task.summary,
                 }),
                 _ => {}
@@ -459,12 +464,12 @@ impl Watch {
 
 /// Title and body of the one notification that lists finished tasks.
 pub fn finished_text(labels: &[String]) -> (String, String) {
-    let title = format!("{} finished", labels.len());
+    let title = tr_format!("{} 完了", "{} finished", labels.len());
     let body = match labels {
         [] => String::new(),
         [one] => one.clone(),
         [a, b] => format!("{a}, {b}"),
-        [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
+        [a, b, rest @ ..] => tr_format!("{a}、{b}、ほか{}件", "{a}, {b} and {} more", rest.len()),
     };
     (title, body)
 }
@@ -510,6 +515,7 @@ mod tests {
 
     #[test]
     fn formats_waiting_time() {
+        crate::Language::English.activate();
         assert_eq!(format_wait(-5), "<1m");
         assert_eq!(format_wait(59), "<1m");
         assert_eq!(format_wait(60), "1m");
@@ -611,6 +617,7 @@ mod tests {
 
     #[test]
     fn reports_new_requests_failures_and_finishes() {
+        crate::Language::English.activate();
         let mut watch = Watch::default();
         watch.update(&snap(
             &json!([{"request_id": "r1", "task_id": "t1", "kind": "permission",
@@ -717,6 +724,7 @@ mod tests {
 
     #[test]
     fn watches_every_space_and_names_it() {
+        crate::Language::English.activate();
         let mut watch = Watch::default();
         watch.update(&spaces_snap(&json!({"requests": [], "tasks": []})));
         let next = spaces_snap(&json!({
@@ -768,6 +776,7 @@ mod tests {
 
     #[test]
     fn a_muted_space_keeps_only_what_needs_you() {
+        crate::Language::English.activate();
         assert_eq!(
             rail_mark(&json!({"needs_you": 0, "unseen": 1, "unread": true, "muted": true})),
             RailMark::None
@@ -818,6 +827,7 @@ mod tests {
 
     #[test]
     fn finished_text_lists_two_names_then_a_count() {
+        crate::Language::English.activate();
         let names = |n: usize| (1..=n).map(|i| format!("w{i}")).collect::<Vec<_>>();
         assert_eq!(finished_text(&names(1)), ("1 finished".into(), "w1".into()));
         assert_eq!(finished_text(&names(2)).1, "w1, w2");

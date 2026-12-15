@@ -5,6 +5,9 @@
 //! only when it changed. Permission answers require an explicit
 //! button click (no keyboard shortcut, no voice) by design.
 
+#[macro_use]
+mod language;
+use language::Language;
 mod attention;
 mod daily;
 mod provider;
@@ -44,12 +47,12 @@ enum ConnectionState {
 }
 
 impl ConnectionState {
-    const fn label(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
-            Self::Connecting => "◌ Connecting",
-            Self::Connected => "● Connected",
-            Self::Stale => "◐ Stale",
-            Self::Disconnected => "○ Disconnected",
+            Self::Connecting => tr!("◌ 接続中", "◌ Connecting"),
+            Self::Connected => tr!("● 接続済み", "● Connected"),
+            Self::Stale => tr!("◐ 更新遅延", "◐ Stale"),
+            Self::Disconnected => tr!("○ 未接続", "○ Disconnected"),
         }
     }
 }
@@ -453,6 +456,7 @@ const MAX_LINE_HEIGHT: f64 = 2.0;
 
 #[derive(Clone)]
 struct AppSettings {
+    language: Language,
     theme: Theme,
     font_family: String,
     font_size: u32,
@@ -467,6 +471,7 @@ struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            language: Language::default(),
             theme: Theme::System,
             font_family: "monospace".into(),
             font_size: 13,
@@ -488,6 +493,7 @@ fn load_settings() -> AppSettings {
     if let Ok(body) = std::fs::read_to_string(settings_path())
         && let Ok(v) = serde_json::from_str::<Value>(&body)
     {
+        st.language = Language::parse(v["language"].as_str());
         st.theme = Theme::parse(v["theme"].as_str());
         if let Some(f) = v["font_family"].as_str() {
             st.font_family = f.to_string();
@@ -522,6 +528,7 @@ fn save_settings(st: &AppSettings) {
     let _ = std::fs::write(
         path,
         json!({
+            "language": st.language.key(),
             "theme": st.theme.key(),
             "font_family": st.font_family,
             "font_size": st.font_size,
@@ -595,6 +602,7 @@ fn apply_css(st: &AppSettings) {
 fn load_css() {
     let provider = gtk4::CssProvider::new();
     let st = load_settings();
+    st.language.activate();
     st.theme.apply();
     SETTINGS.with(|s| *s.borrow_mut() = Some(st.clone()));
     CSS_PROVIDER.with(|p| *p.borrow_mut() = Some(provider.clone()));
@@ -663,7 +671,15 @@ fn initial_profile() -> (ConnectionProfile, Option<String>) {
             "--local" => requested = Some("local".to_owned()),
             "--profile" => match args.next() {
                 Some(name) => requested = Some(name),
-                None => parse_error = Some("--profile requires a profile name".to_owned()),
+                None => {
+                    parse_error = Some(
+                        tr!(
+                            "--profile にプロファイル名が必要です",
+                            "--profile requires a profile name"
+                        )
+                        .to_owned(),
+                    );
+                }
             },
             _ => {
                 if let Some(name) = arg.strip_prefix("--profile=") {
@@ -681,7 +697,8 @@ fn initial_profile() -> (ConnectionProfile, Option<String>) {
             Ok(profile) => (profile, None),
             Err(error) => (
                 ConnectionProfile::local(),
-                Some(format!(
+                Some(tr_format!(
+                    "プロファイル {name:?} を読み込めません。接続先を選択してください。{error}",
                     "Could not load profile {name:?}: {error}. Choose a profile to connect."
                 )),
             ),
@@ -700,17 +717,19 @@ fn render_connection(ui: &Ui) {
     let state = *ui.connection_state.borrow();
     let updated = ui.last_success_clock.borrow().clone();
     let suffix = match (state, updated.as_deref()) {
-        (ConnectionState::Connected, Some(time)) => format!(" · updated {time}"),
+        (ConnectionState::Connected, Some(time)) => {
+            tr_format!(" · {time} 更新", " · updated {time}")
+        }
         (ConnectionState::Stale | ConnectionState::Disconnected, Some(time)) => {
-            format!(" · last updated {time}")
+            tr_format!(" · 最終更新 {time}", " · last updated {time}")
         }
         _ => String::new(),
     };
     ui.connection_label
         .set_label(&format!("{} {}{suffix}", profile.label(), state.label()));
     let tooltip = ui.last_error.borrow().clone().map_or_else(
-        || "Connection profile".to_owned(),
-        |error| format!("Connection profile\n{error}"),
+        || tr!("接続プロファイル", "Connection profile").to_owned(),
+        |error| tr_format!("接続プロファイル\n{error}", "Connection profile\n{error}"),
     );
     ui.connection_label.set_tooltip_text(Some(&tooltip));
     let show_actions = state == ConnectionState::Disconnected;
@@ -802,7 +821,13 @@ fn call_async(
     callback: impl FnOnce(Result<Value, ClientError>) + 'static,
 ) {
     if is_mutation(method) && !can_mutate(ui) {
-        set_status(ui, "Disconnected or stale; reconnect before making changes");
+        set_status(
+            ui,
+            tr!(
+                "変更するには再接続してください",
+                "Disconnected or stale; reconnect before making changes"
+            ),
+        );
         callback(Err(ClientError::Disconnected));
         return;
     }
@@ -842,7 +867,7 @@ fn poll_client(ui: &Rc<Ui>) {
         set_connection_state(
             ui,
             ConnectionState::Stale,
-            Some("snapshot is stale".to_owned()),
+            Some(tr!("データが更新されていません", "snapshot is stale").to_owned()),
         );
     } else {
         render_connection(ui);
@@ -904,11 +929,11 @@ fn clear_connection_view(ui: &Rc<Ui>) {
     update_attention_titles(ui, 0);
     ui.usage_strip.set_visible(false);
     ui.usage.replace(usage::Usage::default());
-    ui.inbox_title.set_text("INBOX");
+    ui.inbox_title.set_text(tr!("受信箱", "INBOX"));
     ui.todo_done.set_visible(false);
     ui.answer_row.set_visible(true);
     ui.wq_notebook
-        .set_tab_label_text(&ui.workers_page, "WORKERS");
+        .set_tab_label_text(&ui.workers_page, tr!("ワーカー", "WORKERS"));
     show_manager_busy(ui, false);
     ui.chat_position.set(spaces::ChatAt::Bottom);
     clear_list(&ui.chat_list);
@@ -916,9 +941,11 @@ fn clear_connection_view(ui: &Rc<Ui>) {
     clear_list(&ui.schedules_list);
     clear_list(&ui.task_list);
     clear_list(&ui.queue_list);
-    ui.detail.set_text("Select an item");
+    ui.detail
+        .set_text(tr!("項目を選択してください", "Select an item"));
     ui.chat_entry.set_text("");
-    ui.chat_entry.set_placeholder_text(Some("Ask manager…"));
+    ui.chat_entry
+        .set_placeholder_text(Some(tr!("Manager に相談…", "Ask manager…")));
     ui.placement_dropdown
         .set_model(Some(&gtk4::StringList::new(&["⌂ local"])));
     ui.placement_dropdown.set_selected(0);
@@ -972,7 +999,7 @@ fn show_connection_popover(ui: &Rc<Ui>, anchor: &gtk4::Button) {
         });
     }
     content.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
-    let reconnect = gtk4::Button::with_label("↻ Reconnect");
+    let reconnect = gtk4::Button::with_label(tr!("↻ 再接続", "↻ Reconnect"));
     reconnect.add_css_class("menu-item");
     reconnect.set_height_request(28);
     content.append(&reconnect);
@@ -1048,14 +1075,20 @@ fn build_ui(app: &adw::Application) {
     header.set_title_widget(Some(&header_title));
     header.add_css_class("flat");
     let menu = gio::Menu::new();
-    menu.append(Some("TODOを追加…"), Some("win.new-todo"));
-    menu.append(Some("設定…"), Some("win.preferences"));
+    crate::language::bind(&menu, |menu| {
+        menu.remove_all();
+
+        menu.append(Some(tr!("TODOを追加…", "Add TODO…")), Some("win.new-todo"));
+        menu.append(Some(tr!("設定…", "Settings…")), Some("win.preferences"));
+    });
     let settings_btn = gtk4::MenuButton::builder()
         .icon_name("open-menu-symbolic")
-        .tooltip_text("メニュー")
         .menu_model(&menu)
         .build();
     header.pack_end(&settings_btn);
+    crate::language::bind(&settings_btn, |b| {
+        b.set_tooltip_text(Some(tr!("メニュー", "Menu")));
+    });
 
     // Reception chat pane
     let chat_list = gtk4::ListBox::new();
@@ -1078,11 +1111,15 @@ fn build_ui(app: &adw::Application) {
         position.set(spaces::ChatAt::read(adj));
     });
     let chat_entry = gtk4::Entry::new();
-    chat_entry.set_placeholder_text(Some("Ask manager…"));
+    crate::language::bind(&chat_entry, |w| {
+        w.set_placeholder_text(Some(tr!("Manager に相談…", "Ask manager…")));
+    });
     chat_entry.set_hexpand(true);
     let placement_dropdown = gtk4::DropDown::from_strings(&["⌂ local"]);
     placement_dropdown.set_width_request(112);
-    placement_dropdown.set_tooltip_text(Some("New worker placement"));
+    crate::language::bind(&placement_dropdown, |w| {
+        w.set_tooltip_text(Some(tr!("新しいワーカーの実行先", "New worker placement")));
+    });
     let chat_send = gtk4::Button::with_label("➤");
     chat_send.add_css_class("suggested-action");
     chat_send.set_width_request(28);
@@ -1097,7 +1134,7 @@ fn build_ui(app: &adw::Application) {
     // An explicit label: the one a button makes from set_label() does not
     // keep its ellipsis, and a long space name would widen the column.
     // The arrow sits apart so that the ellipsis never hides it.
-    let chat_title_label = gtk4::Label::new(Some("MANAGER"));
+    let chat_title_label = gtk4::Label::new(Some(tr!("Manager", "MANAGER")));
     chat_title_label.set_width_chars(10);
     chat_title_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     let chat_title_arrow = gtk4::Label::new(Some("▾"));
@@ -1153,7 +1190,7 @@ fn build_ui(app: &adw::Application) {
     let task_list = gtk4::ListBox::new();
     task_list.set_selection_mode(gtk4::SelectionMode::Single);
 
-    let detail = gtk4::Label::new(Some("Select an item"));
+    let detail = gtk4::Label::new(Some(tr!("項目を選択してください", "Select an item")));
     detail.set_wrap(true);
     detail.set_xalign(0.0);
     detail.set_yalign(0.0);
@@ -1164,19 +1201,24 @@ fn build_ui(app: &adw::Application) {
     detail.set_margin_end(8);
     detail.set_margin_top(8);
 
-    let allow_btn = gtk4::Button::with_label("✓ Allow");
+    let allow_btn = gtk4::Button::new();
+    crate::language::bind(&allow_btn, |b| b.set_label(tr!("✓ 許可", "✓ Allow")));
     allow_btn.set_height_request(28);
     allow_btn.set_width_request(96);
     allow_btn.set_sensitive(false);
-    let deny_btn = gtk4::Button::with_label("✕ Deny");
+    let deny_btn = gtk4::Button::new();
+    crate::language::bind(&deny_btn, |b| b.set_label(tr!("✕ 拒否", "✕ Deny")));
     deny_btn.set_height_request(28);
     deny_btn.set_width_request(96);
     deny_btn.set_sensitive(false);
     let answer_entry = gtk4::Entry::new();
-    answer_entry.set_placeholder_text(Some("Answer…"));
+    crate::language::bind(&answer_entry, |w| {
+        w.set_placeholder_text(Some(tr!("回答…", "Answer…")));
+    });
     answer_entry.set_hexpand(true);
     answer_entry.set_height_request(28);
-    let send_btn = gtk4::Button::with_label("➤ Send");
+    let send_btn = gtk4::Button::new();
+    crate::language::bind(&send_btn, |b| b.set_label(tr!("➤ 送信", "➤ Send")));
     send_btn.set_height_request(28);
     send_btn.set_width_request(80);
 
@@ -1192,40 +1234,68 @@ fn build_ui(app: &adw::Application) {
     detail_scroll.set_child(Some(&detail));
     detail_box.append(&detail_scroll);
     detail_box.append(&answer_row);
-    let todo_done = gtk4::Button::with_label("✓ Mark done");
+    let todo_done = gtk4::Button::new();
+    crate::language::bind(&todo_done, |b| {
+        b.set_label(tr!("✓ 完了にする", "✓ Mark done"));
+    });
     todo_done.add_css_class("suggested-action");
     todo_done.set_halign(gtk4::Align::Start);
     todo_done.set_visible(false);
     detail_box.append(&todo_done);
     let notebook = gtk4::Notebook::new();
     notebook.set_vexpand(true);
-    notebook.append_page(&detail_box, Some(&gtk4::Label::new(Some("詳細"))));
+    notebook.append_page(&detail_box, Some(&crate::language::tab("詳細", "Details")));
     let add_tab_btn = gtk4::Button::with_label("＋");
     add_tab_btn.add_css_class("inline-action");
     add_tab_btn.set_height_request(28);
     add_tab_btn.set_width_request(28);
-    add_tab_btn.set_tooltip_text(Some("選択した作業の端末または実行ログを開く"));
+    crate::language::bind(&add_tab_btn, |w| {
+        w.set_tooltip_text(Some(tr!(
+            "選択した作業の端末または実行ログを開く",
+            "Open the terminal or log for this task"
+        )));
+    });
     let diff_btn = gtk4::Button::with_label("±");
     diff_btn.add_css_class("inline-action");
     diff_btn.set_height_request(28);
     diff_btn.set_width_request(28);
-    diff_btn.set_tooltip_text(Some("Add diff tab for selected worker"));
+    crate::language::bind(&diff_btn, |w| {
+        w.set_tooltip_text(Some(tr!(
+            "選択中のワーカーの差分を開く",
+            "Add diff tab for selected worker"
+        )));
+    });
     let sidecar_btn = gtk4::Button::with_label("▦");
     sidecar_btn.add_css_class("inline-action");
     sidecar_btn.set_height_request(28);
     sidecar_btn.set_width_request(28);
-    sidecar_btn.set_tooltip_text(Some("Sidecar blocks in selected worker session"));
+    crate::language::bind(&sidecar_btn, |w| {
+        w.set_tooltip_text(Some(tr!(
+            "選択中のワーカーのサイドカー",
+            "Sidecar blocks in selected worker session"
+        )));
+    });
     let tab_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     let adopt_btn = gtk4::Button::with_label("⇲");
     adopt_btn.add_css_class("inline-action");
     adopt_btn.set_height_request(28);
     adopt_btn.set_width_request(28);
-    adopt_btn.set_tooltip_text(Some("Adopt an existing Rex session"));
+    crate::language::bind(&adopt_btn, |w| {
+        w.set_tooltip_text(Some(tr!(
+            "既存の Rex セッションを取り込む",
+            "Adopt an existing Rex session"
+        )));
+    });
     let handoff_btn = gtk4::Button::from_icon_name("phone-symbolic");
     handoff_btn.add_css_class("inline-action");
     handoff_btn.set_height_request(28);
     handoff_btn.set_width_request(28);
-    handoff_btn.set_tooltip_text(Some("Continue selected worker on another device"));
+    crate::language::bind(&handoff_btn, |w| {
+        w.set_tooltip_text(Some(tr!(
+            "選択中のワーカーの作業を別の端末で続ける",
+            "Continue selected worker on another device"
+        )));
+    });
     tab_actions.append(&diff_btn);
     tab_actions.append(&handoff_btn);
     tab_actions.append(&adopt_btn);
@@ -1242,7 +1312,10 @@ fn build_ui(app: &adw::Application) {
     detail_pane.add_css_class("pane-detail");
 
     // Additional management lists share the workspace index column.
-    let show_all_workers = gtk4::CheckButton::with_label("終了したワーカーも表示");
+    let show_all_workers = gtk4::CheckButton::new();
+    crate::language::bind(&show_all_workers, |b| {
+        b.set_label(Some(tr!("終了したワーカーも表示", "Show finished workers")));
+    });
     let (operations_pane, wq_notebook, workers_page, archive_check) = {
         let b = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         let scroll = gtk4::ScrolledWindow::new();
@@ -1256,12 +1329,18 @@ fn build_ui(app: &adw::Application) {
         let workers_page = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         workers_page.append(&scroll);
         workers_page.append(&show_all_workers);
-        wq_notebook.append_page(&workers_page, Some(&gtk4::Label::new(Some("ワーカー"))));
+        wq_notebook.append_page(
+            &workers_page,
+            Some(&crate::language::tab("ワーカー", "Workers")),
+        );
         let queue_page = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        let archive_check = gtk4::CheckButton::with_label("アーカイブを表示");
+        let archive_check = gtk4::CheckButton::new();
+        crate::language::bind(&archive_check, |b| {
+            b.set_label(Some(tr!("アーカイブを表示", "Show archived")));
+        });
         queue_page.append(&archive_check);
         queue_page.append(&queue_scroll);
-        wq_notebook.append_page(&queue_page, Some(&gtk4::Label::new(Some("キュー"))));
+        wq_notebook.append_page(&queue_page, Some(&crate::language::tab("キュー", "Queue")));
         b.append(&wq_notebook);
         b.set_margin_start(8);
         b.set_margin_end(8);
@@ -1273,33 +1352,53 @@ fn build_ui(app: &adw::Application) {
 
     let todo_add = gtk4::Button::with_label("+ TODO");
     todo_add.add_css_class("inline-action");
-    todo_add.set_tooltip_text(Some("Add a TODO without starting a worker"));
-    let (inbox_pane, inbox_title) = pane("INBOX", &inbox_list, Some(&todo_add));
-    let (schedules_pane, _) = pane("定期実行", &schedules_list, None);
+    crate::language::bind(&todo_add, |w| {
+        w.set_tooltip_text(Some(tr!(
+            "ワーカーを起動せずに TODO を追加",
+            "Add a TODO without starting a worker"
+        )));
+    });
+    let (inbox_pane, inbox_title) = pane(tr!("受信箱", "INBOX"), &inbox_list, Some(&todo_add));
+    let (schedules_pane, schedules_title) = pane("", &schedules_list, None);
+    crate::language::bind(&schedules_title, |l| {
+        l.set_text(tr!("定期実行", "Schedules"));
+    });
     schedules_pane.set_visible(false);
     wq_notebook.set_scrollable(true);
-    wq_notebook.append_page(&inbox_pane, Some(&gtk4::Label::new(Some("受信箱"))));
-    wq_notebook.append_page(&schedules_pane, Some(&gtk4::Label::new(Some("定期実行"))));
+    wq_notebook.append_page(&inbox_pane, Some(&crate::language::tab("受信箱", "Inbox")));
+    wq_notebook.append_page(
+        &schedules_pane,
+        Some(&crate::language::tab("定期実行", "Schedules")),
+    );
     operations_pane.set_width_request(315);
     notebook.set_scrollable(true);
 
     // Connection state shares the existing one-line status bar; it must not
     // add a banner or change the main panes' height when state changes.
-    let connection_label = gtk4::Button::with_label("⌂ Local ◌ Connecting");
+    let connection_label = gtk4::Button::new();
+    crate::language::bind(&connection_label, |b| {
+        b.set_label(tr!("⌂ ローカル ◌ 接続中", "⌂ Local ◌ Connecting"));
+    });
     connection_label.add_css_class("connection-status");
     connection_label.set_height_request(24);
-    connection_label.set_tooltip_text(Some("Connection profile"));
+    crate::language::bind(&connection_label, |w| {
+        w.set_tooltip_text(Some(tr!("接続プロファイル", "Connection profile")));
+    });
     let status = gtk4::Label::new(Some(""));
     status.set_selectable(true);
     status.set_halign(gtk4::Align::Start);
     status.set_hexpand(true);
     status.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     status.add_css_class("status-bar");
-    let reconnect_btn = gtk4::Button::with_label("↻ Reconnect");
+    let reconnect_btn = gtk4::Button::new();
+    crate::language::bind(&reconnect_btn, |b| {
+        b.set_label(tr!("↻ 再接続", "↻ Reconnect"));
+    });
     reconnect_btn.add_css_class("status-action");
     reconnect_btn.set_height_request(24);
     reconnect_btn.set_visible(false);
-    let local_btn = gtk4::Button::with_label("⌂ Local");
+    let local_btn = gtk4::Button::new();
+    crate::language::bind(&local_btn, |b| b.set_label(tr!("⌂ ローカル", "⌂ Local")));
     local_btn.add_css_class("status-action");
     local_btn.set_height_request(24);
     local_btn.set_visible(false);
@@ -1574,7 +1673,7 @@ fn build_ui(app: &adw::Application) {
         ui.send_btn.connect_clicked(move |_| {
             let text = ui2.answer_entry.text().to_string();
             if text.trim().is_empty() {
-                set_status(&ui2, "Answer is empty");
+                set_status(&ui2, tr!("回答を入力してください", "Answer is empty"));
                 return;
             }
             answer_selected(&ui2, &json!({"text": text}));
@@ -1598,7 +1697,10 @@ fn build_ui(app: &adw::Application) {
             };
             match worker_id {
                 Some(id) => add_diff_tab(&ui2, &id, name.as_deref().unwrap_or("worker")),
-                None => set_status(&ui2, "Select a worker first"),
+                None => set_status(
+                    &ui2,
+                    tr!("ワーカーを選択してください", "Select a worker first"),
+                ),
             }
         });
     }
@@ -1620,7 +1722,7 @@ fn build_ui(app: &adw::Application) {
             };
             match task_id {
                 Some(id) => add_terminal_tab(&ui2, &id, title.as_deref().unwrap_or("worker")),
-                None => set_status(&ui2, "Select a task first"),
+                None => set_status(&ui2, tr!("作業を選択してください", "Select a task first")),
             }
         });
     }
@@ -1655,22 +1757,16 @@ fn build_ui(app: &adw::Application) {
     {
         let ui2 = Rc::clone(&ui);
         placement_dropdown.connect_selected_notify(move |dropdown| {
-            let host = {
+            {
                 let mut state = ui2.state.borrow_mut();
                 let host = state
                     .placement_hosts
                     .get(dropdown.selected() as usize)
                     .cloned()
                     .unwrap_or_else(|| "local".into());
-                state.placement_host.clone_from(&host);
-                host
-            };
-            if host == "local" {
-                ui2.chat_entry.set_placeholder_text(Some("Ask manager…"));
-            } else {
-                ui2.chat_entry
-                    .set_placeholder_text(Some(&format!("Ask manager (new workers on {host})…")));
+                state.placement_host = host;
             }
+            update_chat_placeholder(&ui2);
         });
     }
     {
@@ -1694,7 +1790,7 @@ fn build_ui(app: &adw::Application) {
             // space; it then belongs to the space the text was typed in.
             let sent_in = ui2.state.borrow().space.clone();
             ui2.chat_sending.set(true);
-            ui2.chat_activity_label.set_text("送信中");
+            ui2.chat_activity_label.set_text(tr!("送信中", "Sending"));
             ui2.chat_activity.set_visible(true);
             call_async(
                 &ui2,
@@ -1732,7 +1828,10 @@ fn build_ui(app: &adw::Application) {
                         if error.is_transport() {
                             set_status(
                                 &ui3,
-                                "Manager send result unknown; retry will reuse the same operation",
+                                tr!(
+                                    "送信結果が不明です。再試行時は同じ操作として送信します",
+                                    "Manager send result unknown; retry will reuse the same operation"
+                                ),
                             );
                         } else {
                             if error.code() == Some("operation_conflict")
@@ -1808,9 +1907,9 @@ fn show_todo_entry(ui: &Rc<Ui>, anchor: &gtk4::Button) {
     let (popover, content) = spaces::popover_box(anchor);
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let entry = gtk4::Entry::new();
-    entry.set_placeholder_text(Some("自分でやること…"));
+    entry.set_placeholder_text(Some(tr!("自分でやること…", "Personal task…")));
     entry.set_hexpand(true);
-    let add = gtk4::Button::with_label("追加");
+    let add = gtk4::Button::with_label(tr!("追加", "Add"));
     add.add_css_class("suggested-action");
     add.set_sensitive(false);
     row.append(&entry);
@@ -1861,7 +1960,13 @@ fn show_todo_entry(ui: &Rc<Ui>, anchor: &gtk4::Button) {
                     button.set_sensitive(true);
                     entry.set_sensitive(true);
                     entry.grab_focus();
-                    set_status(&ui2, &format!("Could not add TODO: {e}"));
+                    set_status(
+                        &ui2,
+                        &tr_format!(
+                            "TODO を追加できませんでした。{e}",
+                            "Could not add TODO: {e}"
+                        ),
+                    );
                 }
             },
         );
@@ -1874,7 +1979,10 @@ fn answer_selected(ui: &Rc<Ui>, answer: &Value) {
     let (request_id, revision) = {
         let st = ui.state.borrow();
         let Some(req) = st.selected_request.clone() else {
-            set_status(ui, "No inbox item selected");
+            set_status(
+                ui,
+                tr!("受信箱の項目を選択してください", "No inbox item selected"),
+            );
             return;
         };
         let revision = st.snapshot["inbox"]
@@ -1903,10 +2011,19 @@ fn answer_selected(ui: &Rc<Ui>, answer: &Value) {
             Err(error) => {
                 mark_request_error(&ui2, &error);
                 if error.is_transport() {
-                    set_status(&ui2, "Answer result unknown; refreshing before any retry");
+                    set_status(
+                        &ui2,
+                        tr!(
+                            "回答の送信結果が不明です。再試行の前に更新します",
+                            "Answer result unknown; refreshing before any retry"
+                        ),
+                    );
                     force_refresh(&ui2);
                 } else {
-                    set_status(&ui2, &format!("Could not answer: {error}"));
+                    set_status(
+                        &ui2,
+                        &tr_format!("回答できませんでした。{error}", "Could not answer: {error}"),
+                    );
                 }
             }
         },
@@ -2029,17 +2146,18 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
         spaces::show_space(&ui2, &snap);
         let unseen = attention::unseen_count(&snap);
         let queue = if unseen == 0 {
-            "キュー".to_string()
+            tr!("キュー", "Queue").to_string()
         } else {
-            format!("キュー · 未読{unseen}")
+            tr_format!("キュー · 未読{unseen}", "Queue · {unseen} unread")
         };
         if let Some(page) = ui2.wq_notebook.nth_page(Some(1)) {
             ui2.wq_notebook.set_tab_label_text(&page, &queue);
         }
         ui2.wq_notebook.set_tab_label_text(
             &ui2.workers_page,
-            &format!(
+            &tr_format!(
                 "ワーカー ({}/{})",
+                "Workers ({}/{})",
                 snap["reserved_slots"].as_i64().unwrap_or(0),
                 snap["worker_limit"].as_i64().unwrap_or(0)
             ),
@@ -2048,17 +2166,20 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
         // count the one shown.
         let needs_you = attention::needs_you_total(&snap);
         let mut needs_you_text = if needs_you > 0 {
-            format!(" · {needs_you} need you")
+            tr_format!(" · 要対応{needs_you}件", " · Needs you: {needs_you}")
         } else {
             String::new()
         };
         let elsewhere = attention::needs_you_elsewhere(&snap);
         if elsewhere > 0 && !ui2.rail.is_visible() {
-            let _ = write!(needs_you_text, " ({elsewhere} in other spaces)");
+            needs_you_text.push_str(&tr_format!(
+                "（他のスペースに{elsewhere}件）",
+                " ({elsewhere} in other spaces)"
+            ));
         }
         let unseen_total = attention::unseen_total(&snap);
         let unseen_total_text = if unseen_total > 0 {
-            format!(" · {unseen_total} unseen")
+            tr_format!(" · 未読{unseen_total}件", " · {unseen_total} unseen")
         } else {
             String::new()
         };
@@ -2078,20 +2199,25 @@ fn refresh(ui: &Rc<Ui>, _limit_spin: Option<&gtk4::SpinButton>) {
         mark_selected_seen(&ui2);
         let unknown = snap["unknown_attempts"].as_u64().unwrap_or(0);
         let busy = if snap["reception_busy"] == true {
-            " · manager thinking…"
+            tr!(" · Manager が応答中…", " · manager thinking…")
         } else {
             ""
         };
         let unknown_text = if unknown > 0 {
-            format!(" · ⚠ {unknown} unknown attempt(s), dispatch paused")
+            tr_format!(
+                " · ⚠ 状態不明{unknown}件、割り当て停止中",
+                " · ⚠ {unknown} unknown attempt(s), dispatch paused"
+            )
         } else {
             String::new()
         };
         set_status(
             &ui2,
-            &format!(
+            &tr_format!(
+                "実行枠 {}/{}{busy}{unknown_text}{needs_you_text}{unseen_total_text}",
                 "workers {}/{} reserved{busy}{unknown_text}{needs_you_text}{unseen_total_text}",
-                snap["reserved_slots"], snap["worker_limit"]
+                snap["reserved_slots"],
+                snap["worker_limit"]
             ),
         );
     });
@@ -2116,18 +2242,18 @@ struct StatusMark {
 impl StatusMark {
     fn task(status: &str, agent: &str) -> Self {
         let (name, style) = match (status, agent) {
-            ("done", _) => ("done", "done"),
-            ("failed", _) => ("failed", "failed"),
-            ("cancelled", _) => ("cancelled", "held"),
-            ("held", _) => ("held", "held"),
-            ("needs_attention", _) => ("needs attention", "waiting"),
-            ("cancelling", _) => ("cancelling", "waiting"),
-            ("active", "waiting_permission") => ("permission", "waiting"),
-            ("active", "waiting_question") => ("question", "waiting"),
-            ("active", "idle") => ("idle", "pending"),
-            ("active", _) => ("running", "working"),
-            ("queued", _) => ("queued", "pending"),
-            _ => ("unknown", "pending"),
+            ("done", _) => (tr!("完了", "done"), "done"),
+            ("failed", _) => (tr!("失敗", "failed"), "failed"),
+            ("cancelled", _) => (tr!("中止", "cancelled"), "held"),
+            ("held", _) => (tr!("保留中", "held"), "held"),
+            ("needs_attention", _) => (tr!("要確認", "needs attention"), "waiting"),
+            ("cancelling", _) => (tr!("中止中", "cancelling"), "waiting"),
+            ("active", "waiting_permission") => (tr!("権限確認", "permission"), "waiting"),
+            ("active", "waiting_question") => (tr!("質問", "question"), "waiting"),
+            ("active", "idle") => (tr!("待機", "idle"), "pending"),
+            ("active", _) => (tr!("実行中", "running"), "working"),
+            ("queued", _) => (tr!("順番待ち", "queued"), "pending"),
+            _ => (tr!("不明", "unknown"), "pending"),
         };
         Self { name, style }
     }
@@ -2257,7 +2383,7 @@ fn add_worker_row(
     let latest_task_id = attention::worker_task_id(worker).map(std::string::ToString::to_string);
     let mark = if worker["standby"] == true {
         StatusMark {
-            name: "Waiting for follow-up",
+            name: tr!("追加依頼を待機中", "Waiting for follow-up"),
             style: "pending",
         }
     } else {
@@ -2274,7 +2400,7 @@ fn add_worker_row(
     menu_btn.set_height_request(28);
     menu_btn.set_valign(gtk4::Align::Center);
     menu_btn.set_margin_end(4);
-    menu_btn.set_tooltip_text(Some("Worker actions"));
+    menu_btn.set_tooltip_text(Some(tr!("ワーカーの操作", "Worker actions")));
     let view_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     view_box.append(&label);
     view_box.append(&menu_btn);
@@ -2283,13 +2409,16 @@ fn add_worker_row(
     entry.set_text(title);
     entry.set_hexpand(true);
     entry.set_height_request(28);
-    entry.set_tooltip_text(Some("Worker name (Enter to save, Esc to cancel)"));
+    entry.set_tooltip_text(Some(tr!(
+        "ワーカー名（Enter で保存、Esc で取消）",
+        "Worker name (Enter to save, Esc to cancel)"
+    )));
     let save_btn = gtk4::Button::with_label("✓");
     save_btn.add_css_class("inline-action");
-    save_btn.set_tooltip_text(Some("Save name"));
+    save_btn.set_tooltip_text(Some(tr!("名前を保存", "Save name")));
     let cancel_btn = gtk4::Button::with_label("×");
     cancel_btn.add_css_class("inline-action");
-    cancel_btn.set_tooltip_text(Some("Cancel rename"));
+    cancel_btn.set_tooltip_text(Some(tr!("名前の変更を取り消す", "Cancel rename")));
     let edit_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     edit_box.set_margin_start(0);
     edit_box.set_margin_end(0);
@@ -2308,7 +2437,10 @@ fn add_worker_row(
     let row = gtk4::ListBoxRow::new();
     row.set_widget_name(worker_id);
     row.set_child(Some(&stack));
-    row.set_tooltip_text(Some("Double-click to rename; ⋮ for worker actions"));
+    row.set_tooltip_text(Some(tr!(
+        "ダブルクリックで名前を変更、⋮ で操作",
+        "Double-click to rename; ⋮ for worker actions"
+    )));
 
     let state = Rc::clone(&ui.state);
     let status = ui.status.clone();
@@ -2332,7 +2464,7 @@ fn add_worker_row(
         Rc::new(move || {
             let name = entry.text().trim().to_string();
             if name.is_empty() {
-                status.set_text("Worker name is empty");
+                status.set_text(tr!("ワーカー名を入力してください", "Worker name is empty"));
                 entry.grab_focus();
                 return;
             }
@@ -2459,7 +2591,8 @@ fn show_manager_busy(ui: &Ui, busy: bool) {
         ui.chat_revision.set(ui.chat_revision.get() + 1);
     }
     if busy {
-        ui.chat_activity_label.set_text("受付済み・返信待ち");
+        ui.chat_activity_label
+            .set_text(tr!("受付済み・返信待ち", "Received · Awaiting reply"));
     }
     ui.chat_activity.set_visible(busy);
 }
@@ -2477,7 +2610,7 @@ fn rebuild_chat(ui: &Rc<Ui>, snap: &Value) {
     for m in messages {
         let is_manager = m["role"] == "reception";
         let (who, color) = match m["role"].as_str() {
-            Some("user") => ("❯ you", "@cyan"),
+            Some("user") => (tr!("❯ あなた", "❯ you"), "@cyan"),
             Some("reception") => {
                 let label = snap["reception_label"].as_str().unwrap_or("manager");
                 let name = match (label, &icon) {
@@ -2486,7 +2619,7 @@ fn rebuild_chat(ui: &Rc<Ui>, snap: &Value) {
                 };
                 (name, "@accent")
             }
-            _ => ("system", "@orange"),
+            _ => (tr!("システム", "system"), "@orange"),
         };
         let message = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         message.set_margin_start(8);
@@ -2550,13 +2683,17 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
     ui.schedules_pane.set_visible(!schedules.is_empty());
     for sc in schedules {
         let when = if sc["kind"] == "daily" {
-            format!("daily {}", sc["daily_hhmm"].as_str().unwrap_or(""))
+            tr_format!(
+                "毎日 {}",
+                "daily {}",
+                sc["daily_hhmm"].as_str().unwrap_or("")
+            )
         } else {
             let secs = sc["interval_secs"].as_i64().unwrap_or(0);
             if secs % 3600 == 0 {
-                format!("every {}h", secs / 3600)
+                tr_format!("{}時間ごと", "every {}h", secs / 3600)
             } else {
-                format!("every {}m", secs / 60)
+                tr_format!("{}分ごと", "every {}m", secs / 60)
             }
         };
         add_row(
@@ -2569,12 +2706,12 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
             1,
             if sc["enabled"] == true {
                 StatusMark {
-                    name: "enabled",
+                    name: tr!("有効", "enabled"),
                     style: "done",
                 }
             } else {
                 StatusMark {
-                    name: "disabled",
+                    name: tr!("無効", "disabled"),
                     style: "pending",
                 }
             },
@@ -2634,7 +2771,11 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
             title = format!(r#"<span foreground="@blue">•</span> <b>{title}</b>"#);
         }
         let status = if t["status"] == "queued" {
-            format!("queued · priority {}", t["priority"])
+            tr_format!(
+                "順番待ち · 優先度 {}",
+                "queued · priority {}",
+                t["priority"]
+            )
         } else {
             esc(t["status"].as_str().unwrap_or(""))
         };
@@ -2674,7 +2815,7 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
             });
             let mut badges = String::new();
             if queued_n > 0 {
-                let _ = write!(badges, " · {queued_n} queued");
+                badges.push_str(&tr_format!(" · 待ち{queued_n}件", " · {queued_n} queued"));
             }
             if host != "local" {
                 let _ = write!(badges, " · @{}", esc(host));
@@ -2683,7 +2824,10 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
                 let _ = write!(badges, " · ▦{sidecar_n}");
             }
             if blocked_n > 0 {
-                let _ = write!(badges, " · {blocked_n} blocked");
+                badges.push_str(&tr_format!(
+                    " · 停止中{blocked_n}件",
+                    " · {blocked_n} blocked"
+                ));
             }
             // The mark sits on the first line, which a long task title on
             // the second line cannot push out of view.
@@ -2755,9 +2899,9 @@ fn fill_inbox(ui: &Rc<Ui>, snap: &Value) {
     clear_list(&ui.inbox_list);
     let items = snap["inbox"].as_array().cloned().unwrap_or_default();
     ui.inbox_title.set_text(&if items.is_empty() {
-        "INBOX".to_owned()
+        tr!("受信箱", "INBOX").to_owned()
     } else {
-        format!("INBOX ({})", items.len())
+        tr_format!("受信箱 ({})", "INBOX ({})", items.len())
     });
     for item in &items {
         if item["kind"] == "todo" {
@@ -2778,21 +2922,22 @@ fn fill_inbox(ui: &Rc<Ui>, snap: &Value) {
             continue;
         }
         let kind = match item["kind"].as_str() {
-            Some("decision") => "decision",
-            Some("permission") => "permission",
-            Some("question") => "question",
-            _ => "reception",
+            Some("decision") => tr!("判断", "decision"),
+            Some("permission") => tr!("権限確認", "permission"),
+            Some("question") => tr!("質問", "question"),
+            _ => tr!("受付", "reception"),
         };
         let waited = item["created_at"]
             .as_i64()
             .map_or_else(String::new, |created| {
-                format!(
+                tr_format!(
+                    " · <span foreground=\"@orange\">待ち時間 {}</span>",
                     " · <span foreground=\"@orange\">waiting {}</span>",
                     esc(&attention::format_wait(now - created))
                 )
             });
         let waited = if item["remind_at"].is_number() {
-            " · 保留中".to_string()
+            tr!(" · 保留中", " · Deferred").to_string()
         } else {
             waited
         };
@@ -2831,7 +2976,10 @@ fn rebuild_inbox(ui: &Rc<Ui>, snap: &Value) {
 
 fn update_attention_titles(ui: &Ui, needs_you: usize) {
     if needs_you > 0 {
-        let title = format!("Ryugu — {needs_you} need you");
+        let title = tr_format!(
+            "Ryugu — 要対応{needs_you}件",
+            "Ryugu — Needs you: {needs_you}"
+        );
         ui.header_title.set_text(&title);
         ui.window.set_title(Some(&title));
     } else {
@@ -3136,7 +3284,10 @@ fn diff_line_class(line: &DiffLine) -> &'static str {
 fn diff_anchor_text(lines: &[DiffLine], selected: &[usize]) -> Option<String> {
     let first = lines.get(*selected.first()?)?;
     let last = lines.get(*selected.last()?)?;
-    let file = first.file.as_deref().unwrap_or("(unknown file)");
+    let file = first
+        .file
+        .as_deref()
+        .unwrap_or(tr!("（不明なファイル）", "(unknown file)"));
     let all_new = selected
         .iter()
         .all(|i| lines.get(*i).is_some_and(|l| l.new_no.is_some()));
@@ -3161,7 +3312,7 @@ fn diff_anchor_text(lines: &[DiffLine], selected: &[usize]) -> Option<String> {
         format!("{file}:{start}-{end}")
     };
     Some(if all_old_only {
-        format!("{range} (deleted)")
+        tr_format!("{range}（削除）", "{range} (deleted)")
     } else {
         range
     })
@@ -3191,22 +3342,24 @@ fn add_diff_tab(ui: &Rc<Ui>, worker_id: &str, name: &str) {
     scroll.set_vexpand(true);
     scroll.set_child(Some(&list));
 
-    let anchor_label = gtk4::Label::new(Some("Click a line · Shift-click for range"));
+    let anchor_label = gtk4::Label::new(None);
     anchor_label.set_xalign(0.0);
     anchor_label.set_width_request(128);
     anchor_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     anchor_label.add_css_class("diff-anchor");
     let entry = gtk4::Entry::new();
-    entry.set_placeholder_text(Some("Comment to worker…"));
     entry.set_hexpand(true);
     entry.set_height_request(28);
-    let send_btn = gtk4::Button::with_label("Comment");
+    let send_btn = gtk4::Button::new();
+    language::bind(&send_btn, |b| b.set_label(tr!("コメント", "Comment")));
     send_btn.set_height_request(28);
     send_btn.set_width_request(80);
     let refresh_btn = gtk4::Button::with_label("↻");
     refresh_btn.set_height_request(28);
     refresh_btn.set_width_request(28);
-    refresh_btn.set_tooltip_text(Some("Reload diff"));
+    language::bind(&refresh_btn, |b| {
+        b.set_tooltip_text(Some(tr!("差分を再読み込み", "Reload diff")));
+    });
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     row.append(&refresh_btn);
     row.append(&anchor_label);
@@ -3230,6 +3383,23 @@ fn add_diff_tab(ui: &Rc<Ui>, worker_id: &str, name: &str) {
     let lines: Rc<RefCell<Vec<DiffLine>>> = Rc::new(RefCell::new(Vec::new()));
     let selected: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
     let anchor_idx: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(None));
+    let anchor = anchor_idx.clone();
+    language::bind(&anchor_label, move |l| {
+        if anchor.borrow().is_none() {
+            l.set_text(tr!(
+                "クリックで行を選択 · Shift+クリックで範囲選択",
+                "Click a line · Shift-click for range"
+            ));
+        }
+    });
+    let anchor = anchor_idx.clone();
+    language::bind(&entry, move |e| {
+        e.set_placeholder_text(Some(if anchor.borrow().is_none() {
+            tr!("ワーカーにコメント…", "Comment to worker…")
+        } else {
+            tr!("選択した行にコメント…", "Comment on selected line…")
+        }));
+    });
     let diff_meta: DiffMeta = Rc::new(RefCell::new(None));
     let diff_loading = Rc::new(RefCell::new(false));
     let comment_operation: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
@@ -3291,11 +3461,18 @@ fn add_diff_tab(ui: &Rc<Ui>, worker_id: &str, name: &str) {
                     lines.borrow_mut().clone_from(&parsed);
                     selected.borrow_mut().clear();
                     *anchor_idx.borrow_mut() = None;
-                    anchor_label.set_text("Click a line · Shift-click for range");
-                    entry.set_placeholder_text(Some("Comment to worker…"));
+                    anchor_label.set_text(tr!(
+                        "クリックで行を選択 · Shift+クリックで範囲選択",
+                        "Click a line · Shift-click for range"
+                    ));
+                    entry.set_placeholder_text(Some(tr!(
+                        "ワーカーにコメント…",
+                        "Comment to worker…"
+                    )));
                     clear_list(&list);
                     if parsed.is_empty() {
-                        let label = gtk4::Label::new(Some("No changes."));
+                        let label =
+                            gtk4::Label::new(Some(tr!("変更はありません。", "No changes.")));
                         label.set_xalign(0.0);
                         label.add_css_class("detail");
                         let row = gtk4::ListBoxRow::new();
@@ -3376,7 +3553,10 @@ fn add_diff_tab(ui: &Rc<Ui>, worker_id: &str, name: &str) {
                         row.set_selectable(line.selectable);
                         row.set_activatable(line.selectable);
                         if line.selectable {
-                            row.set_tooltip_text(Some("Click to comment on this line"));
+                            row.set_tooltip_text(Some(tr!(
+                                "この行にコメント",
+                                "Click to comment on this line"
+                            )));
                             let gesture = gtk4::GestureClick::new();
                             gesture.set_propagation_phase(gtk4::PropagationPhase::Capture);
                             let list2 = list.clone();
@@ -3430,7 +3610,10 @@ fn add_diff_tab(ui: &Rc<Ui>, worker_id: &str, name: &str) {
                                 if let Some(anchor) = diff_anchor_text(&lines2.borrow(), &indices) {
                                     anchor_label2.set_text(&anchor);
                                     anchor_label2.set_tooltip_text(Some(&anchor));
-                                    entry2.set_placeholder_text(Some("Comment on selected line…"));
+                                    entry2.set_placeholder_text(Some(tr!(
+                                        "選択した行にコメント…",
+                                        "Comment on selected line…"
+                                    )));
                                 }
                                 let entry3 = entry2.clone();
                                 glib::idle_add_local_once(move || {
@@ -3498,19 +3681,34 @@ fn add_diff_tab(ui: &Rc<Ui>, worker_id: &str, name: &str) {
                     Ok(_) => {
                         *comment_operation.borrow_mut() = None;
                         entry3.set_text("");
-                        set_status(&ui3, "Comment queued for worker");
+                        set_status(
+                            &ui3,
+                            tr!(
+                                "コメントをワーカーのキューに追加しました",
+                                "Comment queued for worker"
+                            ),
+                        );
                         force_refresh(&ui3);
                     }
                     Err(error) => {
                         mark_request_error(&ui3, &error);
                         if error.code() == Some("stale_diff") {
                             *comment_operation.borrow_mut() = None;
-                            set_status(&ui3, "Diff changed; reloading before commenting");
+                            set_status(
+                                &ui3,
+                                tr!(
+                                    "差分が変わったため再読み込みします",
+                                    "Diff changed; reloading before commenting"
+                                ),
+                            );
                             load();
                         } else if error.is_transport() {
                             set_status(
                                 &ui3,
-                                "Comment result unknown; retry will reuse the same operation",
+                                tr!(
+                                    "コメントの送信結果が不明です。再試行時は同じ操作として送信します",
+                                    "Comment result unknown; retry will reuse the same operation"
+                                ),
                             );
                         } else {
                             if error.code() == Some("operation_conflict") {
@@ -3567,22 +3765,28 @@ fn add_terminal_tab(ui: &Rc<Ui>, task_id: &str, title: &str) {
             Some(id.to_owned())
         } else {
             drop(state);
-            set_status(ui, "実行ログは作業開始後に開けます。");
+            set_status(
+                ui,
+                tr!(
+                    "実行ログは作業開始後に開けます。",
+                    "The log will be available when work starts."
+                ),
+            );
             return;
         }
     };
     if let Some(id) = log_id {
-        add_capture_tab(ui, "log", &id, title, "ログ");
+        add_capture_tab(ui, "log", &id, title);
     } else {
-        add_capture_tab(ui, "task", task_id, title, "⌨");
+        add_capture_tab(ui, "task", task_id, title);
     }
 }
 
 fn add_block_tab(ui: &Rc<Ui>, block_id: &str, title: &str) {
-    add_capture_tab(ui, "block", block_id, title, "▦");
+    add_capture_tab(ui, "block", block_id, title);
 }
 
-fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon: &str) {
+fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str) {
     let attempt_id = (kind == "task")
         .then(|| {
             ui.state.borrow().snapshot["tasks"]
@@ -3603,7 +3807,7 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon:
         }
         return;
     }
-    let label = gtk4::Label::new(Some("端末を取得中…"));
+    let label = gtk4::Label::new(Some(tr!("端末を取得中…", "Loading terminal…")));
     label.set_xalign(0.0);
     label.set_yalign(0.0);
     label.set_selectable(true);
@@ -3614,11 +3818,13 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon:
     scroll.set_vexpand(true);
     scroll.set_child(Some(&label));
     let entry = gtk4::Entry::new();
-    entry.set_placeholder_text(Some(if kind == "block" {
-        "Send to sidecar…"
-    } else {
-        "ワーカーにメッセージを送る…"
-    }));
+    language::bind(&entry, move |entry| {
+        entry.set_placeholder_text(Some(if kind == "block" {
+            tr!("サイドカーに送信…", "Send to sidecar…")
+        } else {
+            tr!("ワーカーにメッセージを送る…", "Message worker…")
+        }));
+    });
     entry.set_hexpand(true);
     entry.set_height_request(28);
     let send_btn = gtk4::Button::with_label("➤");
@@ -3629,14 +3835,15 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon:
     row.append(&send_btn);
     let page = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     if kind == "log" {
-        let note = gtk4::Label::new(Some(
+        let note = language::tab(
             "実行ログ（読み取り専用）　この作業には対話端末がありません。",
-        ));
+            "Read-only log · This task has no interactive terminal.",
+        );
         note.set_xalign(0.);
         note.set_wrap(true);
         note.add_css_class("dim-label");
         page.append(&note);
-        label.set_text("実行ログを取得中…");
+        label.set_text(tr!("実行ログを取得中…", "Loading log…"));
     }
     {
         let follow = Rc::new(std::cell::Cell::new(true));
@@ -3661,7 +3868,10 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon:
         controls.append(&row);
         page.append(&controls);
     }
-    let follow_up = gtk4::Button::with_label("同じワーカーに続きを頼む");
+    let follow_up = gtk4::Button::new();
+    language::bind(&follow_up, |button| {
+        button.set_label(tr!("同じワーカーに続きを頼む", "Continue with this worker"));
+    });
     daily::compact_action(&follow_up);
     if kind == "task" {
         controls.set_visible(false);
@@ -3677,10 +3887,21 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon:
     }
     let short: String = title.chars().take(18).collect();
     let tab_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    tab_box.append(&gtk4::Label::new(Some(&format!("{icon} {short}"))));
+    let tab_label = gtk4::Label::new(None);
+    language::bind(&tab_label, move |l| {
+        let prefix = match kind {
+            "log" => tr!("ログ", "Log"),
+            "block" => "▦",
+            _ => "⌨",
+        };
+        l.set_text(&format!("{prefix} {short}"));
+    });
+    tab_box.append(&tab_label);
     let close_btn = gtk4::Button::with_label("×");
     close_btn.add_css_class("tab-close");
-    close_btn.set_tooltip_text(Some("Close tab"));
+    language::bind(&close_btn, |b| {
+        b.set_tooltip_text(Some(tr!("タブを閉じる", "Close tab")));
+    });
     tab_box.append(&close_btn);
     let idx = ui.notebook.append_page(&page, Some(&tab_box));
     ui.notebook.set_current_page(Some(idx));
@@ -3738,7 +3959,13 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon:
                     Err(error) => {
                         mark_request_error(&ui3, &error);
                         if error.is_transport() {
-                            set_status(&ui3, "Terminal input result unknown; not resent");
+                            set_status(
+                                &ui3,
+                                tr!(
+                                    "端末への送信結果が不明です。再送していません",
+                                    "Terminal input result unknown; not resent"
+                                ),
+                            );
                         } else {
                             set_status(&ui3, &error.to_string());
                         }
@@ -3786,7 +4013,13 @@ fn start_sidecar_from_ui(ui: &Rc<Ui>, worker_id: &str, name: &str, command: &str
             Err(error) => {
                 mark_request_error(&ui2, &error);
                 if error.is_transport() {
-                    set_status(&ui2, "Sidecar start result unknown; refreshing");
+                    set_status(
+                        &ui2,
+                        tr!(
+                            "サイドカーの起動結果が不明です。更新します",
+                            "Sidecar start result unknown; refreshing"
+                        ),
+                    );
                     force_refresh(&ui2);
                 } else {
                     set_status(&ui2, &error.to_string());
@@ -3849,7 +4082,7 @@ fn show_worker_menu(
         btn
     };
 
-    let handoff = add_item("📱 Handoff…", rex_enabled);
+    let handoff = add_item(tr!("📱 引き継ぎ…", "📱 Handoff…"), rex_enabled);
     {
         let ui2 = Rc::clone(ui);
         let anchor2 = anchor.clone();
@@ -3864,7 +4097,7 @@ fn show_worker_menu(
             });
         });
     }
-    let sidecars = add_item("▦ Sidecars…", rex_enabled);
+    let sidecars = add_item(tr!("▦ サイドカー…", "▦ Sidecars…"), rex_enabled);
     {
         let ui2 = Rc::clone(ui);
         let anchor2 = anchor.clone();
@@ -3879,7 +4112,7 @@ fn show_worker_menu(
             });
         });
     }
-    let diff = add_item("± Diff", true);
+    let diff = add_item(tr!("± 差分", "± Diff"), true);
     {
         let ui2 = Rc::clone(ui);
         let popover2 = popover.clone();
@@ -3892,9 +4125,9 @@ fn show_worker_menu(
     }
     let terminal = add_item(
         if rex_enabled {
-            "⌨ Terminal"
+            tr!("⌨ 端末", "⌨ Terminal")
         } else {
-            "実行ログ"
+            tr!("実行ログ", "Run log")
         },
         latest_task_id.is_some(),
     );
@@ -3909,7 +4142,7 @@ fn show_worker_menu(
         });
     }
     content.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
-    let rename = add_item("✎ Rename", true);
+    let rename = add_item(tr!("✎ 名前を変更", "✎ Rename"), true);
     {
         let popover2 = popover.clone();
         rename.connect_clicked(move |_| {
@@ -3920,9 +4153,12 @@ fn show_worker_menu(
     let other_spaces = ui.state.borrow().snapshot["spaces"]
         .as_array()
         .is_some_and(|spaces| spaces.len() > 1);
-    let move_to = add_item("⇄ Move to space…", other_spaces);
+    let move_to = add_item(tr!("⇄ スペースへ移動…", "⇄ Move to space…"), other_spaces);
     if !other_spaces {
-        move_to.set_tooltip_text(Some("Add another space first"));
+        move_to.set_tooltip_text(Some(tr!(
+            "別のスペースを追加してください",
+            "Add another space first"
+        )));
     }
     {
         let ui2 = Rc::clone(ui);
@@ -3944,7 +4180,7 @@ fn show_worker_menu(
     if let Some(task_id) = latest_task_id
         && worker_by_id(ui, Some(worker_id)).is_some_and(|w| w["standby"] == true)
     {
-        let end = add_item("End standby", can_mutate(ui));
+        let end = add_item(tr!("待機を終了", "End standby"), can_mutate(ui));
         let ui = Rc::clone(ui);
         let task_id = task_id.to_owned();
         let menu = popover.clone();
@@ -3973,7 +4209,10 @@ fn show_worker_menu(
 fn show_handoff_popover(ui: &Rc<Ui>, anchor: &gtk4::Button, worker_id: Option<&str>) {
     let from_worker_row = worker_id.is_some();
     let Some(worker) = worker_by_id(ui, worker_id) else {
-        set_status(ui, "Select a worker first");
+        set_status(
+            ui,
+            tr!("ワーカーを選択してください", "Select a worker first"),
+        );
         return;
     };
     let worker_id = worker["worker_id"].as_str().unwrap_or("").to_string();
@@ -3990,18 +4229,21 @@ fn show_handoff_popover(ui: &Rc<Ui>, anchor: &gtk4::Button, worker_id: Option<&s
     content.set_margin_top(8);
     content.set_margin_bottom(8);
     content.set_width_request(340);
-    let title = gtk4::Label::new(Some("📱 CONTINUE ON ANOTHER DEVICE"));
+    let title = gtk4::Label::new(Some(tr!(
+        "📱 別の端末で続ける",
+        "📱 CONTINUE ON ANOTHER DEVICE"
+    )));
     title.set_xalign(0.0);
     title.add_css_class("pane-title");
     content.append(&title);
-    let label = gtk4::Label::new(Some("Loading…"));
+    let label = gtk4::Label::new(Some(tr!("読込中…", "Loading…")));
     label.set_xalign(0.0);
     label.set_wrap(true);
     label.set_selectable(true);
     label.set_width_request(324);
     label.set_max_width_chars(42);
     content.append(&label);
-    let copy = gtk4::Button::with_label("Copy session label");
+    let copy = gtk4::Button::with_label(tr!("セッション名をコピー", "Copy session label"));
     copy.set_height_request(28);
     copy.set_sensitive(false);
     content.append(&copy);
@@ -4016,7 +4258,8 @@ fn show_handoff_popover(ui: &Rc<Ui>, anchor: &gtk4::Button, worker_id: Option<&s
             READ_TIMEOUT,
             move |result| match result {
                 Ok(info) => {
-                    let body = format!(
+                    let body = tr_format!(
+                        "{}\n\nデーモン　{}\n実行先　{}\nセッション　{}\n状態　{} · 接続数 {}",
                         "{}\n\ndaemon: {}\nworker host: {}\nsession: {}\nstate: {} · {} client(s)",
                         info["instruction"].as_str().unwrap_or_default(),
                         info["daemon_id"].as_str().unwrap_or("local"),
@@ -4056,7 +4299,10 @@ fn show_adopt_popover(ui: &Rc<Ui>, anchor: &gtk4::Button) {
     content.set_margin_top(8);
     content.set_margin_bottom(8);
     content.set_width_request(320);
-    let title = gtk4::Label::new(Some("⇲ ADOPT REX SESSION"));
+    let title = gtk4::Label::new(Some(tr!(
+        "⇲ Rex セッションを取り込む",
+        "⇲ ADOPT REX SESSION"
+    )));
     title.set_xalign(0.0);
     title.add_css_class("pane-title");
     content.append(&title);
@@ -4075,7 +4321,7 @@ fn show_adopt_popover(ui: &Rc<Ui>, anchor: &gtk4::Button) {
     let host_refs: Vec<&str> = hosts.iter().map(std::string::String::as_str).collect();
     let host_dropdown = gtk4::DropDown::from_strings(&host_refs);
     host_dropdown.set_height_request(28);
-    host_dropdown.set_tooltip_text(Some("Rex host"));
+    host_dropdown.set_tooltip_text(Some(tr!("Rex ホスト", "Rex host")));
     content.append(&host_dropdown);
 
     let sessions_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -4151,7 +4397,10 @@ fn show_adopt_popover(ui: &Rc<Ui>, anchor: &gtk4::Button) {
                                                 if error.is_transport() {
                                                     set_status(
                                                         &ui3,
-                                                        "Adopt result unknown; refreshing",
+                                                        tr!(
+                                                            "取り込み結果が不明です。更新します",
+                                                            "Adopt result unknown; refreshing"
+                                                        ),
                                                     );
                                                     force_refresh(&ui3);
                                                 } else {
@@ -4163,7 +4412,8 @@ fn show_adopt_popover(ui: &Rc<Ui>, anchor: &gtk4::Button) {
                                 });
                             }
                             if shown == 0 {
-                                let note = gtk4::Label::new(Some(&format!(
+                                let note = gtk4::Label::new(Some(&tr_format!(
+                                    "{host} に未登録の Rex セッションはありません。",
                                     "No unadopted Rex sessions on {host}."
                                 )));
                                 note.set_xalign(0.0);
@@ -4201,7 +4451,10 @@ fn show_adopt_popover(ui: &Rc<Ui>, anchor: &gtk4::Button) {
 fn show_sidecar_popover(ui: &Rc<Ui>, anchor: &gtk4::Button, worker_id: Option<&str>) {
     let from_worker_row = worker_id.is_some();
     let Some(worker) = worker_by_id(ui, worker_id) else {
-        set_status(ui, "Select a worker first");
+        set_status(
+            ui,
+            tr!("ワーカーを選択してください", "Select a worker first"),
+        );
         return;
     };
     let worker_id = worker["worker_id"].as_str().unwrap_or("").to_string();
@@ -4223,14 +4476,17 @@ fn show_sidecar_popover(ui: &Rc<Ui>, anchor: &gtk4::Button, worker_id: Option<&s
         "▦ {}",
         worker["rex_session_label"]
             .as_str()
-            .unwrap_or("worker session")
+            .unwrap_or(tr!("ワーカーセッション", "worker session"))
     )));
     title.set_xalign(0.0);
     title.add_css_class("pane-title");
     content.append(&title);
     let rex_enabled = ui.state.borrow().snapshot["diagnostics"]["backend"] == "rex";
     if !rex_enabled {
-        let note = gtk4::Label::new(Some("Sidecars require the Rex backend."));
+        let note = gtk4::Label::new(Some(tr!(
+            "サイドカーには Rex が必要です。",
+            "Sidecars require the Rex backend."
+        )));
         note.set_xalign(0.0);
         content.append(&note);
     }
@@ -4253,7 +4509,7 @@ fn show_sidecar_popover(ui: &Rc<Ui>, anchor: &gtk4::Button, worker_id: Option<&s
         let close = gtk4::Button::with_label("×");
         close.set_height_request(28);
         close.set_width_request(28);
-        close.set_tooltip_text(Some("Close sidecar block"));
+        close.set_tooltip_text(Some(tr!("サイドカーを閉じる", "Close sidecar block")));
         row.append(&open);
         row.append(&close);
         content.append(&row);
@@ -4300,7 +4556,13 @@ fn show_sidecar_popover(ui: &Rc<Ui>, anchor: &gtk4::Button, worker_id: Option<&s
                         Err(error) => {
                             mark_request_error(&ui3, &error);
                             if error.is_transport() {
-                                set_status(&ui3, "Sidecar close result unknown; refreshing");
+                                set_status(
+                                    &ui3,
+                                    tr!(
+                                        "サイドカーの終了を確認できません。更新します",
+                                        "Sidecar close result unknown; refreshing"
+                                    ),
+                                );
                                 force_refresh(&ui3);
                             } else {
                                 set_status(&ui3, &error.to_string());
@@ -4333,15 +4595,15 @@ fn show_sidecar_popover(ui: &Rc<Ui>, anchor: &gtk4::Button, worker_id: Option<&s
     content.append(&presets);
 
     let name_entry = gtk4::Entry::new();
-    name_entry.set_placeholder_text(Some("Name (tests, logs…)"));
+    name_entry.set_placeholder_text(Some(tr!("名前（テスト、ログなど）", "Name (tests, logs…)")));
     name_entry.set_height_request(28);
     name_entry.set_sensitive(rex_enabled);
     let command_entry = gtk4::Entry::new();
-    command_entry.set_placeholder_text(Some("Command…"));
+    command_entry.set_placeholder_text(Some(tr!("コマンド…", "Command…")));
     command_entry.set_hexpand(true);
     command_entry.set_height_request(28);
     command_entry.set_sensitive(rex_enabled);
-    let start = gtk4::Button::with_label("Start");
+    let start = gtk4::Button::with_label(tr!("開始", "Start"));
     start.set_height_request(28);
     start.set_width_request(80);
     start.set_sensitive(rex_enabled);
@@ -4449,7 +4711,10 @@ fn update_terminal_tabs(ui: &Rc<Ui>) {
                 let log = value["log"]
                     .as_str()
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("出力はまだありません。終了時にまとめて出力されることがあります。");
+                    .unwrap_or(tr!(
+                        "出力はまだありません。終了時にまとめて出力されることがあります。",
+                        "No output yet. Output may arrive at the end."
+                    ));
                 if label.text() != log {
                     label.set_text(log);
                 }
@@ -4463,7 +4728,7 @@ fn update_terminal_tabs(ui: &Rc<Ui>) {
                     value["note"]
                         .as_str()
                         .filter(|note| !note.is_empty())
-                        .unwrap_or("(no terminal output captured)")
+                        .unwrap_or(tr!("（端末出力なし）", "(no terminal output captured)"))
                 } else {
                     screen
                 };
@@ -4473,7 +4738,10 @@ fn update_terminal_tabs(ui: &Rc<Ui>) {
             }
             Err(error) => {
                 mark_request_error(&ui2, &error);
-                label.set_text(&format!("出力を取得できませんでした　{error}"));
+                label.set_text(&tr_format!(
+                    "出力を取得できませんでした　{error}",
+                    "Could not load output: {error}"
+                ));
             }
         }
     });
@@ -4527,7 +4795,10 @@ fn ensure_detail_log(ui: &Rc<Ui>) {
                 }
                 Err(error) => {
                     mark_request_error(&ui2, &error);
-                    format!("(log unavailable: {error})")
+                    tr_format!(
+                        "（ログを取得できません。{error}）",
+                        "(log unavailable: {error})"
+                    )
                 }
             };
             {
@@ -4556,8 +4827,9 @@ fn update_detail(ui: &Rc<Ui>) {
         .set_visible(!todo && !selected.is_some_and(|i| i["kind"] == "decision"));
     if let Some(item) = selected {
         if item["kind"] == "decision" {
-            set_detail(&format!(
+            set_detail(&tr_format!(
                 "<b>{}</b>\n\n{}\n\n「今日」で対象の仕事と選択肢を確認してください。",
+                "<b>{}</b>\n\n{}\n\nOpen Today to review the task and choices.",
                 esc(item["payload"]["summary"].as_str().unwrap_or("")),
                 esc(item["payload"]["decision_needed"].as_str().unwrap_or(""))
             ));
@@ -4581,24 +4853,30 @@ fn update_detail(ui: &Rc<Ui>) {
             "<span foreground=\"@strong\" weight=\"bold\">{}</span>{}{}{}{}",
             esc(p["summary"].as_str().unwrap_or("")),
             sec(
-                "DECISION NEEDED",
+                tr!("判断が必要なこと", "DECISION NEEDED"),
                 p["decision_needed"].as_str().unwrap_or("")
             ),
-            sec("BACKGROUND", p["background"].as_str().unwrap_or("")),
-            sec("IMPACT", p["impact"].as_str().unwrap_or("")),
-            sec("RECOMMENDATION", p["recommendation"].as_str().unwrap_or("")),
+            sec(
+                tr!("背景", "BACKGROUND"),
+                p["background"].as_str().unwrap_or("")
+            ),
+            sec(tr!("影響", "IMPACT"), p["impact"].as_str().unwrap_or("")),
+            sec(
+                tr!("提案", "RECOMMENDATION"),
+                p["recommendation"].as_str().unwrap_or("")
+            ),
         );
         if let Some(task_id) = item["task_id"].as_str()
             && let Some(t) = snap["tasks"]
                 .as_array()
                 .and_then(|ts| ts.iter().find(|t| t["task_id"] == task_id))
         {
-            let _ = write!(
-                text,
+            text.push_str(&tr_format!(
+                "\n\n<span foreground=\"@muted\">作業　{}（{}）</span>",
                 "\n\n<span foreground=\"@muted\">task: {} ({})</span>",
                 esc(t["title"].as_str().unwrap_or("")),
                 esc(t["status"].as_str().unwrap_or(""))
-            );
+            ));
         }
         set_detail(&text);
         let is_permission = item["kind"] == "permission";
@@ -4666,7 +4944,8 @@ fn update_detail(ui: &Rc<Ui>) {
         let mut parts: Vec<String> = Vec::new();
         for section in &configured_sections {
             let part = match section.as_str() {
-                "summary" => Some(format!(
+                "summary" => Some(tr_format!(
+                    "<span foreground=\"@strong\" weight=\"bold\">{}</span>\n<span foreground=\"@muted\">{} · 優先度 {}{}</span>",
                     "<span foreground=\"@strong\" weight=\"bold\">{}</span>\n<span foreground=\"@muted\">{} · priority {}{}</span>",
                     esc(t["title"].as_str().unwrap_or("")),
                     StatusMark::task(
@@ -4684,24 +4963,34 @@ fn update_detail(ui: &Rc<Ui>) {
                     let brief = t["brief"].as_str().unwrap_or("");
                     (!brief.is_empty()).then(|| esc(brief))
                 }
-                "attempt" if !attempt.is_null() => Some(format!(
+                "attempt" if !attempt.is_null() => Some(tr_format!(
+                    "試行 {}　{} / {}",
                     "attempt {}: {} / {}",
                     attempt["attempt_no"],
                     esc(attempt["state"].as_str().unwrap_or("")),
                     esc(attempt["agent_state"].as_str().unwrap_or(""))
                 )),
                 "worktree" => attempt["worktree_path"].as_str().map(|path| {
-                    format!("<span foreground=\"@muted\">worktree:</span> {}", esc(path))
+                    tr_format!(
+                        "<span foreground=\"@muted\">作業ツリー</span> {}",
+                        "<span foreground=\"@muted\">worktree:</span> {}",
+                        esc(path)
+                    )
                 }),
                 "branch" => attempt["branch"].as_str().map(|branch| {
-                    format!("<span foreground=\"@muted\">branch:</span> {}", esc(branch))
+                    tr_format!(
+                        "<span foreground=\"@muted\">ブランチ</span> {}",
+                        "<span foreground=\"@muted\">branch:</span> {}",
+                        esc(branch)
+                    )
                 }),
                 "worker_log" => attempt["attempt_id"].as_str().and_then(|attempt_id| {
                     if st.detail_log_attempt.as_deref() == Some(attempt_id)
                         && let Some(log) = &st.detail_log_text
                         && !log.is_empty()
                     {
-                        Some(format!(
+                        Some(tr_format!(
+                            "<span foreground=\"@muted\" size=\"small\">ワーカーのログ</span>\n{}",
                             "<span foreground=\"@muted\" size=\"small\">WORKER LOG</span>\n{}",
                             esc(log)
                         ))
@@ -4710,13 +4999,14 @@ fn update_detail(ui: &Rc<Ui>) {
                     }
                 }),
                 "rex_session" => worker.map(|worker| {
-                    format!(
+                    tr_format!(
+                        "<span foreground=\"@muted\">Rex セッション</span> {} · {} · {}{}",
                         "<span foreground=\"@muted\">rex session:</span> {} · {} · {}{}",
                         esc(worker["rex_session_label"].as_str().unwrap_or("")),
                         esc(worker["host"].as_str().unwrap_or("local")),
                         esc(worker["rex_state"].as_str().unwrap_or("unknown")),
                         if worker["adopted"] == true {
-                            " · adopted"
+                            tr!(" · 取り込み済み", " · adopted")
                         } else {
                             ""
                         }
@@ -4752,16 +5042,17 @@ fn update_detail(ui: &Rc<Ui>) {
                         ));
                         if let Some(records) = block["resume"].as_array() {
                             for record in records {
-                                lines.push(format!(
+                                lines.push(tr_format!(
+                                    "  <span foreground=\"@muted\">再開</span> {}{}{}",
                                     "  <span foreground=\"@muted\">resume:</span> {}{}{}",
                                     esc(record["program"].as_str().unwrap_or("")),
                                     if record["chosen"] == true {
-                                        " · chosen"
+                                        tr!(" · 選択済み", " · chosen")
                                     } else {
                                         ""
                                     },
                                     if record["trusted"] == true {
-                                        " · trusted"
+                                        tr!(" · 信頼済み", " · trusted")
                                     } else {
                                         ""
                                     }
@@ -4774,16 +5065,16 @@ fn update_detail(ui: &Rc<Ui>) {
                 "result" => t["result"]["summary"]
                     .as_str()
                     .filter(|summary| !summary.is_empty())
-                    .map(|summary| format!("result: {}", esc(summary))),
+                    .map(|summary| tr_format!("結果　{}", "result: {}", esc(summary))),
                 "changed_files" => t["result"]["changed_files"]
                     .as_str()
-                    .map(|value| format!("changed: {}", esc(value))),
+                    .map(|value| tr_format!("変更　{}", "changed: {}", esc(value))),
                 "tests" => t["result"]["tests_run"]
                     .as_str()
-                    .map(|value| format!("tests: {}", esc(value))),
+                    .map(|value| tr_format!("テスト　{}", "tests: {}", esc(value))),
                 "open_issues" => t["result"]["open_issues"]
                     .as_str()
-                    .map(|value| format!("open: {}", esc(value))),
+                    .map(|value| tr_format!("未解決　{}", "open: {}", esc(value))),
                 _ => None,
             };
             if let Some(part) = part.filter(|part| !part.is_empty()) {
@@ -4827,18 +5118,74 @@ fn monospace_fonts() -> Vec<String> {
     fonts
 }
 
+fn update_chat_placeholder(ui: &Ui) {
+    let host = selected_placement_host(ui);
+    if host == "local" {
+        ui.chat_entry
+            .set_placeholder_text(Some(tr!("Manager に相談…", "Ask manager…")));
+    } else {
+        ui.chat_entry.set_placeholder_text(Some(&tr_format!(
+            "Manager に相談（新しいワーカーは {host} で実行）…",
+            "Ask manager (new workers on {host})…"
+        )));
+    }
+}
+
 fn open_settings(ui: &Rc<Ui>) {
     let st = current_settings();
     let dialog = adw::PreferencesDialog::builder()
-        .title("設定")
+        .title(tr!("設定", "Settings"))
         .search_enabled(false)
         .build();
     let page = adw::PreferencesPage::new();
     dialog.add(&page);
-    let general = adw::PreferencesGroup::builder().title("一般").build();
+    let general = adw::PreferencesGroup::builder()
+        .title(tr!("一般", "General"))
+        .build();
     page.add(&general);
+    let languages = gtk4::StringList::new(&["日本語", "English"]);
+    let language = adw::ComboRow::builder()
+        .title(tr!("表示言語", "Language"))
+        .subtitle(tr!(
+            "設定を閉じると反映されます",
+            "Applies when you close Settings"
+        ))
+        .model(&languages)
+        .selected(u32::from(st.language == Language::English))
+        .build();
+    language.connect_selected_notify(|row| {
+        let selected = if row.selected() == 1 {
+            Language::English
+        } else {
+            Language::Japanese
+        };
+        update_settings(|st| st.language = selected);
+    });
+    let weak = Rc::downgrade(ui);
+    dialog.connect_closed(move |_| {
+        let selected = current_settings().language;
+        if selected != st.language
+            && let Some(ui) = weak.upgrade()
+        {
+            selected.activate();
+            ui.daily.relabel();
+            {
+                let mut state = ui.state.borrow_mut();
+                state.last_rail.clear();
+                state.last_chat = Value::Null;
+                ui.daily
+                    .set_manager(state.last_manager.as_ref().and_then(|m| m.0));
+            }
+            update_chat_placeholder(&ui);
+            render_connection(&ui);
+            usage::render(&ui);
+            daily::refresh(&ui);
+            force_refresh(&ui);
+        }
+    });
+    general.add(&language);
     let rail = adw::SwitchRow::builder()
-        .title("スペース一覧を表示")
+        .title(tr!("スペース一覧を表示", "Show spaces"))
         .subtitle("Ctrl + Shift + S")
         .active(st.show_spaces)
         .build();
@@ -4849,7 +5196,11 @@ fn open_settings(ui: &Rc<Ui>) {
         }
     });
     general.add(&rail);
-    let appearance = gtk4::DropDown::from_strings(&["システムに合わせる", "ライト", "ダーク"]);
+    let appearance = gtk4::DropDown::from_strings(&[
+        tr!("システムに合わせる", "Follow system"),
+        tr!("ライト", "Light"),
+        tr!("ダーク", "Dark"),
+    ]);
     appearance.set_selected(st.theme as u32);
     appearance.connect_selected_notify(|dropdown| {
         if let Some(&theme) = Theme::ALL.get(dropdown.selected() as usize) {
@@ -4873,11 +5224,10 @@ fn open_settings(ui: &Rc<Ui>) {
     let height_spin = gtk4::SpinButton::with_range(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT, 0.05);
     height_spin.set_digits(2);
     height_spin.set_value(st.line_height);
-    let preview = gtk4::Label::new(Some(
-        "Review the changes
-Run tests · 12 passed
-変更内容を確認する",
-    ));
+    let preview = gtk4::Label::new(Some(tr!(
+        "変更内容を確認する\nテスト結果 · 12件成功",
+        "Review the changes\nTests · 12 passed"
+    )));
     preview.add_css_class("detail");
     preview.set_xalign(0.0);
     let apply = {
@@ -4909,7 +5259,9 @@ Run tests · 12 passed
         size_spin.connect_value_changed(move |_| apply());
     }
     height_spin.connect_value_changed(move |_| apply());
-    let display = adw::PreferencesGroup::builder().title("外観と文字").build();
+    let display = adw::PreferencesGroup::builder()
+        .title(tr!("外観と文字", "Appearance"))
+        .build();
     page.add(&display);
     let add_setting = |title: &str, widget: &gtk4::Widget| {
         let row = adw::ActionRow::builder().title(title).build();
@@ -4917,11 +5269,16 @@ Run tests · 12 passed
         row.add_suffix(widget);
         display.add(&row);
     };
-    add_setting("テーマ", appearance.upcast_ref());
-    add_setting("フォント", font_dropdown.upcast_ref());
-    add_setting("文字サイズ", size_spin.upcast_ref());
-    add_setting("行の高さ（倍）", height_spin.upcast_ref());
-    let sample = adw::PreferencesGroup::builder().title("プレビュー").build();
+    add_setting(tr!("テーマ", "Theme"), appearance.upcast_ref());
+    add_setting(tr!("フォント", "Font"), font_dropdown.upcast_ref());
+    add_setting(tr!("文字サイズ", "Font size"), size_spin.upcast_ref());
+    add_setting(
+        tr!("行の高さ（倍）", "Line height"),
+        height_spin.upcast_ref(),
+    );
+    let sample = adw::PreferencesGroup::builder()
+        .title(tr!("プレビュー", "Preview"))
+        .build();
     sample.add(&preview);
     page.add(&sample);
     dialog.present(Some(&ui.window));

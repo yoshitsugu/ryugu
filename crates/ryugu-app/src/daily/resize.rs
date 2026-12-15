@@ -22,9 +22,12 @@ pub(super) fn install(split: &adw::OverlaySplitView, pane: &Panel) {
     let grip = Panel::new(gtk4::Orientation::Vertical, 0);
     grip.set_width_request(9);
     grip.set_cursor_from_name(Some("col-resize"));
-    grip.set_tooltip_text(Some(
-        "ドラッグで会話欄の幅を調整　← → で微調整　Home で元に戻す",
-    ));
+    crate::language::bind(&grip, |w| {
+        w.set_tooltip_text(Some(tr!(
+            "ドラッグで会話欄の幅を調整　← → で微調整　Home で元に戻す",
+            "Drag to resize chat. Use ← → to adjust or Home to reset."
+        )));
+    });
     grip.set_focusable(true);
     grip.add_css_class("chat-grip");
     let bar = Panel::new(gtk4::Orientation::Vertical, 0);

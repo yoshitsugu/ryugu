@@ -67,7 +67,7 @@ pub(super) fn preview(parent: &Panel, value: &Value) {
     }
     panel.append(&stack);
     if steps.len() > 1 {
-        controls.prepend(&gtk4::Label::new(Some("手順")));
+        controls.prepend(&gtk4::Label::new(Some(tr!("手順", "Step"))));
         controls.add_css_class("steps");
         panel.append(&controls);
     }
@@ -88,9 +88,15 @@ pub(super) fn overview(p: &Panel, s: &Value, page: usize) {
         })
         .count();
     let (head, note) = if page == 1 {
-        let head = format!("稼働 {}件　うち回答待ち {}件", count("active"), waiting);
-        let note = format!(
+        let head = tr_format!(
+            "稼働 {}件　うち回答待ち {}件",
+            "Active: {} · Waiting: {}",
+            count("active"),
+            waiting
+        );
+        let note = tr_format!(
             "順番待ち {}件　要確認 {}件　完了 {}件",
+            "Queued: {} · Check: {} · Done: {}",
             count("queued"),
             count("needs_attention"),
             count("done")
@@ -99,16 +105,25 @@ pub(super) fn overview(p: &Panel, s: &Value, page: usize) {
     } else {
         let n = s["workflow"]["unchecked"].as_u64().unwrap_or_default();
         let head = if n == 0 {
-            "未確認の報告はありません".into()
+            tr!("未確認の報告はありません", "No unreviewed reports").into()
         } else {
-            format!("確認する報告が{n}件あります")
+            tr_format!("確認する報告が{n}件あります", "Reports to review: {n}")
         };
         let note = if n > 0 {
-            "期待した結果と完了報告を照らし合わせてください。"
+            tr!(
+                "期待した結果と完了報告を照らし合わせてください。",
+                "Compare the report with the expected result."
+            )
         } else if count("active") > 0 {
-            "作業が完了すると報告が届きます。"
+            tr!(
+                "作業が完了すると報告が届きます。",
+                "Reports arrive when tasks finish."
+            )
         } else {
-            "確認した報告は引き継ぎに残ります。"
+            tr!(
+                "確認した報告は引き継ぎに残ります。",
+                "Reviewed reports remain in Handoff."
+            )
         };
         (head, note.to_owned())
     };
@@ -142,7 +157,7 @@ pub(super) fn work(p: &Panel, s: &Value, row: &Value) {
         .iter()
         .find(|w| w["worker_id"] == row["worker_id"]);
     let owner = worker.map_or_else(
-        || "未割り当て".to_owned(),
+        || tr!("未割り当て", "Unassigned").to_owned(),
         |w| {
             let name = field(w, "title");
             Provider::worker(w, s)
@@ -153,9 +168,9 @@ pub(super) fn work(p: &Panel, s: &Value, row: &Value) {
     facts.add_css_class("facts");
     let keys = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
     let pair = |p: &Panel, key: &str, value: &str| pair(&keys, p, key, value);
-    pair(&facts, "担当", &owner);
-    pair(&facts, "選んだ仕様", field(row, "choice"));
-    pair(&facts, "確認する点", field(row, "expected"));
+    pair(&facts, tr!("担当", "Worker"), &owner);
+    pair(&facts, tr!("選んだ仕様", "Selection"), field(row, "choice"));
+    pair(&facts, tr!("確認する点", "Check"), field(row, "expected"));
     p.append(&facts);
     let now = now_unix();
     let tasks = related(s, row);
@@ -165,10 +180,13 @@ pub(super) fn work(p: &Panel, s: &Value, row: &Value) {
         .max()
         .unwrap_or(0);
     if tasks.iter().any(|t| elapsed(t, now).is_some()) {
-        label(p, "作業時間", "heading");
+        label(p, tr!("作業時間", "Time spent"), "heading");
         label(
             p,
-            "直近の実行で回答待ちを含めて経過した時間です。棒の長さは最長の作業を基準にしています。",
+            tr!(
+                "直近の実行で回答待ちを含めて経過した時間です。棒の長さは最長の作業を基準にしています。",
+                "Latest run including wait time. The longest task sets the scale."
+            ),
             "brief-note",
         );
         let chart = Panel::new(Vertical, 7);
@@ -177,8 +195,9 @@ pub(super) fn work(p: &Panel, s: &Value, row: &Value) {
         let durations = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
         for task in tasks {
             let seconds = elapsed(task, now);
-            let duration =
-                seconds.map_or_else(String::new, |n| format!("{}分{:02}秒", n / 60, n % 60));
+            let duration = seconds.map_or_else(String::new, |n| {
+                tr_format!("{}分{:02}秒", "{}m {:02}s", n / 60, n % 60)
+            });
             let line = Panel::new(Horizontal, 8);
             let title = gtk4::Label::new(Some(field(task, "title")));
             title.set_xalign(0.);
@@ -205,10 +224,10 @@ pub(super) fn work(p: &Panel, s: &Value, row: &Value) {
         }
         p.append(&chart);
     }
-    label(p, "作業の記録", "heading");
-    pair(p, &time(&row["created_at"]), "キューに登録");
+    label(p, tr!("作業の記録", "Task history"), "heading");
+    pair(p, &time(&row["created_at"]), tr!("キューに登録", "Queued"));
     if a["started_at"].is_number() {
-        pair(p, &time(&a["started_at"]), "実行開始");
+        pair(p, &time(&a["started_at"]), tr!("実行開始", "Started"));
     }
     for answer in items(&s["workflow"]["answers"])
         .iter()
@@ -221,8 +240,8 @@ pub(super) fn work(p: &Panel, s: &Value, row: &Value) {
             &format!("{}　→　{}", field(answer, "summary"), field(answer, "text")),
         );
         for (key, text) in [
-            ("received_at", "回答を受取"),
-            ("resumed_at", "作業再開を確認"),
+            ("received_at", tr!("回答を受取", "Answer received")),
+            ("resumed_at", tr!("作業再開を確認", "Work resumed")),
         ] {
             if answer[key].is_number() {
                 pair(p, &time(&answer[key]), text);
@@ -243,7 +262,7 @@ pub(super) fn review(p: &Panel, row: &Value) {
     let planned = !items(&row["expected_preview"]).is_empty();
     let observed = !items(&row["reported_preview"]).is_empty();
     if !expected.is_empty() {
-        label(p, "選んだ案の期待結果", "heading");
+        label(p, tr!("選んだ案の期待結果", "Expected result"), "heading");
         label(p, expected, "");
     }
     super::report::render(p, summary, &row["digest"]);
@@ -251,8 +270,11 @@ pub(super) fn review(p: &Panel, row: &Value) {
         let comparison = Panel::new(Horizontal, 12);
         comparison.set_homogeneous(true);
         for (caption, key) in [
-            ("期待した表示", "expected_preview"),
-            ("ワーカーが確認した表示", "reported_preview"),
+            (tr!("期待した表示", "Expected view"), "expected_preview"),
+            (
+                tr!("ワーカーが確認した表示", "Observed by worker"),
+                "reported_preview",
+            ),
         ] {
             if items(&row[key]).is_empty() {
                 continue;
@@ -264,12 +286,16 @@ pub(super) fn review(p: &Panel, row: &Value) {
         }
         p.append(&comparison);
         if !observed {
-            label(p, "実際の表示例は未報告です。", "brief-note");
+            label(
+                p,
+                tr!("実際の表示例は未報告です。", "No observed view reported."),
+                "brief-note",
+            );
         }
     }
-    section(p, "テスト", &row["tests"]);
-    section(p, "未解決", &row["issues"]);
-    section(p, "変更", &row["changed"]);
+    section(p, tr!("テスト", "Tests"), &row["tests"]);
+    section(p, tr!("未解決", "Open issues"), &row["issues"]);
+    section(p, tr!("変更", "Changes"), &row["changed"]);
 }
 
 #[cfg(test)]

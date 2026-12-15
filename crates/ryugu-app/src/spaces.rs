@@ -242,7 +242,13 @@ pub fn fall_back_to_default(ui: &Rc<Ui>) {
     }
     clear_space_view(ui);
     update_detail(ui);
-    set_status(ui, "That space no longer exists; showing the default space");
+    set_status(
+        ui,
+        tr!(
+            "スペースが存在しないため既定のスペースを表示します",
+            "That space no longer exists; showing the default space"
+        ),
+    );
     force_refresh(ui);
 }
 
@@ -320,20 +326,26 @@ pub(super) fn space_caption(snap: &Value) -> Option<&str> {
 fn show_title(ui: &Ui, snap: &Value) {
     let space = &snap["space"];
     let Some(_) = space["name"].as_str() else {
-        set_title_text(ui, "MANAGER", false);
+        set_title_text(ui, tr!("Manager", "MANAGER"), false);
         ui.chat_title.set_tooltip_text(None);
         ui.chat_title.set_sensitive(false);
         ui.chat_meta.set_visible(false);
         return;
     };
     if let Some(name) = space_caption(snap) {
-        set_title_text(ui, &format!("MANAGER · {name}"), true);
+        set_title_text(
+            ui,
+            &tr_format!("Manager · {name}", "MANAGER · {name}"),
+            true,
+        );
     } else {
-        set_title_text(ui, "MANAGER", true);
+        set_title_text(ui, tr!("Manager", "MANAGER"), true);
     }
     ui.chat_title.set_sensitive(true);
-    ui.chat_title
-        .set_tooltip_text(Some("Switch or add spaces (Ctrl+1–9)"));
+    ui.chat_title.set_tooltip_text(Some(tr!(
+        "スペースの切り替えと追加（Ctrl+1〜9）",
+        "Switch or add spaces (Ctrl+1–9)"
+    )));
     let host = space["default_host"].as_str().unwrap_or("local");
     let meta = match space["default_repo_path"].as_str() {
         Some(repo) => format!("{repo} · {}", placement_label(host)),
@@ -346,8 +358,8 @@ fn show_title(ui: &Ui, snap: &Value) {
 
 fn mark_text(space: &Value) -> String {
     match attention::rail_mark(space) {
-        attention::RailMark::NeedsYou(n) => format!("{n} need you"),
-        attention::RailMark::Unseen => "something new".to_owned(),
+        attention::RailMark::NeedsYou(n) => tr_format!("要対応{n}件", "{n} need you"),
+        attention::RailMark::Unseen => tr!("新着あり", "something new").to_owned(),
         attention::RailMark::None => String::new(),
     }
 }
@@ -393,7 +405,7 @@ fn draw_rail(ui: &Rc<Ui>, snap: &Value) {
         let mark = mark_text(space);
         let mut tip = name.to_owned();
         if muted {
-            tip = format!("{tip} · muted");
+            tip = tr_format!("{tip} · ミュート中", "{tip} · muted");
         }
         if !mark.is_empty() {
             tip = format!("{tip} · {mark}");
@@ -404,8 +416,16 @@ fn draw_rail(ui: &Rc<Ui>, snap: &Value) {
         button.set_tooltip_text(Some(&tip));
         button.update_property(&[gtk4::accessible::Property::Label(&format!(
             "{name}{}{}{}",
-            if selected { ", shown" } else { "" },
-            if muted { ", muted" } else { "" },
+            if selected {
+                tr!("、表示中", ", shown")
+            } else {
+                ""
+            },
+            if muted {
+                tr!("、ミュート中", ", muted")
+            } else {
+                ""
+            },
             if mark.is_empty() {
                 String::new()
             } else {
@@ -466,8 +486,11 @@ fn draw_rail(ui: &Rc<Ui>, snap: &Value) {
     let add = gtk4::Button::with_label("+");
     add.add_css_class("space-btn");
     add.add_css_class("space-add");
-    add.set_tooltip_text(Some("Add a space"));
-    add.update_property(&[gtk4::accessible::Property::Label("Add a space")]);
+    add.set_tooltip_text(Some(tr!("スペースを追加", "Add a space")));
+    add.update_property(&[gtk4::accessible::Property::Label(tr!(
+        "スペースを追加",
+        "Add a space"
+    ))]);
     let ui2 = Rc::clone(ui);
     add.connect_clicked(move |_| open_space_dialog(&ui2, None));
     ui.rail_box.append(&rail_item(&add, false).0);
@@ -531,7 +554,8 @@ fn clear_space_view(ui: &Rc<Ui>) {
     clear_list(&ui.schedules_list);
     clear_list(&ui.task_list);
     clear_list(&ui.queue_list);
-    ui.detail.set_text("Select an item");
+    ui.detail
+        .set_text(tr!("項目を選択してください", "Select an item"));
     ui.state.borrow_mut().rebuilding = false;
 }
 
@@ -657,7 +681,13 @@ fn step_to_waiting_space(ui: &Rc<Ui>, step: isize) {
         });
     match pick.and_then(|s| s["space_id"].as_str()) {
         Some(id) => switch_space(ui, id),
-        None => set_status(ui, "No other space waits on you"),
+        None => set_status(
+            ui,
+            tr!(
+                "他のスペースに要対応の項目はありません",
+                "No other space waits on you"
+            ),
+        ),
     }
 }
 
@@ -728,7 +758,7 @@ fn show_space_menu(ui: &Rc<Ui>, anchor: &gtk4::Button) {
         });
     }
     content.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
-    let add = menu_button("+ Add space…");
+    let add = menu_button(tr!("+ スペースを追加…", "+ Add space…"));
     content.append(&add);
     let ui2 = Rc::clone(ui);
     let popover2 = popover.clone();
@@ -796,7 +826,11 @@ fn append_space_actions(
     let Some(id) = space["space_id"].as_str().map(str::to_owned) else {
         return;
     };
-    let this = if place.is_some() { "" } else { " this space" };
+    let this = if place.is_some() {
+        ""
+    } else {
+        tr!("このスペースを", " this space")
+    };
     let item = |label: &str, action: Box<dyn Fn()>| {
         let button = menu_button(label);
         content.append(&button);
@@ -810,13 +844,16 @@ fn append_space_actions(
     let ui2 = Rc::clone(ui);
     let space2 = space.clone();
     item(
-        &format!("Edit{this}…"),
+        &tr_format!("{this}編集…", "Edit{this}…"),
         Box::new(move || open_space_dialog(&ui2, Some(&space2))),
     );
     if let Some((index, count)) = place {
         for (label, to) in [
-            ("Move up", index.checked_sub(1)),
-            ("Move down", Some(index + 1).filter(|n| *n < count)),
+            (tr!("上へ移動", "Move up"), index.checked_sub(1)),
+            (
+                tr!("下へ移動", "Move down"),
+                Some(index + 1).filter(|n| *n < count),
+            ),
         ] {
             let ui2 = Rc::clone(ui);
             let id2 = id.clone();
@@ -828,7 +865,7 @@ fn append_space_actions(
                             &ui2,
                             "update_space",
                             json!({"space": id2, "position": to}),
-                            "Could not move the space",
+                            tr!("スペースを移動できませんでした", "Could not move the space"),
                         );
                     }
                 }),
@@ -841,9 +878,9 @@ fn append_space_actions(
     let id2 = id.clone();
     let mute = item(
         &if muted {
-            format!("Unmute{this}")
+            tr_format!("{this}ミュート解除", "Unmute{this}")
         } else {
-            format!("Mute{this}")
+            tr_format!("{this}ミュート", "Mute{this}")
         },
         Box::new(move || {
             space_call(
@@ -851,28 +888,32 @@ fn append_space_actions(
                 "update_space",
                 json!({"space": id2, "muted": !muted}),
                 if muted {
-                    "Could not unmute the space"
+                    tr!(
+                        "ミュートを解除できませんでした",
+                        "Could not unmute the space"
+                    )
                 } else {
-                    "Could not mute the space"
+                    tr!("ミュートできませんでした", "Could not mute the space")
                 },
             );
         }),
     );
-    mute.set_tooltip_text(Some(
+    mute.set_tooltip_text(Some(tr!(
+        "ミュートすると完了の青い印と通知を非表示にします。失敗や要対応の通知は届きます。",
         "A muted space shows no blue dot and sends no notice when work is \
          done. Failures still send a notice, and what needs you still shows \
-         its number and sends one.",
-    ));
+         its number and sends one."
+    )));
     let ui2 = Rc::clone(ui);
     let id2 = id.clone();
     item(
-        "Mark all as read",
+        tr!("すべて既読にする", "Mark all as read"),
         Box::new(move || {
             space_call(
                 &ui2,
                 "mark_space_all_seen",
                 json!({"space": id2}),
-                "Could not mark the space as read",
+                tr!("既読にできませんでした", "Could not mark the space as read"),
             );
         }),
     );
@@ -881,7 +922,7 @@ fn append_space_actions(
         let ui2 = Rc::clone(ui);
         let space2 = space.clone();
         item(
-            &format!("Archive{this}…"),
+            &tr_format!("{this}アーカイブ…", "Archive{this}…"),
             Box::new(move || confirm_archive(&ui2, &space2)),
         );
     }
@@ -950,7 +991,7 @@ fn error_label() -> gtk4::Label {
 fn dialog_actions(dialog: &gtk4::Window, action: &str, style: &str) -> (gtk4::Box, gtk4::Button) {
     let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     actions.set_halign(gtk4::Align::End);
-    let cancel = gtk4::Button::with_label("Cancel");
+    let cancel = gtk4::Button::with_label(tr!("キャンセル", "Cancel"));
     cancel.set_height_request(28);
     cancel.set_width_request(80);
     let dialog2 = dialog.clone();
@@ -969,10 +1010,14 @@ fn dialog_actions(dialog: &gtk4::Window, action: &str, style: &str) -> (gtk4::Bo
 fn show_dialog_error(ui: &Rc<Ui>, error_label: &gtk4::Label, err: &ClientError) {
     mark_request_error(ui, err);
     let text = if matches!(err, ClientError::Disconnected | ClientError::QueueFull) {
-        format!("Not sent: {err}")
+        tr_format!("送信できませんでした。{err}", "Not sent: {err}")
     } else if err.is_transport() {
         force_refresh(ui);
-        "The result is unknown; check the spaces before trying again.".to_owned()
+        tr!(
+            "結果が不明です。再試行する前にスペースを確認してください。",
+            "The result is unknown; check the spaces before trying again."
+        )
+        .to_owned()
     } else {
         err.to_string()
     };
@@ -1010,8 +1055,9 @@ fn confirm_archive(ui: &Rc<Ui>, space: &Value) {
         return;
     };
     let name = space["name"].as_str().unwrap_or_default();
-    let (dialog, content) = dialog_window(ui, "Archive space", 420);
-    let text = gtk4::Label::new(Some(&format!(
+    let (dialog, content) = dialog_window(ui, tr!("スペースをアーカイブ", "Archive space"), 420);
+    let text = gtk4::Label::new(Some(&tr_format!(
+        "{name} を一覧から外し、定期実行を保留します。ワーカー、作業、会話は残ります。下のコマンドで復元できます。",
         "{name} leaves the rail and its schedules wait. Its workers, tasks \
          and chat are kept; this command brings it back:"
     )));
@@ -1028,7 +1074,8 @@ fn confirm_archive(ui: &Rc<Ui>, space: &Value) {
     content.append(&command);
     let error = error_label();
     content.append(&error);
-    let (actions, archive) = dialog_actions(&dialog, "Archive", "destructive-action");
+    let (actions, archive) =
+        dialog_actions(&dialog, tr!("アーカイブ", "Archive"), "destructive-action");
     content.append(&actions);
     let ui2 = Rc::clone(ui);
     let dialog2 = dialog.clone();
@@ -1076,7 +1123,7 @@ pub fn show_move_worker(ui: &Rc<Ui>, anchor: &gtk4::Button, worker_id: &str, tit
     content.set_margin_top(4);
     content.set_margin_bottom(4);
     content.set_width_request(220);
-    let heading = gtk4::Label::new(Some("MOVE TO SPACE"));
+    let heading = gtk4::Label::new(Some(tr!("スペースへ移動", "MOVE TO SPACE")));
     heading.set_xalign(0.0);
     heading.add_css_class("pane-title");
     heading.set_margin_start(8);
@@ -1110,7 +1157,10 @@ pub fn show_move_worker(ui: &Rc<Ui>, anchor: &gtk4::Button, worker_id: &str, tit
 fn move_worker(ui: &Rc<Ui>, worker_id: &str, title: &str, space: &str, name: &str) {
     let ui2 = Rc::clone(ui);
     let worker = worker_id.to_owned();
-    let done = format!("Moved {title} to {name}");
+    let done = tr_format!(
+        "{title} を {name} に移動しました",
+        "Moved {title} to {name}"
+    );
     call_async(
         ui,
         "move_worker",
@@ -1153,7 +1203,13 @@ fn move_worker(ui: &Rc<Ui>, worker_id: &str, title: &str, space: &str, name: &st
             }
             Err(error) => {
                 mark_request_error(&ui2, &error);
-                set_status(&ui2, &format!("Could not move the worker: {error}"));
+                set_status(
+                    &ui2,
+                    &tr_format!(
+                        "ワーカーを移動できませんでした。{error}",
+                        "Could not move the worker: {error}"
+                    ),
+                );
                 if error.is_transport() {
                     force_refresh(&ui2);
                 }
@@ -1261,9 +1317,9 @@ fn open_space_dialog(ui: &Rc<Ui>, editing: Option<&Value>) {
     let (dialog, content) = dialog_window(
         ui,
         if editing.is_some() {
-            "Edit space"
+            tr!("スペースを編集", "Edit space")
         } else {
-            "Add space"
+            tr!("スペースを追加", "Add space")
         },
         520,
     );
@@ -1276,7 +1332,7 @@ fn open_space_dialog(ui: &Rc<Ui>, editing: Option<&Value>) {
     name.set_text(&text_of(&old, "name"));
     name.set_hexpand(true);
     name.set_height_request(28);
-    let name_field = field("Name", &name, None);
+    let name_field = field(tr!("名前", "Name"), &name, None);
     name_field.set_hexpand(true);
     top.append(&name_field);
     let icon = gtk4::Entry::new();
@@ -1286,11 +1342,17 @@ fn open_space_dialog(ui: &Rc<Ui>, editing: Option<&Value>) {
     icon.set_text(&text_of(&old, "icon"));
     icon.set_placeholder_text(Some("Aa"));
     icon.set_tooltip_text(Some(if editing.is_some() {
-        "One or two characters; empty keeps the icon it has."
+        tr!(
+            "1〜2文字。空欄で現在のアイコンを維持します。",
+            "One or two characters; empty keeps the icon it has."
+        )
     } else {
-        "One or two characters; empty takes the name's first letter."
+        tr!(
+            "1〜2文字。空欄で名前の先頭文字を使います。",
+            "One or two characters; empty takes the name's first letter."
+        )
     }));
-    let icon_field = field("Icon", &icon, None);
+    let icon_field = field(tr!("アイコン", "Icon"), &icon, None);
     icon_field.set_valign(gtk4::Align::End);
     top.append(&icon_field);
     // A new space takes the first color no space has yet, so it stands
@@ -1330,7 +1392,7 @@ fn open_space_dialog(ui: &Rc<Ui>, editing: Option<&Value>) {
         swatches.append(&swatch);
         buttons.push((color.to_owned(), swatch));
     }
-    let color_field = field("Color", &swatches, None);
+    let color_field = field(tr!("色", "Color"), &swatches, None);
     color_field.set_valign(gtk4::Align::End);
     top.append(&color_field);
     content.append(&top);
@@ -1349,9 +1411,12 @@ fn open_space_dialog(ui: &Rc<Ui>, editing: Option<&Value>) {
     instructions_scroll.set_height_request(64);
     instructions_scroll.add_css_class("text-area");
     content.append(&field(
-        "Instructions for the manager",
+        tr!("Manager への指示", "Instructions for the manager"),
         &instructions_scroll,
-        Some("Only this space's manager reads them."),
+        Some(tr!(
+            "このスペースの Manager だけが参照します。",
+            "Only this space's manager reads them."
+        )),
     ));
 
     let (hosts, roots) = {
@@ -1381,20 +1446,27 @@ fn open_space_dialog(ui: &Rc<Ui>, editing: Option<&Value>) {
     let lower = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
     lower.set_homogeneous(true);
     let repo = gtk4::Entry::new();
-    repo.set_placeholder_text(Some("Optional"));
+    repo.set_placeholder_text(Some(tr!("任意", "Optional")));
     repo.set_text(&text_of(&old, "default_repo_path"));
     repo.set_height_request(28);
     let roots_hint = if roots.is_empty() {
-        "Any directory on the daemon's machine.".to_owned()
+        tr!(
+            "デーモン側の任意のディレクトリ",
+            "Any directory on the daemon's machine."
+        )
+        .to_owned()
     } else {
-        format!("Inside {}", roots.join(", "))
+        tr_format!("{} の配下", "Inside {}", roots.join(", "))
     };
     let host_hint = move |host: Option<&str>| match host {
         Some("local") | None => roots_hint.clone(),
-        Some(name) => format!("A path on {name}, inside the roots that host allows."),
+        Some(name) => tr_format!(
+            "{name} の許可されたディレクトリ配下のパス",
+            "A path on {name}, inside the roots that host allows."
+        ),
     };
     let repo_field = field(
-        "Default repository",
+        tr!("既定のリポジトリ", "Default repository"),
         &repo,
         Some(&host_hint(Some(old_host.as_str()))),
     );
@@ -1415,7 +1487,7 @@ fn open_space_dialog(ui: &Rc<Ui>, editing: Option<&Value>) {
             ));
         });
     }
-    let host_field = field("Default placement", &host, None);
+    let host_field = field(tr!("既定の実行先", "Default placement"), &host, None);
     host_field.set_valign(gtk4::Align::Start);
     lower.append(&host_field);
     content.append(&lower);
@@ -1427,16 +1499,23 @@ fn open_space_dialog(ui: &Rc<Ui>, editing: Option<&Value>) {
     cap.set_height_request(28);
     cap.set_halign(gtk4::Align::Start);
     content.append(&field(
-        "Tasks at once",
+        tr!("同時実行数", "Tasks at once"),
         &cap,
-        Some("How many of this space's tasks run together; 0 sets no limit of its own."),
+        Some(tr!(
+            "このスペースの同時実行上限。0 で個別の制限を解除します。",
+            "How many of this space's tasks run together; 0 sets no limit of its own."
+        )),
     ));
 
     let error = error_label();
     content.append(&error);
     let (actions, ok) = dialog_actions(
         &dialog,
-        if editing.is_some() { "Save" } else { "Create" },
+        if editing.is_some() {
+            tr!("保存", "Save")
+        } else {
+            tr!("作成", "Create")
+        },
         "suggested-action",
     );
     content.append(&actions);
@@ -1446,7 +1525,10 @@ fn open_space_dialog(ui: &Rc<Ui>, editing: Option<&Value>) {
     let submit = move |ok: &gtk4::Button| {
         let space_name = name.text().trim().to_owned();
         if space_name.is_empty() {
-            error.set_text("A space needs a name.");
+            error.set_text(tr!(
+                "スペースの名前を入力してください。",
+                "A space needs a name."
+            ));
             error.set_visible(true);
             return;
         }

@@ -8,11 +8,17 @@ fn presets(now: &DateTime) -> Result<Vec<(&'static str, DateTime)>, glib::BoolEr
         let (y, m, d) = now.add_days(days)?.ymd();
         DateTime::new(&now.timezone(), y, m, d, 9, 0, 0.)
     };
-    let mut times = vec![("30分後", now.add_minutes(30)?), ("明日の朝", morning(1)?)];
+    let mut times = vec![
+        (tr!("30分後", "In 30 min"), now.add_minutes(30)?),
+        (tr!("明日の朝", "Tomorrow"), morning(1)?),
+    ];
     if now.day_of_week() != 7 {
-        times.push(("来週月曜", morning(8 - now.day_of_week())?));
+        times.push((
+            tr!("来週月曜", "Next Monday"),
+            morning(8 - now.day_of_week())?,
+        ));
     }
-    times.push(("4週間後", morning(28)?));
+    times.push((tr!("4週間後", "In 4 weeks"), morning(28)?));
     Ok(times)
 }
 
@@ -20,7 +26,11 @@ pub(super) fn append(ui: &Rc<Ui>, parent: &Panel, row: &Value, mut args: Value) 
     let held = row["remind_at"].is_number();
     args["space"] = ui.state.borrow().snapshot["space"]["space_id"].clone();
     let menu = gtk4::MenuButton::new();
-    menu.set_label(if held { "保留を変更" } else { "あとで" });
+    menu.set_label(if held {
+        tr!("保留を変更", "Reschedule")
+    } else {
+        tr!("あとで", "Later")
+    });
     menu.set_halign(gtk4::Align::Start);
     menu.set_valign(gtk4::Align::Center);
     menu.add_css_class("reminder-menu");
@@ -62,7 +72,7 @@ pub(super) fn append(ui: &Rc<Ui>, parent: &Panel, row: &Value, mut args: Value) 
             list.append(&b);
         };
         if held {
-            add("保留を解除", None);
+            add(tr!("保留を解除", "Resume now"), None);
         }
         if let Ok(times) = DateTime::now_local().and_then(|now| presets(&now)) {
             for (name, at) in times {

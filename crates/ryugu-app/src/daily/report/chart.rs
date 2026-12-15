@@ -129,7 +129,12 @@ pub(super) fn draw(p: &Panel, text: &str, links: &Links, inline: bool) -> bool {
             .collect::<Vec<_>>()
             .join("\n");
         links.label(p, after.trim(), "", true);
-        links.label(&super::expandable(p, "元の表と報告を見る"), text, "", true);
+        links.label(
+            &super::expandable(p, tr!("元の表と報告を見る", "Original table and report")),
+            text,
+            "",
+            true,
+        );
     }
     true
 }

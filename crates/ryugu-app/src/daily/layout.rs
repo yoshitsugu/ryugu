@@ -1,6 +1,7 @@
 //! Shared navigation, list rows and information hierarchy for the daily pages.
 use super::{
-    PAGES, Panel, Rc, Ui, Value, Vertical, attention, button, field, items, label, refresh, time,
+    Panel, Rc, Ui, Value, Vertical, attention, button, field, items, label, page_names, refresh,
+    time,
 };
 use crate::provider::Provider;
 use gtk4::{Orientation::Horizontal, prelude::*};
@@ -37,7 +38,11 @@ pub(super) fn bar(p: &Panel, name: &str, meta: &str) {
 pub(super) fn summary(p: &Panel, headline: &str, reason: &str) {
     let box_ = Panel::new(Vertical, 6);
     box_.add_css_class("overview");
-    box_.append(&line("今日の要点", "brief-note", true));
+    box_.append(&line(
+        tr!("今日の要点", "Today at a glance"),
+        "brief-note",
+        true,
+    ));
     label(&box_, headline, "headline");
     label(&box_, reason, "dim-label");
     p.append(&box_);
@@ -54,14 +59,20 @@ pub(super) fn navigation(ui: &Rc<Ui>, s: &Value, page: usize, counts: [usize; 4]
     .iter()
     .enumerate()
     {
-        let b = button(ui, nav, PAGES[n], !managing && n == page, move |ui| {
-            ui.daily.overview();
-            ui.daily.page.set(n);
-            refresh(ui);
-        });
+        let b = button(
+            ui,
+            nav,
+            page_names()[n],
+            !managing && n == page,
+            move |ui| {
+                ui.daily.overview();
+                ui.daily.page.set(n);
+                refresh(ui);
+            },
+        );
         let row = Panel::new(Horizontal, 8);
         row.append(&gtk4::Image::from_icon_name(icon));
-        row.append(&line(PAGES[n], "nav-name", true));
+        row.append(&line(page_names()[n], "nav-name", true));
         if counts[n] > 0 {
             row.append(&line(&counts[n].to_string(), "brief-note", false));
         }
@@ -69,7 +80,7 @@ pub(super) fn navigation(ui: &Rc<Ui>, s: &Value, page: usize, counts: [usize; 4]
     }
     let caption = Panel::new(Horizontal, 4);
     caption.add_css_class("worker-caption");
-    caption.append(&line("実行枠", "brief-note", true));
+    caption.append(&line(tr!("実行枠", "Slots"), "brief-note", true));
     caption.append(&line(
         &format!("{} / {}", s["reserved_slots"], s["worker_limit"]),
         "brief-note",
@@ -77,7 +88,7 @@ pub(super) fn navigation(ui: &Rc<Ui>, s: &Value, page: usize, counts: [usize; 4]
     ));
     nav.append(&caption);
     if s["paused"] == true {
-        label(nav, "キュー停止中", "warning");
+        label(nav, tr!("キュー停止中", "Queue paused"), "warning");
     }
     for w in items(&s["workers"])
         .iter()
@@ -104,14 +115,18 @@ pub(super) fn navigation(ui: &Rc<Ui>, s: &Value, page: usize, counts: [usize; 4]
         let title = field(task, "title");
         row.append(&line(title, "worker-name", true));
         let status = if w["standby"] == true {
-            "待機"
+            tr!("待機", "Standby")
         } else {
             super::status(task)
         };
-        let short = match status {
-            "権限確認待ち" => "権限",
-            "回答待ち" => "回答",
-            "実行中" => "実行",
+        let short = match (
+            w["standby"] == true,
+            field(task, "status"),
+            field(&task["attempt"], "agent_state"),
+        ) {
+            (false, "active", "waiting_permission") => tr!("権限", "Permission"),
+            (false, "active", "waiting_question") => tr!("回答", "Question"),
+            (false, "active", "busy") => tr!("実行", "Running"),
             _ => status,
         };
         b.set_tooltip_text(Some(&format!("{title}　{status}")));
@@ -121,12 +136,21 @@ pub(super) fn navigation(ui: &Rc<Ui>, s: &Value, page: usize, counts: [usize; 4]
     let filler = Panel::new(Vertical, 0);
     filler.set_vexpand(true);
     nav.append(&filler);
-    button(ui, nav, "ワーカーとキュー", managing, |ui| {
-        ui.daily.operations();
-    });
+    button(
+        ui,
+        nav,
+        tr!("ワーカーとキュー", "Workers & queue"),
+        managing,
+        |ui| {
+            ui.daily.operations();
+        },
+    );
     label(
         nav,
-        "Alt + 1–4　移動\nAlt + ↑↓　前後の項目\nA–D　選んで Enter\nAlt + M　相談",
+        tr!(
+            "Alt + 1–4　移動\nAlt + ↑↓　前後の項目\nA–D　選んで Enter\nAlt + M　相談",
+            "Alt + 1–4  Views\nAlt + ↑↓  Navigate\nA–D  Select, Enter\nAlt + M  Chat"
+        ),
         "shortcuts",
     );
 }
@@ -169,12 +193,18 @@ pub(super) fn recent(ui: &Rc<Ui>, w: &Value) {
     if changes.is_empty() {
         return;
     }
-    label(list, "最近の変更", "pane-title");
+    label(list, tr!("最近の変更", "Recent changes"), "pane-title");
     self::changes(list, changes.iter().rev().take(3), false);
-    button(ui, list, "引き継ぎを見る  →", false, |ui| {
-        ui.daily.page.set(3);
-        refresh(ui);
-    });
+    button(
+        ui,
+        list,
+        tr!("引き継ぎを見る  →", "View handoff →"),
+        false,
+        |ui| {
+            ui.daily.page.set(3);
+            refresh(ui);
+        },
+    );
 }
 
 pub(super) fn changes<'a>(list: &Panel, entries: impl Iterator<Item = &'a Value>, show_date: bool) {

@@ -3543,62 +3543,6 @@ fn add_block_tab(ui: &Rc<Ui>, block_id: &str, title: &str) {
     add_capture_tab(ui, "block", block_id, title, "▦");
 }
 
-/// Each button transmits exactly one key to the attempt shown in this tab.
-/// Enter and Escape are explicit actions, never inferred from captured text.
-fn worker_keys(ui: &Rc<Ui>, task: &str, attempt: &str) -> gtk4::Box {
-    let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    bar.add_css_class("worker-keys");
-    for (caption, key, hint) in [
-        ("↑", "up", "上へ"),
-        ("↓", "down", "下へ"),
-        ("←", "left", "左へ"),
-        ("→", "right", "右へ"),
-        ("Enter", "enter", "端末の選択を確定"),
-        ("Esc", "escape", "端末に Escape を送信"),
-    ] {
-        let button = gtk4::Button::with_label(caption);
-        button.set_tooltip_text(Some(hint));
-        let weak = Rc::downgrade(ui);
-        let params = json!({"task_id":task,"attempt_id":attempt,"key":key});
-        let controls = bar.downgrade();
-        button.connect_clicked(move |_| {
-            let (Some(ui), Some(controls)) = (weak.upgrade(), controls.upgrade()) else {
-                return;
-            };
-            if !controls.is_sensitive() {
-                return;
-            }
-            controls.set_sensitive(false);
-            let target = ui.clone();
-            let request = params.clone();
-            call_async(
-                &ui,
-                "send_worker_key",
-                params.clone(),
-                MUTATION_TIMEOUT,
-                move |result| {
-                    if let Err(e) = &result
-                        && terminal::legacy_key(&target, &request, key, &controls, e)
-                    {
-                        return;
-                    }
-                    controls.set_sensitive(true);
-                    if let Err(e) = result {
-                        mark_request_error(&target, &e);
-                        set_status(
-                            &target,
-                            &format!("端末キーの送信を確認できませんでした　{e}"),
-                        );
-                    }
-                    update_terminal_tabs(&target);
-                },
-            );
-        });
-        bar.append(&button);
-    }
-    bar
-}
-
 fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon: &str) {
     let attempt_id = (kind == "task")
         .then(|| {
@@ -3671,7 +3615,9 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str, icon:
     let controls = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     if kind != "log" {
         if let Some(attempt) = attempt_id.as_deref() {
-            controls.append(&worker_keys(ui, id, attempt));
+            controls.append(&terminal::controls(
+                ui, id, attempt, &scroll, &label, &entry,
+            ));
         }
         controls.append(&row);
         page.append(&controls);

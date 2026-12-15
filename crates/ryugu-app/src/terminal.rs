@@ -1,11 +1,17 @@
-//! Compatibility while a live local worker prevents restarting an older
-//! daemon. Only an explicit "unknown method" proves no key was delivered.
+//! Worker terminal keyboard controls. Older local daemons can use the
+//! Rex CLI only when an explicit "unknown method" proves no key was delivered.
 //! Never retry a timeout, a rejection, or a remote operation.
 use super::{
     ClientError, ConnectionKind, Ui, Value, can_mutate, gio, glib, set_status, update_terminal_tabs,
 };
+use gtk4::gdk::{Key, ModifierType};
 use gtk4::prelude::*;
-use std::rc::Rc;
+use serde_json::json;
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    rc::{Rc, Weak},
+};
 
 fn local_target<'a>(snap: &'a Value, task: &str, attempt: &str) -> Option<(&'a str, &'a str)> {
     let t = snap["tasks"]
@@ -38,17 +44,222 @@ fn local_target<'a>(snap: &'a Value, task: &str, attempt: &str) -> Option<(&'a s
     Some((session, block))
 }
 
-pub(super) fn legacy_key(
+fn navigation(key: Key, mods: ModifierType) -> Option<&'static str> {
+    if mods.intersects(
+        ModifierType::SHIFT_MASK
+            | ModifierType::CONTROL_MASK
+            | ModifierType::ALT_MASK
+            | ModifierType::SUPER_MASK
+            | ModifierType::META_MASK,
+    ) {
+        return None;
+    }
+    match key {
+        Key::Up | Key::KP_Up => Some("up"),
+        Key::Down | Key::KP_Down => Some("down"),
+        Key::Left | Key::KP_Left => Some("left"),
+        Key::Right | Key::KP_Right => Some("right"),
+        Key::Return | Key::KP_Enter => Some("enter"),
+        Key::Escape => Some("escape"),
+        _ => None,
+    }
+}
+
+// One in-flight request per terminal, including local compatibility sends.
+// An uncertain result invalidates any subsequent selection/confirmation.
+struct Keys {
+    ui: Weak<Ui>,
+    bar: glib::WeakRef<gtk4::Box>,
+    task: String,
+    attempt: String,
+    overflow: Cell<bool>,
+    pending: RefCell<VecDeque<&'static str>>,
+}
+
+impl Keys {
+    fn push(self: &Rc<Self>, key: &'static str) {
+        if self.overflow.get() {
+            return;
+        }
+        let mut queue = self.pending.borrow_mut();
+        if queue.len() >= 12 {
+            queue.truncate(1);
+            self.overflow.set(true);
+            if let Some(ui) = self.ui.upgrade() {
+                set_status(
+                    &ui,
+                    "端末入力が混み合っています。選択位置を確認してください。",
+                );
+            }
+            return;
+        }
+        queue.push_back(key);
+        if queue.len() == 1 {
+            drop(queue);
+            self.send();
+        }
+    }
+
+    fn send(self: &Rc<Self>) {
+        let (Some(ui), Some(bar)) = (self.ui.upgrade(), self.bar.upgrade()) else {
+            return;
+        };
+        if !bar.is_mapped() || !can_mutate(&ui) {
+            self.pending.borrow_mut().clear();
+            return;
+        }
+        let key = self.pending.borrow()[0];
+        let params = json!({"task_id":self.task,"attempt_id":self.attempt,"key":key});
+        let input = self.clone();
+        let target = ui.clone();
+        super::call_async(
+            &ui,
+            "send_worker_key",
+            params.clone(),
+            super::MUTATION_TIMEOUT,
+            move |result| {
+                if let Err(e) = &result {
+                    if legacy_key(&target, &params, key, &input, e) {
+                        return;
+                    }
+                    super::mark_request_error(&target, e);
+                    set_status(
+                        &target,
+                        &format!("端末キーの送信を確認できませんでした　{e}"),
+                    );
+                }
+                input.finish(&target, result.is_ok());
+            },
+        );
+    }
+
+    fn finish(self: &Rc<Self>, ui: &Rc<Ui>, ok: bool) {
+        let mut pending = self.pending.borrow_mut();
+        pending.pop_front();
+        self.overflow.set(false);
+        if !ok {
+            pending.clear();
+        }
+        let more = !pending.is_empty();
+        drop(pending);
+        if more {
+            self.send();
+        } else {
+            update_terminal_tabs(ui);
+        }
+    }
+}
+
+pub(super) fn controls(
+    ui: &Rc<Ui>,
+    task: &str,
+    attempt: &str,
+    screen: &gtk4::ScrolledWindow,
+    label: &gtk4::Label,
+    entry: &gtk4::Entry,
+) -> gtk4::Box {
+    let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    bar.add_css_class("worker-keys");
+    let input = Rc::new(Keys {
+        ui: Rc::downgrade(ui),
+        bar: bar.downgrade(),
+        task: task.into(),
+        attempt: attempt.into(),
+        overflow: Cell::default(),
+        pending: RefCell::default(),
+    });
+    for (caption, key, hint) in [
+        ("↑", "up", "上へ"),
+        ("↓", "down", "下へ"),
+        ("←", "left", "左へ"),
+        ("→", "right", "右へ"),
+        ("Enter", "enter", "端末の選択を確定"),
+        ("Esc", "escape", "端末に Escape を送信"),
+    ] {
+        let button = gtk4::Button::with_label(caption);
+        button.set_tooltip_text(Some(hint));
+        let input = input.clone();
+        button.connect_clicked(move |_| input.push(key));
+        bar.append(&button);
+    }
+    // A single click arms the input for this attempt only. Preserve selection
+    // and copy gestures on the terminal output.
+    let click = gtk4::EventControllerLegacy::new();
+    click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let weak = entry.downgrade();
+    let output = label.downgrade();
+    click.connect_event(move |_, event| {
+        if event.event_type() != gtk4::gdk::EventType::ButtonRelease
+            || event
+                .downcast_ref::<gtk4::gdk::ButtonEvent>()
+                .is_none_or(|ev| ev.button() != 1)
+        {
+            return glib::Propagation::Proceed;
+        }
+        let weak = weak.clone();
+        let output = output.clone();
+        glib::idle_add_local_once(move || {
+            if let (Some(entry), Some(label)) = (weak.upgrade(), output.upgrade())
+                && entry.is_mapped()
+                && label.selection_bounds().is_none()
+            {
+                entry.grab_focus_without_selecting();
+            }
+        });
+        glib::Propagation::Proceed
+    });
+    screen.add_controller(click);
+    entry.set_placeholder_text(Some("↑ ↓ ← →  Enter  Esc  ·  文字入力後は Enter で送信"));
+    let composing = Rc::new(Cell::new(false));
+    if let Some(text) = entry.delegate().and_downcast::<gtk4::Text>() {
+        let preedit = composing.clone();
+        text.connect_preedit_changed(move |_, s| preedit.set(!s.is_empty()));
+    }
+    let keys = gtk4::EventControllerKey::new();
+    keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let weak = entry.downgrade();
+    let enter_held = Rc::new(Cell::new(false));
+    let held = enter_held.clone();
+    let focus = gtk4::EventControllerFocus::new();
+    let reset = held.clone();
+    focus.connect_leave(move |_| reset.set(false));
+    entry.add_controller(focus);
+    keys.connect_key_released(move |_, key, _, _| {
+        if matches!(key, Key::Return | Key::KP_Enter) {
+            held.set(false);
+        }
+    });
+    keys.connect_key_pressed(move |_, key, _, mods| {
+        let Some(entry) = weak.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
+        let Some(name) = navigation(key, mods) else {
+            return glib::Propagation::Proceed;
+        };
+        if name == "enter" && enter_held.replace(true) {
+            return glib::Propagation::Stop;
+        }
+        if !entry.text().is_empty() || composing.get() {
+            return glib::Propagation::Proceed;
+        }
+        input.push(name);
+        glib::Propagation::Stop
+    });
+    entry.add_controller(keys);
+    bar
+}
+
+fn legacy_key(
     ui: &Rc<Ui>,
     params: &Value,
     key: &'static str,
-    bar: &gtk4::Box,
+    input: &Rc<Keys>,
     error: &ClientError,
 ) -> bool {
     if !matches!(error,ClientError::Daemon{code,message} if code=="invalid_argument" && message=="unknown method send_worker_key")
         || ui.profile.borrow().kind != ConnectionKind::Local
         || !can_mutate(ui)
-        || !bar.is_mapped()
+        || !input.bar.upgrade().is_some_and(|bar| bar.is_mapped())
     {
         return false;
     }
@@ -73,15 +284,15 @@ pub(super) fn legacy_key(
         key,
     ]);
     let ui = ui.clone();
-    let bar = bar.clone();
+    let input = input.clone();
     glib::spawn_future_local(async move {
         let ok =
             gio::spawn_blocking(move || cmd.output().is_ok_and(|out| out.status.success())).await;
-        bar.set_sensitive(true);
+
         if !matches!(ok, Ok(true)) {
             set_status(&ui, "Rex へのキー送信を確認できませんでした。");
         }
-        update_terminal_tabs(&ui);
+        input.finish(&ui, matches!(ok, Ok(true)));
     });
     true
 }
@@ -89,7 +300,22 @@ pub(super) fn legacy_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    #[test]
+    fn only_unmodified_navigation_reaches_the_worker() {
+        assert_eq!(
+            navigation(Key::KP_Enter, ModifierType::empty()),
+            Some("enter")
+        );
+        assert_eq!(navigation(Key::Down, ModifierType::empty()), Some("down"));
+        assert_eq!(
+            navigation(Key::Escape, ModifierType::empty()),
+            Some("escape")
+        );
+        assert_eq!(navigation(Key::Left, ModifierType::ALT_MASK), None);
+        assert_eq!(navigation(Key::Return, ModifierType::SHIFT_MASK), None);
+        assert_eq!(navigation(Key::c, ModifierType::CONTROL_MASK), None);
+        assert_eq!(navigation(Key::a, ModifierType::empty()), None);
+    }
     #[test]
     fn only_the_unique_current_local_attempt_is_eligible() {
         let mut snap = json!({"diagnostics":{"backend":"rex"},

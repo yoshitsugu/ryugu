@@ -37,8 +37,11 @@ Use **Alt+1** through **Alt+4** for Today, work status, reviews and handoff.
 The divider also accepts Left, Right and Home (reset).
 
 Click a running worker in the sidebar to open its terminal in the details
-area. Use the arrow, Enter and Esc buttons to navigate interactive prompts.
-Each click sends one key to the displayed attempt. Ryugu never answers a
+area. Click the terminal output or the input field to focus it. When the
+field is empty, arrow keys, Enter and Esc go to the running worker. While
+editing a message or composing with an IME, the field keeps those keys.
+Press Enter after typing to submit the message. The on-screen buttons
+also send one key each to the displayed attempt. Ryugu never answers a
 trust prompt automatically. Older local daemons without key support can
 use the local Rex CLI when the live block is uniquely identified.
 Use **概要へ戻る** to return to the task without closing its terminal. See the [daily workflow guide](docs/DAILY-WORKFLOW-PLAN.md).

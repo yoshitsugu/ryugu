@@ -54,14 +54,28 @@ impl MultilineInput {
         };
         let weak_scroll = scroll.downgrade();
         let weak_placeholder = input.placeholder.downgrade();
+        let weak_view = input.view.downgrade();
         input.view.buffer().connect_changed(move |buffer| {
             if let Some(placeholder) = weak_placeholder.upgrade() {
                 placeholder.set_visible(buffer.char_count() == 0);
             }
-            if let Some(scroll) = weak_scroll.upgrade() {
-                let lines = (buffer.line_count()).clamp(1, MAX_LINES);
-                scroll.set_height_request(lines * LINE_HEIGHT + PADDING);
-            }
+            // Height follows display lines, including wrapping, so a
+            // pasted paragraph without newlines still grows. The end
+            // iterator's location is only valid after layout, hence
+            // the idle callback.
+            let weak_scroll = weak_scroll.clone();
+            let weak_view = weak_view.clone();
+            gtk4::glib::idle_add_local_once(move || {
+                let (Some(scroll), Some(view)) = (weak_scroll.upgrade(), weak_view.upgrade())
+                else {
+                    return;
+                };
+                let buffer = view.buffer();
+                let (y, height) = view.line_yrange(&buffer.end_iter());
+                let display = ((y + height) / LINE_HEIGHT).clamp(1, MAX_LINES);
+                let logical = buffer.line_count().clamp(1, MAX_LINES);
+                scroll.set_height_request(display.max(logical) * LINE_HEIGHT + PADDING);
+            });
         });
         input
     }
@@ -110,6 +124,7 @@ impl MultilineInput {
     /// `TextView`, which inserts a newline.
     pub fn connect_send<F: Fn() + 'static>(&self, f: F) {
         let send = Rc::new(f);
+        let view = self.view.downgrade();
         let keys = gtk4::EventControllerKey::new();
         keys.set_propagation_phase(gtk4::PropagationPhase::Bubble);
         keys.connect_key_pressed(move |_, key, _, state| {
@@ -118,6 +133,13 @@ impl MultilineInput {
             let ctrl = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
             if enter && !shift && !ctrl {
                 send();
+                gtk4::glib::Propagation::Stop
+            } else if ctrl && matches!(key, gtk4::gdk::Key::j | gtk4::gdk::Key::J) {
+                // Explicit newline; do not rely on the TextView's
+                // default key bindings for Ctrl+J.
+                if let Some(view) = view.upgrade() {
+                    view.buffer().insert_at_cursor("\n");
+                }
                 gtk4::glib::Propagation::Stop
             } else {
                 gtk4::glib::Propagation::Proceed

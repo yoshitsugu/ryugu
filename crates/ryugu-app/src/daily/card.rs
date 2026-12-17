@@ -286,6 +286,7 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
                 submit(ui, "answer_inbox", params);
             },
         );
+        let send_button = send.clone();
         let update = move |entry: &crate::multiline::MultilineInput| {
             let ready = !entry.text().trim().is_empty();
             send.set_sensitive(ready);
@@ -297,6 +298,7 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
         };
         update(&entry);
         entry.connect_changed(update);
+        entry.connect_send(move || send_button.emit_clicked());
         batch(ui, row, &entry);
     } else if row["kind"] == "permission" {
         label(

@@ -576,7 +576,7 @@ fn switch_space(ui: &Rc<Ui>, id: &str) {
                 selected_request: st.selected_request.take(),
                 selected_task: st.selected_task.take(),
                 selected_worker: st.selected_worker.take(),
-                draft: ui.chat_entry.text().to_string(),
+                draft: ui.chat_entry.text(),
                 operation_id: st.manager_operation_id.take(),
                 // Passing through before its chat was drawn keeps where it
                 // was left.

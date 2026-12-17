@@ -247,7 +247,7 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
         compare(ui, row, &base);
     } else if matches!(field(row, "kind"), "question" | "reception_question") {
         compare(ui, row, &base);
-        let entry = gtk4::Entry::new();
+        let entry = crate::multiline::MultilineInput::new();
         entry.set_placeholder_text(Some(tr!("自由に回答…", "Type your answer…")));
         let id = field(row, "request_id").to_owned();
         if let Some(draft) = ui.daily.drafts.borrow().get(&id) {
@@ -256,13 +256,10 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
         let weak = Rc::downgrade(ui);
         entry.connect_changed(move |e| {
             if let Some(ui) = weak.upgrade() {
-                ui.daily
-                    .drafts
-                    .borrow_mut()
-                    .insert(id.clone(), e.text().to_string());
+                ui.daily.drafts.borrow_mut().insert(id.clone(), e.text());
             }
         });
-        p.append(&entry);
+        p.append(entry.widget());
         let args = base.clone();
         let input = entry.clone();
         let recommended = ui
@@ -284,12 +281,13 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
                     return;
                 }
                 let mut params = args.clone();
-                params["answer"] = json!({"text":text.as_str()});
+                params["answer"] = json!({"text":text});
                 params["space"] = ui.state.borrow().snapshot["space"]["space_id"].clone();
                 submit(ui, "answer_inbox", params);
             },
         );
-        let update = move |entry: &gtk4::Entry| {
+        let send_button = send.clone();
+        let update = move |entry: &crate::multiline::MultilineInput| {
             let ready = !entry.text().trim().is_empty();
             send.set_sensitive(ready);
             if ready && !recommended {
@@ -300,6 +298,7 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
         };
         update(&entry);
         entry.connect_changed(update);
+        entry.connect_send(move || send_button.emit_clicked());
         batch(ui, row, &entry);
     } else if row["kind"] == "permission" {
         label(
@@ -412,7 +411,7 @@ pub(super) fn original(p: &Panel, s: &Value, row: &Value) {
     }
 }
 
-fn batch(ui: &Rc<Ui>, row: &Value, entry: &gtk4::Entry) {
+fn batch(ui: &Rc<Ui>, row: &Value, entry: &crate::multiline::MultilineInput) {
     let st = ui.state.borrow();
     let candidates = briefing::recipients(&st.snapshot, row);
     if candidates.is_empty() {
@@ -504,7 +503,7 @@ fn batch(ui: &Rc<Ui>, row: &Value, entry: &gtk4::Entry) {
         submit(
             &ui,
             "answer_questions",
-            json!({"space":space,"targets":targets,"text":text.as_str()}),
+            json!({"space":space,"targets":targets,"text":text}),
         );
     });
     body.append(&send);

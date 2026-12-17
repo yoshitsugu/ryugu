@@ -35,7 +35,9 @@ Rules for the review worker:
 
 The manager detects a PR from a worker's result and enqueues the
 review automatically; merge readiness is not reported until the
-review is back. See the manager prompt and
+review is back. One review per PR head: the reviewer's own result
+never triggers another review, and new commits after a review need
+a fresh one. See the manager prompt and
 [MANAGER.md](MANAGER.md).
 
 ### Auxiliary: flag detection in the diff view
@@ -65,3 +67,6 @@ methods.
 - Each PR costs one extra review run. Trivial PRs still pay it;
   skipping the gate is the operator's explicit decision, recorded
   as such, not a default.
+- The gate fires when a worker result reports the PR URL. A worker
+  that hides the PR itself does not trigger it; the daemon has no
+  GitHub integration of its own to notice independently.

@@ -1903,6 +1903,15 @@ fn handle_method(
         "reception_send" => {
             require(role, &[Role::Operator])?;
             let body = param_str(params, "body")?;
+            // The manager input travels as a command argument; cap it
+            // well below OS argument limits so a long paste fails
+            // here with a clear error instead of at spawn time.
+            if body.len() > 64 * 1024 {
+                return Err((
+                    "invalid_argument",
+                    "message is too long (64 KiB limit)".into(),
+                ));
+            }
             let operation_id = params.get("operation_id").and_then(|v| v.as_str());
             let space = param_space(daemon, params)?;
             let space_host = daemon.lock_store().space(&space).map_err(store_err)?["default_host"]

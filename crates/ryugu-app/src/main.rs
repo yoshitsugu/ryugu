@@ -7,6 +7,7 @@
 
 #[macro_use]
 mod language;
+mod multiline;
 use language::Language;
 mod attention;
 mod daily;
@@ -146,7 +147,7 @@ struct Ui {
     callbacks: RefCell<HashMap<u64, Callback>>,
     chat_list: gtk4::ListBox,
     chat_scroll: gtk4::ScrolledWindow,
-    chat_entry: gtk4::Entry,
+    chat_entry: multiline::MultilineInput,
     placement_dropdown: gtk4::DropDown,
     chat_send: gtk4::Button,
     inbox_list: gtk4::ListBox,
@@ -1110,11 +1111,8 @@ fn build_ui(app: &adw::Application) {
     chat_scroll.vadjustment().connect_value_changed(move |adj| {
         position.set(spaces::ChatAt::read(adj));
     });
-    let chat_entry = gtk4::Entry::new();
-    crate::language::bind(&chat_entry, |w| {
-        w.set_placeholder_text(Some(tr!("Chief に相談…", "Ask Chief…")));
-    });
-    chat_entry.set_hexpand(true);
+    let chat_entry = multiline::MultilineInput::new();
+    chat_entry.set_placeholder_text(Some(tr!("Chief に相談…", "Ask Chief…")));
     let placement_dropdown = gtk4::DropDown::from_strings(&["⌂ local"]);
     placement_dropdown.set_width_request(112);
     crate::language::bind(&placement_dropdown, |w| {
@@ -1124,9 +1122,10 @@ fn build_ui(app: &adw::Application) {
     chat_send.add_css_class("suggested-action");
     chat_send.set_width_request(28);
     let chat_input_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    chat_input_row.set_height_request(34);
+    placement_dropdown.set_valign(gtk4::Align::End);
+    chat_send.set_valign(gtk4::Align::End);
     chat_input_row.append(&placement_dropdown);
-    chat_input_row.append(&chat_entry);
+    chat_input_row.append(chat_entry.widget());
     chat_input_row.append(&chat_send);
     let chat_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     // A button only so that, with spaces, it can open their menu; a daemon
@@ -1773,7 +1772,7 @@ fn build_ui(app: &adw::Application) {
         let ui2 = Rc::clone(&ui);
         let entry = chat_entry.clone();
         let send = move || {
-            let text = entry.text().to_string();
+            let text = entry.text();
             if text.trim().is_empty() || ui2.chat_sending.get() {
                 return;
             }
@@ -1812,7 +1811,7 @@ fn build_ui(app: &adw::Application) {
                         ui3.state.borrow_mut().manager_operation_id = None;
 
                         show_manager_busy(&ui3, true);
-                        if entry2.text().as_str() == text {
+                        if entry2.text() == text {
                             entry2.set_text("");
                         }
                         force_refresh(&ui3);
@@ -1847,7 +1846,7 @@ fn build_ui(app: &adw::Application) {
         };
         let send2 = send.clone();
         chat_send.connect_clicked(move |_| send2());
-        chat_entry.connect_activate(move |_| send());
+        chat_entry.connect_send(send);
     }
     {
         let ui2 = Rc::clone(&ui);

@@ -548,6 +548,26 @@ fn run_ssh(host: &RexHost, script: &str, stdin: Option<&str>) -> Result<String, 
     }
 }
 
+/// Paths carrying assume-unchanged or skip-worktree. `git ls-files -v`
+/// prints a lowercase tag for assume-unchanged and `S` for
+/// skip-worktree; both make a modified tracked file vanish from
+/// `git status` and `git diff`, so the review diff can silently omit
+/// real changes. Detection only: the flags are never cleared here,
+/// because they also have legitimate uses and clearing one is the
+/// operator's call.
+fn flagged_paths(ls_files_v: &str) -> Vec<String> {
+    ls_files_v
+        .lines()
+        .filter_map(|line| {
+            let (tag, path) = line.split_at_checked(1)?;
+            let tag = tag.chars().next()?;
+            (tag == 'S' || tag.is_ascii_lowercase())
+                .then(|| path.trim_start().to_owned())
+                .filter(|path| !path.is_empty())
+        })
+        .collect()
+}
+
 fn worker_diff_value(daemon: &Daemon, worker_id: &str) -> Result<Value, (&'static str, String)> {
     const MAX_DIFF: usize = 4 * 1024 * 1024;
     let context = daemon
@@ -556,18 +576,22 @@ fn worker_diff_value(daemon: &Daemon, worker_id: &str) -> Result<Value, (&'stati
         .map_err(store_err)?;
     let host_name = context["host"].as_str().unwrap_or("local");
     let worktree = context["worktree_path"].as_str();
-    let (status, diff) = match worktree {
+    let (status, diff, flagged) = match worktree {
         Some(wt) if host_name != "local" => {
             let host = rex_host(daemon, host_name)
                 .ok_or(("invalid_argument", format!("unknown host {host_name}")))?;
             let script = format!(
-                "cd {} || exit 1; git status --porcelain || exit 1; echo __RYUGU_DIFF__; git diff HEAD || exit 1; git ls-files --others --exclude-standard | head -50 | while IFS= read -r f; do git diff --no-index -- /dev/null \"$f\"; rc=$?; [ $rc -le 1 ] || exit 1; done",
+                "cd {} || exit 1; git status --porcelain || exit 1; echo __RYUGU_FLAGS__; git ls-files -v || exit 1; echo __RYUGU_DIFF__; git diff HEAD || exit 1; git ls-files --others --exclude-standard | head -50 | while IFS= read -r f; do git diff --no-index -- /dev/null \"$f\"; rc=$?; [ $rc -le 1 ] || exit 1; done",
                 shell_quote(wt)
             );
             let out = run_ssh(host, &script, None).map_err(|e| ("internal", e))?;
-            out.split_once("__RYUGU_DIFF__\n")
-                .map(|(a, b)| (a.to_owned(), b.to_owned()))
-                .ok_or(("internal", "remote diff output was malformed".into()))?
+            let (status, rest) = out
+                .split_once("__RYUGU_FLAGS__\n")
+                .ok_or(("internal", "remote diff output was malformed".into()))?;
+            let (flags, diff) = rest
+                .split_once("__RYUGU_DIFF__\n")
+                .ok_or(("internal", "remote diff output was malformed".into()))?;
+            (status.to_owned(), diff.to_owned(), flagged_paths(flags))
         }
         Some(wt) => {
             let run = |args: &[&str], allow_difference: bool| {
@@ -591,6 +615,7 @@ fn worker_diff_value(daemon: &Daemon, worker_id: &str) -> Result<Value, (&'stati
                 }
             };
             let status = run(&["status", "--porcelain"], false)?;
+            let flagged = flagged_paths(&run(&["ls-files", "-v"], false)?);
             let mut diff = run(&["diff", "HEAD"], false)?;
             let untracked = run(&["ls-files", "--others", "--exclude-standard"], false)?;
             for path in untracked.lines().take(50).filter(|path| !path.is_empty()) {
@@ -599,13 +624,15 @@ fn worker_diff_value(daemon: &Daemon, worker_id: &str) -> Result<Value, (&'stati
                     true,
                 )?);
             }
-            (status, diff)
+            (status, diff, flagged)
         }
-        None => (String::new(), String::new()),
+        None => (String::new(), String::new(), Vec::new()),
     };
     // Fingerprint the full diff, even when the response is truncated,
-    // so a comment cannot silently target unseen changes.
-    let fingerprint = sha256_hex(format!("{status}\0{diff}").as_bytes());
+    // so a comment cannot silently target unseen changes. Flagged
+    // paths are part of it: a diff reviewed while a flag hid a change
+    // must not match the same diff after the flag is cleared.
+    let fingerprint = sha256_hex(format!("{status}\0{diff}\0{}", flagged.join("\n")).as_bytes());
     let truncated = diff.len() > MAX_DIFF;
     let diff = if truncated {
         let mut end = MAX_DIFF;
@@ -634,6 +661,7 @@ fn worker_diff_value(daemon: &Daemon, worker_id: &str) -> Result<Value, (&'stati
         "attempt_id": context["attempt_id"],
         "base_commit": context["base_commit"],
         "status": status,
+        "flagged_paths": flagged,
         "diff": diff,
         "fingerprint": fingerprint,
         "truncated": truncated,
@@ -4024,6 +4052,19 @@ fn prepare_remote_and_spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flagged_paths_picks_assume_unchanged_and_skip_worktree() {
+        // `git ls-files -v` tags: H cached, h assume-unchanged,
+        // S skip-worktree, lowercase generally means assume-unchanged.
+        let out = "H src/main.rs\nh src/hidden.rs\nS config/local.toml\nM src/staged.rs\n";
+        assert_eq!(
+            flagged_paths(out),
+            vec!["src/hidden.rs", "config/local.toml"]
+        );
+        assert_eq!(flagged_paths(""), Vec::<String>::new());
+        assert_eq!(flagged_paths("H only.rs\n"), Vec::<String>::new());
+    }
 
     #[test]
     fn manager_keeps_task_order_and_limits_recent_evidence() {

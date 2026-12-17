@@ -1515,7 +1515,7 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
         }
         if let Some(summary) = row["result"]["summary"].as_str() {
             label(p, tr!("結果", "Result"), "heading");
-            report::render(p, summary, &row["digest"]);
+            report::render(p, summary, &row["digest"], row["digest_pending"] == true);
         }
     } else {
         label(

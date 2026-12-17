@@ -80,7 +80,18 @@ fn priority(p: &Panel, body: &str, links: &Links) {
     );
 }
 
-pub(super) fn render(p: &Panel, summary: &str, digest: &super::Value) {
+pub(super) fn render(p: &Panel, summary: &str, digest: &super::Value, digest_pending: bool) {
+    if digest_pending && digest["lead"].as_str().is_none() {
+        // Raw output stays readable, dimmed, until the digest
+        // replaces it. Not folded: the operator may be reading it.
+        label(
+            p,
+            tr!("Chief が要約中…", "Chief is summarizing…"),
+            "brief-note",
+        );
+        Links::new(summary).label(p, summary, "brief-note", true);
+        return;
+    }
     let links = Links::new(summary);
     if let Some(lead) = digest["lead"].as_str() {
         label(p, tr!("Chief の要約", "Chief summary"), "brief-head");

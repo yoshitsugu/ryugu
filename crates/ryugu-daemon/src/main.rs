@@ -68,6 +68,9 @@ struct RexHost {
 
 struct Daemon {
     digests: Option<std::sync::mpsc::SyncSender<String>>,
+    /// Attempts whose digest is queued or being produced. Memory
+    /// only: a restart clears it, so "summarizing" can never stick.
+    digest_pending: Mutex<std::collections::HashSet<String>>,
     store: Mutex<Store>,
     backend: Box<dyn WorkerBackend>,
     cfg: Config,
@@ -1282,6 +1285,7 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         .is_some_and(|arg| arg == "claude-manager");
     let daemon = Arc::new(Daemon {
         digests: built_in.then_some(sender),
+        digest_pending: Mutex::new(std::collections::HashSet::new()),
         store: Mutex::new(store),
         backend: if cfg.backend_kind == "rex" {
             Box::new(
@@ -1320,6 +1324,7 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                 if let Err(reason) = digest::summarize(&d, &attempt) {
                     eprintln!("manager digest unavailable: {reason}");
                 }
+                lock_unpoisoned(&d.digest_pending, "digest pending").remove(&attempt);
             }
         });
     }
@@ -1732,6 +1737,21 @@ fn handle_method(
             snap["todo_reminders_supported"] = json!(true);
             if params["workflow"] == true {
                 snap["workflow"] = store.workflow_snapshot(&space).map_err(store_err)?;
+            }
+            {
+                let pending = lock_unpoisoned(&daemon.digest_pending, "digest pending");
+                if let Some(tasks) = snap["tasks"].as_array_mut() {
+                    for task in tasks {
+                        let attempt = task["attempt"]["attempt_id"].as_str().unwrap_or_default();
+                        task["digest_pending"] = json!(pending.contains(attempt));
+                    }
+                }
+                if let Some(reviews) = snap["workflow"]["reviews"].as_array_mut() {
+                    for review in reviews {
+                        let attempt = review["attempt_id"].as_str().unwrap_or_default();
+                        review["digest_pending"] = json!(pending.contains(attempt));
+                    }
+                }
             }
             if let Some(workers) = snap["workers"].as_array_mut() {
                 for worker in workers {
@@ -2508,8 +2528,10 @@ fn handle_method(
                 .map_err(store_err)?;
             if let Some(sender) = &daemon.digests
                 && digest::needed(&result)
+                && sender.try_send(attempt_id.to_owned()).is_ok()
             {
-                let _ = sender.try_send(attempt_id.to_owned());
+                lock_unpoisoned(&daemon.digest_pending, "digest pending")
+                    .insert(attempt_id.to_owned());
             }
             Ok(receipt)
         }

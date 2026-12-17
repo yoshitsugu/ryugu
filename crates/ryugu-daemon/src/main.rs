@@ -2528,10 +2528,15 @@ fn handle_method(
                 .map_err(store_err)?;
             if let Some(sender) = &daemon.digests
                 && digest::needed(&result)
-                && sender.try_send(attempt_id.to_owned()).is_ok()
             {
+                // Register before queueing: the digest thread may
+                // finish and clear the entry before a later insert
+                // would run, leaving "summarizing" stuck on.
                 lock_unpoisoned(&daemon.digest_pending, "digest pending")
                     .insert(attempt_id.to_owned());
+                if sender.try_send(attempt_id.to_owned()).is_err() {
+                    lock_unpoisoned(&daemon.digest_pending, "digest pending").remove(attempt_id);
+                }
             }
             Ok(receipt)
         }

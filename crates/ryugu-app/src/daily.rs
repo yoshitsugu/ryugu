@@ -1757,6 +1757,31 @@ fn last_lines(log: &str) -> String {
 // A reload replaces the entire bar. A late reply only changes the old
 // button, never the button belonging to a newer diff.
 pub fn diff_review_bar(ui: &Rc<Ui>, bar: &Panel, worker: &str, diff: &Value) {
+    // Assume-unchanged / skip-worktree flags hide modified tracked
+    // files from status and diff. Warn only; clearing a flag is the
+    // operator's call, and the diff below may be incomplete.
+    let flagged = diff["flagged_paths"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if !flagged.is_empty() {
+        let paths = flagged
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        label(
+            bar,
+            &format!(
+                "{} {paths}",
+                tr!(
+                    "gitフラグで差分に出ていない可能性があります:",
+                    "Hidden from this diff by a git flag, possibly:"
+                )
+            ),
+            "warning",
+        );
+    }
     if diff["truncated"] == true {
         label(
             bar,

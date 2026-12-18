@@ -91,7 +91,8 @@ fn usage() {
          \x20         todo-update --request ID --revision N [--title TEXT] [--body TEXT | --append-body TEXT] [--priority A|B|C] [--state todo|waiting] [--link URL]... [--external-id ID]...\n\
          \x20                     [--clear-body] [--clear-priority] [--clear-state] [--clear-links] [--clear-external-ids] [--space NAME]\n\
          \x20         todo-done|todo-cancel|todo-reopen --request ID --revision N [--space NAME]\n\
-         \x20         todo-candidates --file PATH|- [--space NAME] | schedule-collect --schedule ID [--off]\n\
+         \x20                     [--wait-on EXTERNAL_ID [--last-seen MESSAGE_ID] | --clear-waiting-on]\n\
+         \x20         todo-candidates --file PATH|- [--space NAME] | todo-waits [--space NAME] | schedule-collect --schedule ID [--off]\n\
          \x20         answer --request ID --revision N (--decision allow|deny | --text TEXT)\n\
          \x20         cancel|hold|resume|retry|end-standby --task ID\n\
          \x20         priority --task ID --priority N\n\
@@ -301,6 +302,19 @@ fn todo_fields(
             return Err("--external-id requires a value (use --external-id=ID)".into());
         }
         fields.insert("external_ids".into(), json!(ids));
+    }
+    if opts.contains_key("clear-waiting-on") {
+        fields.insert("waiting_on".into(), Value::Null);
+    } else if let Some(id) = opts.get("wait-on") {
+        if id == BARE_FLAG {
+            return Err("--wait-on requires a value (use --wait-on=ID)".into());
+        }
+        let mut waiting = json!({"external_id": id});
+        if let Some(seen) = opts.get("last-seen") {
+            waiting["last_seen"] = json!(seen);
+        }
+        fields.insert("waiting_on".into(), waiting);
+        fields.entry("state").or_insert(json!("waiting"));
     }
     Ok(fields)
 }
@@ -745,9 +759,18 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
                 op("submit_todo_candidates", &in_space(opts, params))?
             };
             println!(
-                "added {} updated {} reopen {} unchanged {}",
-                v["added"], v["updated"], v["reopen"], v["unchanged"]
+                "added {} updated {} replied {} reopen {} unchanged {}",
+                v["added"], v["updated"], v["replied"], v["reopen"], v["unchanged"]
             );
+            Ok(())
+        }
+        "todo-waits" => {
+            let v = if std::env::var_os("RYUGU_ATTEMPT_ID").is_some() {
+                worker("awaited_replies", json!({}))?
+            } else {
+                op("awaited_replies", &in_space(opts, json!({})))?
+            };
+            println!("{v}");
             Ok(())
         }
         "schedule-collect" => {
@@ -2087,6 +2110,14 @@ mod tests {
         assert!(todo_fields(&opts, false).is_err());
         let opts = parse_opts(&args(&["--external-id", "--external-id=a"]));
         assert!(todo_fields(&opts, true).is_err());
+
+        let opts = parse_opts(&args(&["--wait-on=slack:T/C/1.0", "--last-seen=1.0"]));
+        let fields = todo_fields(&opts, true).unwrap();
+        assert_eq!(
+            fields["waiting_on"],
+            json!({"external_id": "slack:T/C/1.0", "last_seen": "1.0"})
+        );
+        assert_eq!(fields["state"], "waiting");
     }
 
     #[test]

@@ -144,7 +144,11 @@ as short Markdown under these headings when they apply: what to do, why
 today, steps, links, who is being waited on. update changes only the
 fields you include; null clears priority or links. Set state to waiting
 when the user says they are waiting for someone else's reply, and back to
-todo when they say the reply arrived. snooze takes a local time after
+todo when they say the reply arrived. When they name the thread or issue
+they are waiting on, also set "waiting_on":{"external_id":"..."} using the
+same ID form as its link (for example "slack:TEAM/CHANNEL/TS" or
+"github:owner/repo#12"), so a collection run can return the TODO when a
+reply arrives. snooze takes a local time after
 input.now in the same format and within 31 days.
 When you enqueue work for a TODO, set todo_id on the enqueue so the task is
 linked to it. When the user later asks about that TODO, read the results of

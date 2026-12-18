@@ -1203,6 +1203,7 @@ fn change_kind(e: &Value) -> String {
             "state" => tr!("状態", "state"),
             "links" => tr!("リンク", "links"),
             "external_ids" => tr!("外部 ID", "external IDs"),
+            "waiting_on" => tr!("返事を待つ相手先", "awaited thread"),
             other => other,
         })
         .collect::<Vec<_>>()

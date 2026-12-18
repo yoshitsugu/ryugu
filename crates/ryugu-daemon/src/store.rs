@@ -596,7 +596,14 @@ pub const SPACE_COLORS: &[&str] = &[
 const SPACE_INSTRUCTIONS_MAX_CHARS: usize = 4000;
 /// Optional TODO payload fields a caller may set or clear directly.
 const CHIEF_TODO_LINKS: usize = 4;
-const TODO_FIELDS: [&str; 5] = ["body", "priority", "state", "links", "external_ids"];
+const TODO_FIELDS: [&str; 6] = [
+    "body",
+    "priority",
+    "state",
+    "links",
+    "external_ids",
+    "waiting_on",
+];
 
 /// Settings key of the alerts that wait for a space's next user message.
 fn pending_alerts_key(space: &SpaceId) -> String {
@@ -2488,6 +2495,23 @@ impl Store {
         }
         Self::validate_string_list(payload, "links", 2 * 1024)?;
         Self::validate_string_list(payload, "external_ids", 512)?;
+        if let Some(waiting) = payload.get("waiting_on") {
+            let text = |key: &str| waiting.get(key).map(|v| v.as_str().unwrap_or(""));
+            let known = waiting.as_object().is_some_and(|map| {
+                map.keys()
+                    .all(|key| key == "external_id" || key == "last_seen")
+            });
+            let valid = |id: &str| !id.is_empty() && id.trim() == id && id.len() <= 512;
+            if !known
+                || !text("external_id").is_some_and(valid)
+                || !text("last_seen").is_none_or(valid)
+            {
+                return rejected(
+                    "invalid_argument",
+                    "waiting_on needs external_id and may have last_seen, each a string up to 512 bytes",
+                );
+            }
+        }
         // IDs are compared byte for byte, so stray whitespace or a
         // repeated entry would defeat the one-open-TODO rule.
         let ids = payload["external_ids"]
@@ -2503,6 +2527,22 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// The reply to a waiting TODO is found by external ID, so the
+    /// thread it waits on is always one of its IDs.
+    fn adopt_waiting_id(payload: &mut Value) {
+        let Some(id) = payload["waiting_on"]["external_id"]
+            .as_str()
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        match payload["external_ids"].as_array_mut() {
+            Some(ids) if ids.iter().any(|known| known == id.as_str()) => {}
+            Some(ids) => ids.push(json!(id)),
+            None => payload["external_ids"] = json!([id]),
+        }
     }
 
     fn validate_string_list(payload: &Value, key: &str, max_bytes: usize) -> StoreResult<()> {
@@ -2590,6 +2630,7 @@ impl Store {
                 }
             }
         }
+        Self::adopt_waiting_id(&mut payload);
         Self::validate_todo_payload(&payload)?;
         // Outside the insert's transaction: the store is the only
         // connection and is held by `&mut self` across both calls.
@@ -2684,9 +2725,10 @@ impl Store {
             previous.insert(key.clone(), old.unwrap_or(Value::Null));
         }
 
-        let payload = Value::Object(payload);
+        let mut payload = Value::Object(payload);
+        Self::adopt_waiting_id(&mut payload);
         Self::validate_todo_payload(&payload)?;
-        if obj.contains_key("external_ids") {
+        if obj.contains_key("external_ids") || obj.contains_key("waiting_on") {
             Self::require_free_external_ids(&tx, space, &payload, Some(request_id))?;
         }
 

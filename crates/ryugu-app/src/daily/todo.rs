@@ -128,7 +128,10 @@ fn preview(ui: &Rc<Ui>, row: &Value, base: &Value, id: &str) {
         meta.push(tr_format!("優先度 {priority}", "Priority {priority}"));
     }
     if q["state"] == "waiting" {
-        meta.push(tr!("返事待ち", "Waiting for a reply").to_owned());
+        meta.push(match q["waiting_on"]["external_id"].as_str() {
+            Some(thread) => tr_format!("返事待ち（{thread}）", "Waiting for a reply ({thread})"),
+            None => tr!("返事待ち", "Waiting for a reply").to_owned(),
+        });
     }
     label(p, &meta.join("　·　"), "brief-note");
     let closed = row["closed"] == true;

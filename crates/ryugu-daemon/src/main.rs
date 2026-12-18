@@ -2457,13 +2457,13 @@ fn handle_method(
                 .map_err(store_err)?;
             // One chat line per run that found something, instead of a
             // notification for every run.
-            if intake.added + intake.reopen > 0 {
+            if intake.added + intake.reopen + intake.replied > 0 {
                 let _ = store.add_reception_message(
                     &space,
                     "reception",
                     &format!(
-                        "Collection: {} TODO(s) added, {} closed TODO(s) have new activity.",
-                        intake.added, intake.reopen
+                        "Collection: {} TODO(s) added, {} awaited reply(ies) arrived, {} closed TODO(s) have new activity.",
+                        intake.added, intake.replied, intake.reopen
                     ),
                     None,
                 );
@@ -2471,9 +2471,26 @@ fn handle_method(
             Ok(json!({
                 "added": intake.added,
                 "updated": intake.updated,
+                "replied": intake.replied,
                 "reopen": intake.reopen,
                 "unchanged": intake.unchanged,
             }))
+        }
+        "awaited_replies" => {
+            require(role, &[Role::Operator, Role::Worker])?;
+            let space = if *role == Role::Worker {
+                daemon
+                    .lock_store()
+                    .collector_space(param_str(params, "attempt_id")?, worker_token)
+                    .map_err(store_err)?
+            } else {
+                param_space(daemon, params)?
+            };
+            daemon
+                .lock_store()
+                .awaited_replies(&space)
+                .map(Value::from)
+                .map_err(store_err)
         }
         "dismiss_reopen_candidate" => {
             require(role, &[Role::Operator])?;
@@ -3576,7 +3593,7 @@ fn manager_todo_op(store: &mut Store, space: &SpaceId, action: &Value) -> Result
     if op == "create" {
         let title = action["title"].as_str().unwrap_or("").trim();
         let mut extra = serde_json::Map::new();
-        for key in ["body", "priority", "state", "links"] {
+        for key in ["body", "priority", "state", "links", "waiting_on"] {
             if let Some(value) = action.get(key) {
                 extra.insert(key.to_owned(), value.clone());
             }
@@ -3600,7 +3617,7 @@ fn manager_todo_op(store: &mut Store, space: &SpaceId, action: &Value) -> Result
         ),
         "update" | "append_body" => {
             let keys: &[&str] = if op == "update" {
-                &["title", "priority", "state", "links"]
+                &["title", "priority", "state", "links", "waiting_on"]
             } else {
                 &[]
             };

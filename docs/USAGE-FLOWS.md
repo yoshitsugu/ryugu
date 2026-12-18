@@ -247,6 +247,15 @@ trackers and keep the TODO list current.
    get one chat line only when TODOs were added or flagged. A run that
    names a source it could not read stays in Review.
 
+To wait for a reply, send the message yourself, then register the
+thread on the TODO:
+`ryugu-cli todo-update --request ID --revision N --wait-on slack:TEAM/CHANNEL/TS --last-seen TS`
+(or tell Chief which thread you are waiting on). The TODO shows as
+waiting. A collection run reads the awaited threads with
+`ryugu-cli todo-waits`; when someone else has replied after `last_seen`,
+the TODO returns to `todo` with the gist of the reply appended, once per
+reply. Ryugu does not send messages and does not restart work by itself.
+
 The same intake imports an existing list: write the candidates as JSON
 and run `ryugu-cli todo-candidates --file list.json --space NAME` as the
 operator. External IDs make a rerun change nothing.

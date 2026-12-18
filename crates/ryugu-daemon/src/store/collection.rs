@@ -8,7 +8,8 @@ use super::{
 };
 
 const MAX_CANDIDATES: usize = 100;
-const CANDIDATE_FIELDS: [&str; 7] = [
+const CANDIDATE_FIELDS: [&str; 8] = [
+    "reply",
     "external_ids",
     "title",
     "body",
@@ -26,6 +27,7 @@ Each candidate: {"external_ids":["slack:TEAM/CHANNEL/TS"],"title":"...","body":"
 - external_ids (required): stable IDs of the source item, the same on every run, such as "github:owner/repo#12", "jira:SITE/ABC-123", "slack:TEAM/CHANNEL/TS", "gmail:THREAD_ID". List every ID when one action appears in several places.
 - title, body, priority: used only when the TODO is new. An existing TODO keeps what the user wrote.
 - update: a short dated note of what changed. It is appended to an existing TODO once.
+- reply: run `ryugu-cli todo-waits` first. It prints the threads the user is waiting on as {"external_id","last_seen"}. For each, look for messages after last_seen written by someone other than the user. If there is one, report a candidate with that external_id, "reply":{"last_seen":"ID of the newest such message"} and the gist of the reply in update. Without a new reply, report nothing for it.
 - new_activity: true only when someone else acted on the item after the previous run. A TODO the user already closed is then shown to them as a candidate to reopen; it is never reopened for them.
 Report only what is in the sources. Never put credentials, tokens or private session URLs in a candidate. Then finish with `ryugu-cli report-result`. If a source could not be read, name it in --open-issues: only a run without open issues is filed away unseen. Send nothing to anyone: this task only reads."#;
 
@@ -36,6 +38,8 @@ pub struct Intake {
     pub added: usize,
     pub updated: usize,
     pub reopen: usize,
+    /// Waiting TODOs that went back to `todo` because a reply arrived.
+    pub replied: usize,
     pub unchanged: usize,
 }
 
@@ -218,6 +222,25 @@ impl Store {
                 let old = payload.insert("body".into(), json!(appended));
                 previous.insert("append_body".into(), old.unwrap_or(Value::Null));
             }
+            // `last_seen` makes this happen once per reply: the next run
+            // reports the same message and finds it already recorded.
+            let reply = candidate["reply"]["last_seen"].as_str();
+            let waiting = payload.get("state").is_some_and(|state| state == "waiting");
+            let mut replied = false;
+            if let (Some(seen), true, Some(waiting_on)) =
+                (reply, waiting, payload.get_mut("waiting_on"))
+                && waiting_on["last_seen"] != seen
+                && ids
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&waiting_on["external_id"]))
+            {
+                waiting_on["last_seen"] = json!(seen);
+                replied = true;
+            }
+            if replied {
+                let old = payload.insert("state".into(), json!("todo"));
+                previous.insert("state".into(), old.unwrap_or(Value::Null));
+            }
             if previous.is_empty() {
                 intake.unchanged += 1;
                 continue;
@@ -242,10 +265,32 @@ impl Store {
                     "previous": previous,
                 }),
             )?;
-            intake.updated += 1;
+            if replied {
+                intake.replied += 1;
+            } else {
+                intake.updated += 1;
+            }
         }
         tx.commit()?;
         Ok(intake)
+    }
+
+    /// What a collector needs to look for replies: the thread and the
+    /// last message already handled, and nothing else about the TODO.
+    pub fn awaited_replies(&self, space: &SpaceId) -> StoreResult<Vec<Value>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT json_extract(payload_json, '$.waiting_on') FROM inbox_items
+             WHERE kind='todo' AND status='open' AND space_id=?1
+               AND json_extract(payload_json, '$.state')='waiting'
+               AND json_extract(payload_json, '$.waiting_on') IS NOT NULL
+             ORDER BY created_at ASC LIMIT 100",
+        )?;
+        let rows = stmt
+            .query_map([space.as_str()], |r| {
+                Ok(serde_json::from_str::<Value>(&r.get::<_, String>(0)?).unwrap_or(Value::Null))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Closed TODOs that collection flagged because the external item
@@ -446,6 +491,46 @@ mod tests {
             assert!(s.apply_todo_candidates(&home(), &bad).is_err(), "{bad}");
             assert_eq!(open_todos(&s).len(), 0, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_reply_returns_a_waiting_todo_once() {
+        let mut s = Store::open_in_memory().unwrap();
+        let waiting = json!({"state": "waiting",
+            "waiting_on": {"external_id": "slack:T/C/1.0", "last_seen": "1.0"}});
+        s.add_todo(&home(), "Ask Ana", Some(&waiting)).unwrap();
+        assert_eq!(
+            s.awaited_replies(&home()).unwrap(),
+            [json!({"external_id": "slack:T/C/1.0", "last_seen": "1.0"})]
+        );
+        // Found through the ID that add_todo took over from waiting_on.
+        let none = json!([{"external_ids": ["slack:T/C/1.0"], "reply": {"last_seen": "1.0"}}]);
+        let intake = s.apply_todo_candidates(&home(), &none).unwrap();
+        assert_eq!((intake.replied, intake.unchanged), (0, 1));
+
+        let reply = json!([{"external_ids": ["slack:T/C/1.0"],
+            "reply": {"last_seen": "1.5"}, "update": "Ana: Friday works."}]);
+        let intake = s.apply_todo_candidates(&home(), &reply).unwrap();
+        assert_eq!((intake.replied, intake.updated), (1, 0));
+        let payload = open_todos(&s)[0]["payload"].clone();
+        assert_eq!(payload["state"], "todo");
+        assert_eq!(payload["body"], "Ana: Friday works.");
+        assert_eq!(payload["waiting_on"]["last_seen"], "1.5");
+        assert_eq!(s.awaited_replies(&home()).unwrap().len(), 0);
+
+        // Waiting again on the same thread: the old reply does not count.
+        let row = open_todos(&s).remove(0);
+        s.update_todo(
+            &home(),
+            row["request_id"].as_str().unwrap(),
+            row["revision"].as_i64().unwrap(),
+            &json!({"state": "waiting"}),
+            "operator",
+        )
+        .unwrap();
+        let intake = s.apply_todo_candidates(&home(), &reply).unwrap();
+        assert_eq!((intake.replied, intake.unchanged), (0, 1));
+        assert_eq!(open_todos(&s)[0]["payload"]["state"], "waiting");
     }
 
     #[test]

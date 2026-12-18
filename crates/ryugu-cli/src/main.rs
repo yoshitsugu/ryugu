@@ -112,7 +112,10 @@ fn parse_opts(args: &[String]) -> HashMap<String, String> {
     while i < args.len() {
         let a = &args[i];
         if let Some(key) = a.strip_prefix("--") {
-            if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+            if let Some((key, value)) = key.split_once('=') {
+                map.insert(key.to_string(), value.to_string());
+                i += 1;
+            } else if i + 1 < args.len() && !args[i + 1].starts_with("--") {
                 map.insert(key.to_string(), args[i + 1].clone());
                 i += 2;
             } else {
@@ -1837,6 +1840,38 @@ mod tests {
         assert!(interactive_settings(&path.to_string_lossy()).is_err());
         assert!(interactive_settings(&dir.join("missing.json").to_string_lossy()).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parse_opts_supports_equals_and_space_separated_values() {
+        let args = |items: &[&str]| items.iter().map(ToString::to_string).collect::<Vec<_>>();
+
+        // --opt=value
+        let opts = parse_opts(&args(&["--body=hello", "--title=test"]));
+        assert_eq!(opts.get("body").map(String::as_str), Some("hello"));
+        assert_eq!(opts.get("title").map(String::as_str), Some("test"));
+
+        // --opt value (existing behavior)
+        let opts = parse_opts(&args(&["--body", "# notes", "--title", "test"]));
+        assert_eq!(opts.get("body").map(String::as_str), Some("# notes"));
+        assert_eq!(opts.get("title").map(String::as_str), Some("test"));
+
+        // value starting with "--" via --opt=value
+        let opts = parse_opts(&args(&["--body=---\nnotes", "--title=test"]));
+        assert_eq!(opts.get("body").map(String::as_str), Some("---\nnotes"));
+
+        // value containing '=' keeps everything after the first '='
+        let opts = parse_opts(&args(&["--body=a=b"]));
+        assert_eq!(opts.get("body").map(String::as_str), Some("a=b"));
+
+        // bare flag still records "true"
+        let opts = parse_opts(&args(&["--verbose"]));
+        assert_eq!(opts.get("verbose").map(String::as_str), Some("true"));
+
+        // --opt followed by another option still records "true" (existing behavior)
+        let opts = parse_opts(&args(&["--verbose", "--body", "text"]));
+        assert_eq!(opts.get("verbose").map(String::as_str), Some("true"));
+        assert_eq!(opts.get("body").map(String::as_str), Some("text"));
     }
 
     #[test]

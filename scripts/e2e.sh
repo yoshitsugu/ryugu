@@ -94,6 +94,19 @@ must_have "$(act default "{\"type\":\"handoff\",\"worker_id\":\"$W4\"}")" \
   "Could not prepare handoff: worker not found"
 must_have "$(act default "{\"type\":\"schedule_op\",\"op\":\"disable\",\"schedule_id\":\"$SCHED\"}")" \
   "schedule not found"
+# A TODO of another space reads as missing to the manager, and a change
+# based on an old revision is reported instead of applied.
+TODO=$($CLI todo-add --space work --title "work todo")
+must_have "$(act default "{\"type\":\"todo_op\",\"op\":\"done\",\"todo_id\":\"$TODO\",\"revision\":1}")" \
+  "TODO not changed: not_found"
+must_have "$(act default "{\"type\":\"enqueue\",\"title\":\"x\",\"brief\":\"y\",\"todo_id\":\"$TODO\"}")" \
+  "Could not enqueue: not_found"
+must_have "$(act work "{\"type\":\"todo_op\",\"op\":\"update\",\"todo_id\":\"$TODO\",\"revision\":1,\"priority\":\"A\"}")" \
+  "TODO updated"
+must_have "$(act work "{\"type\":\"todo_op\",\"op\":\"done\",\"todo_id\":\"$TODO\",\"revision\":1}")" \
+  "edited elsewhere"
+must_have "$(act work "{\"type\":\"todo_op\",\"op\":\"done\",\"todo_id\":\"$TODO\",\"revision\":2}")" \
+  "TODO done"
 # The same action works in the schedule's own space.
 must_have "$(act work "{\"type\":\"schedule_op\",\"op\":\"disable\",\"schedule_id\":\"$SCHED\"}")" \
   "Schedule disabled."

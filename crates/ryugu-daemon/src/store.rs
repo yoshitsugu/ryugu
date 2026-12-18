@@ -346,6 +346,52 @@ pub fn next_daily(now: i64, hhmm: &str) -> Option<i64> {
     }
 }
 
+/// Local wall-clock time as `YYYY-MM-DDTHH:MM`, the form Chief reads
+/// and writes so it never converts time zones itself.
+pub fn format_local_minute(at: i64) -> Option<String> {
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        let t = at as libc::time_t;
+        if libc::localtime_r(&raw const t, &raw mut tm).is_null() {
+            return None;
+        }
+        Some(format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min
+        ))
+    }
+}
+
+pub fn parse_local_minute(text: &str) -> Option<i64> {
+    let (date, time) = text.split_once('T')?;
+    let mut date = date.splitn(3, '-').map(str::parse::<i32>);
+    let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
+    let (hour, minute) = time.split_once(':')?;
+    let (hour, minute) = (hour.parse::<i32>().ok()?, minute.parse::<i32>().ok()?);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+    {
+        return None;
+    }
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        tm.tm_year = year - 1900;
+        tm.tm_mon = month - 1;
+        tm.tm_mday = day;
+        tm.tm_hour = hour;
+        tm.tm_min = minute;
+        tm.tm_isdst = -1;
+        let at = libc::mktime(&raw mut tm) as i64;
+        (at != -1).then_some(at)
+    }
+}
+
 pub struct Store {
     conn: Connection,
     auto_limit: AutoLimitBasis,
@@ -2670,6 +2716,97 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(json!({"ok": true, "revision": expected_revision + 1}))
+    }
+
+    /// TODOs as Chief sees them: every open one, and those closed in
+    /// the last day so a reopen request can name its target. Chief
+    /// gets only the head of each body, which is why it may append to
+    /// a body but never replace one.
+    pub fn chief_todos(&self, space: &SpaceId) -> StoreResult<Vec<Value>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT request_id, revision, status, payload_json, answer_json,
+                    CASE WHEN remind_at>unixepoch() THEN remind_at END
+             FROM inbox_items
+             WHERE kind='todo' AND space_id=?1
+               AND (status='open' OR (status='answered' AND answered_at>unixepoch()-86400))
+             ORDER BY status='open' DESC, created_at ASC, rowid ASC LIMIT 100",
+        )?;
+        let todos = stmt
+            .query_map([space.as_str()], |r| {
+                let payload: Value =
+                    serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default();
+                let outcome = r
+                    .get::<_, Option<String>>(4)?
+                    .and_then(|answer| serde_json::from_str::<Value>(&answer).ok())
+                    .and_then(|answer| todo_outcome(&answer));
+                let body = payload["body"].as_str().unwrap_or("");
+                Ok(json!({
+                    "todo_id": r.get::<_, String>(0)?,
+                    "revision": r.get::<_, i64>(1)?,
+                    "status": outcome.unwrap_or("open"),
+                    "title": payload["summary"],
+                    "priority": payload["priority"],
+                    "state": payload["state"],
+                    "body_head": body.chars().take(240).collect::<String>(),
+                    "body_bytes": body.len(),
+                    "links": payload["links"],
+                    "task_ids": payload["task_ids"],
+                    "snoozed_until": r.get::<_, Option<i64>>(5)?.and_then(format_local_minute),
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(todos)
+    }
+
+    pub fn require_todo(&self, space: &SpaceId, request_id: &str) -> StoreResult<()> {
+        let found: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM inbox_items
+                           WHERE request_id=?1 AND kind='todo' AND space_id=?2)",
+            params![request_id, space.as_str()],
+            |r| r.get(0),
+        )?;
+        if found {
+            Ok(())
+        } else {
+            rejected("not_found", "TODO not found in this space")
+        }
+    }
+
+    /// Records that a task was requested for an open TODO. The revision
+    /// stays: the link is bookkeeping, and bumping it would reject an
+    /// edit the operator or Chief based on the content they read.
+    pub fn link_todo_task(
+        &mut self,
+        space: &SpaceId,
+        request_id: &str,
+        task_id: &str,
+    ) -> StoreResult<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE inbox_items
+             SET payload_json=json_set(payload_json, '$.task_ids',
+                 json_insert(COALESCE(json_extract(payload_json, '$.task_ids'), json_array()),
+                             '$[#]', ?3))
+             WHERE request_id=?1 AND kind='todo' AND space_id=?2 AND status='open'
+               AND json_array_length(COALESCE(json_extract(payload_json, '$.task_ids'), '[]'))<32
+               AND NOT EXISTS(SELECT 1 FROM json_each(payload_json, '$.task_ids') WHERE value=?3)",
+            params![request_id, space.as_str(), task_id],
+        )?;
+        if changed != 1 {
+            return rejected(
+                "conflict",
+                "TODO is closed, already linked to this task, or linked to 32 tasks",
+            );
+        }
+        Self::event(
+            &tx,
+            "todo_task_linked",
+            &json!({"request_id": request_id, "task_id": task_id}),
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Returns a done or canceled TODO to `open`. The answer stays in
@@ -8286,6 +8423,96 @@ mod tests {
             s.update_todo(&work, &id, 3, &json!({"append_body": "b"}), "operator")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn chief_sees_open_and_recently_closed_todos_with_a_body_head() {
+        let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
+        let other = space(&mut s, "Other");
+        let long = "あ".repeat(300);
+        let open = s
+            .add_todo(&work, "Open", Some(&json!({"body": long, "priority": "A"})))
+            .unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut closed = vec![];
+        for (title, answer) in [
+            ("Done", json!({"done": true})),
+            ("Canceled", json!({"outcome": "canceled"})),
+            ("Old", json!({"done": true})),
+        ] {
+            let id = s.add_todo(&work, title, None).unwrap()["request_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            s.answer_inbox(&id, 1, &answer, "operator").unwrap();
+            closed.push(id);
+        }
+        s.conn
+            .execute(
+                "UPDATE inbox_items SET answered_at=unixepoch()-90000 WHERE request_id=?1",
+                [&closed[2]],
+            )
+            .unwrap();
+        s.add_todo(&other, "Elsewhere", None).unwrap();
+
+        let todos = s.chief_todos(&work).unwrap();
+        let seen = todos
+            .iter()
+            .map(|t| (t["title"].as_str().unwrap(), t["status"].as_str().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            seen,
+            [("Open", "open"), ("Done", "done"), ("Canceled", "canceled")]
+        );
+        assert_eq!(todos[0]["todo_id"], open.as_str());
+        assert_eq!(todos[0]["revision"], 1);
+        assert_eq!(todos[0]["priority"], "A");
+        assert_eq!(todos[0]["body_head"].as_str().unwrap().chars().count(), 240);
+        assert_eq!(todos[0]["body_bytes"], 900);
+    }
+
+    #[test]
+    fn task_links_keep_the_revision_and_stay_within_the_space() {
+        let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
+        let other = space(&mut s, "Other");
+        let id = s.add_todo(&work, "Ship", None).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(s.require_todo(&other, &id).is_err());
+        assert!(s.link_todo_task(&other, &id, "task_1").is_err());
+        s.link_todo_task(&work, &id, "task_1").unwrap();
+        assert!(s.link_todo_task(&work, &id, "task_1").is_err());
+        s.link_todo_task(&work, &id, "task_2").unwrap();
+        let item = &s.snapshot(&work).unwrap()["inbox"][0];
+        assert_eq!(item["payload"]["task_ids"], json!(["task_1", "task_2"]));
+        assert_eq!(item["revision"], 1);
+        s.update_todo(&work, &id, 1, &json!({"priority": "B"}), "reception")
+            .unwrap();
+        assert_eq!(
+            s.snapshot(&work).unwrap()["inbox"][0]["payload"]["task_ids"],
+            json!(["task_1", "task_2"])
+        );
+        assert!(
+            s.update_todo(&work, &id, 2, &json!({"task_ids": []}), "reception")
+                .is_err()
+        );
+        s.answer_inbox(&id, 2, &json!({"done": true}), "operator")
+            .unwrap();
+        assert!(s.link_todo_task(&work, &id, "task_3").is_err());
+    }
+
+    #[test]
+    fn local_minutes_round_trip() {
+        let at = parse_local_minute("2026-12-18T09:05").unwrap();
+        assert_eq!(format_local_minute(at).unwrap(), "2026-12-18T09:05");
+        for bad in ["2026-12-18", "2026-13-01T00:00", "2026-12-18T24:00", "x"] {
+            assert!(parse_local_minute(bad).is_none());
+        }
     }
 
     #[test]

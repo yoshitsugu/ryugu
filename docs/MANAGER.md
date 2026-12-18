@@ -47,10 +47,23 @@ names for compatibility.
 - Use `archive` for done, failed or cancelled tasks and `restore` for
   results in `input.archived_tasks`. Restoring gives a result another
   24 hours in QUEUE without running it again.
-- For a personal reminder, emit `{"type":"add_todo","title":"..."}` in
-  the current space. A TODO alone needs no worker. Workers can also add
-  non-blocking reminders with `ryugu-cli todo-add --title "..."` while
-  their attempt is active.
+- For a personal reminder, emit
+  `{"type":"todo_op","op":"create","title":"...","body":"...","priority":"B"}`
+  in the current space. A TODO alone needs no worker. Workers can also
+  add non-blocking reminders with `ryugu-cli todo-add --title "..."`
+  while their attempt is active.
+- `input.todos` lists the space's open TODOs and those closed in the
+  last 24 hours, each with `todo_id`, `revision`, and the head of its
+  detail. On the user's request Chief changes one with `todo_op`:
+  `update` (title, priority, state, links), `append_body`, `done`,
+  `cancel`, `reopen`, or `snooze` (`until` in local time, as
+  `input.now`). Every change carries the revision Chief read; if the
+  TODO changed since, the daemon rejects the change, says so in chat,
+  and does not retry. Chief cannot replace a detail because it sees
+  only its head. Chief proposes completion instead of marking a TODO
+  done on its own.
+- `enqueue` accepts `todo_id`, which links the new task to that TODO
+  (`task_ids`), so results can be matched to the TODO later.
 - Name every new worker with a short lowercase kebab-case
   `worker_name` (2-3 words). Never use the task title as the worker
   name. The daemon also enforces a fallback name if Chief omits

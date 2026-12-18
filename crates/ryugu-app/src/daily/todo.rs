@@ -103,6 +103,18 @@ fn preview(ui: &Rc<Ui>, row: &Value, base: &Value, id: &str) {
         p.append(&block);
     }
 
+    let tasks = items(&st.snapshot["tasks"])
+        .iter()
+        .filter(|task| items(&q["task_ids"]).contains(&task["task_id"]))
+        .collect::<Vec<_>>();
+    if !tasks.is_empty() {
+        label(p, tr!("依頼した作業", "Requested work"), "brief-note");
+        for task in tasks {
+            let title = format!("{}　{}", super::status(task), field(task, "title"));
+            super::jump(ui, p, &title, 1, &task["task_id"]);
+        }
+    }
+
     let slot = super::action_group(p);
     let mut done = base.clone();
     done["answer"] = json!({"done":true});

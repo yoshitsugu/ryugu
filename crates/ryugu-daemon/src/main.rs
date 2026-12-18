@@ -3009,6 +3009,8 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
             "detail_config": snap["detail_config"],
             "inbox": snap["inbox"].as_array().into_iter().flatten()
                 .filter(|item| item["kind"] != "todo").collect::<Vec<_>>(),
+            "todos": store.chief_todos(space).map_err(|e| e.to_string())?,
+            "now": store::format_local_minute(store::now_secs()),
             "allowed_roots": daemon.cfg.allowed_roots.iter().map(|r| r.to_string_lossy().into_owned()).collect::<Vec<_>>(),
             "hosts": daemon.cfg.rex_hosts.iter().filter(|h| h.name != "local").map(|h| json!({"name": h.name, "allowed_roots": h.allowed_roots})).collect::<Vec<_>>(),
             // Name plus whether it runs Claude Code interactively, so
@@ -3125,6 +3127,19 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                     );
                     continue;
                 };
+                let todo_id = action["todo_id"].as_str();
+                // Bound first so the store lock is released before the
+                // message below takes it again.
+                let todo_check = todo_id.map(|id| daemon.lock_store().require_todo(space, id));
+                if let Some(Err(e)) = todo_check {
+                    let _ = daemon.lock_store().add_reception_message(
+                        space,
+                        "reception",
+                        &format!("Could not enqueue: {e}"),
+                        None,
+                    );
+                    continue;
+                }
                 let result = enqueue_task(
                     daemon,
                     &EnqueueFields {
@@ -3147,10 +3162,19 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                 let _ = match result {
                     Ok(v) => {
                         let worker_name = v["worker_name"].as_str().unwrap_or("worker");
+                        let linked = match (todo_id, v["task_id"].as_str()) {
+                            (Some(todo_id), Some(task_id)) => store
+                                .link_todo_task(space, todo_id, task_id)
+                                .err()
+                                .map_or_else(String::new, |e| {
+                                    format!(" (not linked to the TODO: {e})")
+                                }),
+                            _ => String::new(),
+                        };
                         store.add_reception_message(
                             &turn.space_id,
                             "reception",
-                            &format!("Enqueued: {title} → {worker_name}"),
+                            &format!("Enqueued: {title} → {worker_name}{linked}"),
                             Some(&json!({
                                 "task_id": v["task_id"],
                                 "worker_id": v["worker_id"],
@@ -3173,6 +3197,14 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                 let body = match store.add_todo(space, title, extra.as_ref()) {
                     Ok(_) => format!("TODO added: {title}"),
                     Err(e) => format!("Could not add TODO: {e}"),
+                };
+                let _ = store.add_reception_message(space, "reception", &body, None);
+            }
+            Some("todo_op") => {
+                let mut store = daemon.lock_store();
+                let body = match manager_todo_op(&mut store, space, &action) {
+                    Ok(done) => done,
+                    Err(e) => format!("TODO not changed: {e}"),
                 };
                 let _ = store.add_reception_message(space, "reception", &body, None);
             }
@@ -3471,6 +3503,99 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
 
 /// A manager may act only on what belongs to its own space. Anything
 /// else reads as missing, so the manager cannot tell that it exists.
+/// Applies one TODO change Chief asked for. A change based on a stale
+/// revision is reported and never retried: the operator edited the
+/// TODO after Chief read it, and that edit wins.
+fn manager_todo_op(store: &mut Store, space: &SpaceId, action: &Value) -> Result<String, String> {
+    let op = action["op"].as_str().unwrap_or("");
+    if op == "create" {
+        let title = action["title"].as_str().unwrap_or("").trim();
+        let mut extra = serde_json::Map::new();
+        for key in ["body", "priority", "state", "links"] {
+            if let Some(value) = action.get(key) {
+                extra.insert(key.to_owned(), value.clone());
+            }
+        }
+        return store
+            .add_todo(space, title, Some(&Value::Object(extra)))
+            .map(|_| format!("TODO added: {title}"))
+            .map_err(|e| e.to_string());
+    }
+    let todo_id = action["todo_id"].as_str().ok_or("todo_id is required")?;
+    let revision = action["revision"].as_i64().ok_or("revision is required")?;
+    let stale = |e: store::StoreError| match e {
+        store::StoreError::Rejected("stale_revision", _) => {
+            "it was edited elsewhere after Chief read it. Ask again to apply the change.".to_owned()
+        }
+        e => e.to_string(),
+    };
+    match op {
+        "update" if action.get("body").is_some() => Err(
+            "Chief sees only the head of a detail and cannot replace it; use append_body".into(),
+        ),
+        "update" | "append_body" => {
+            let keys: &[&str] = if op == "update" {
+                &["title", "priority", "state", "links"]
+            } else {
+                &[]
+            };
+            let mut fields = serde_json::Map::new();
+            for key in keys {
+                if let Some(value) = action.get(*key) {
+                    fields.insert((*key).to_owned(), value.clone());
+                }
+            }
+            if op == "append_body" {
+                fields.insert("append_body".into(), action["text"].clone());
+            }
+            store
+                .update_todo(
+                    space,
+                    todo_id,
+                    revision,
+                    &Value::Object(fields),
+                    "reception",
+                )
+                .map(|_| "TODO updated".to_owned())
+                .map_err(stale)
+        }
+        "reopen" => store
+            .reopen_todo(space, todo_id, revision, "reception")
+            .map(|_| "TODO reopened".to_owned())
+            .map_err(stale),
+        "done" | "cancel" => {
+            store
+                .require_todo(space, todo_id)
+                .map_err(|e| e.to_string())?;
+            let answer = if op == "done" {
+                json!({"done": true})
+            } else {
+                json!({"outcome": "canceled"})
+            };
+            store
+                .answer_inbox(todo_id, revision, &answer, "reception")
+                .map(|_| format!("TODO {}", if op == "done" { "done" } else { "canceled" }))
+                .map_err(stale)
+        }
+        "snooze" => {
+            store
+                .require_todo(space, todo_id)
+                .map_err(|e| e.to_string())?;
+            let until = action["until"]
+                .as_str()
+                .and_then(store::parse_local_minute)
+                .ok_or("until must be local time as YYYY-MM-DDTHH:MM")?;
+            // A stale revision and a closed TODO look the same to
+            // `remind`, so its own message is kept.
+            store
+                .remind(space, todo_id, revision, until)
+                .map(|_| "TODO snoozed".to_owned())
+                .map_err(|e| e.to_string())
+        }
+        _ => Err(format!("unknown todo_op {op}")),
+    }
+}
+
 fn owned_by(
     owner: store::StoreResult<Option<SpaceId>>,
     space: &SpaceId,
@@ -4200,6 +4325,66 @@ fn prepare_remote_and_spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief_todo_ops_check_space_and_revision_and_only_append_to_the_body() {
+        let mut s = Store::open_in_memory().unwrap();
+        let space = SpaceId::default_space();
+        let mut op = |action: Value| manager_todo_op(&mut s, &space, &action);
+        op(json!({"op":"create","title":"Write notes","body":"first","priority":"B"})).unwrap();
+        assert!(op(json!({"op":"create","title":" "})).is_err());
+        let id = s.chief_todos(&space).unwrap()[0]["todo_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut op = |name: &str, revision: i64, extra: Value| {
+            let mut action = json!({"op":name,"todo_id":id,"revision":revision});
+            for (key, value) in extra.as_object().into_iter().flatten() {
+                action[key] = value.clone();
+            }
+            manager_todo_op(&mut s, &space, &action)
+        };
+        op("update", 1, json!({"priority":"A","state":"waiting"})).unwrap();
+        assert!(op("update", 2, json!({"body":"replaced"})).is_err());
+        op("append_body", 2, json!({"text":"second"})).unwrap();
+        assert!(
+            op("done", 2, json!({}))
+                .unwrap_err()
+                .contains("edited elsewhere")
+        );
+        assert!(op("snooze", 3, json!({"until":"tomorrow"})).is_err());
+        op("cancel", 3, json!({})).unwrap();
+        assert!(op("update", 4, json!({"priority":"C"})).is_err());
+        op("reopen", 4, json!({})).unwrap();
+        op("done", 5, json!({})).unwrap();
+        assert!(op("explode", 6, json!({})).is_err());
+
+        let todo = &s.chief_todos(&space).unwrap()[0];
+        assert_eq!(todo["status"], "done");
+        assert_eq!(todo["priority"], "A");
+        assert_eq!(todo["body_head"], "first\n\nsecond");
+
+        // A question in the same space is not a TODO: Chief cannot
+        // close or snooze it through todo_op.
+        let question = s
+            .ask_human_in(
+                Some(&space),
+                None,
+                None,
+                "reception_question",
+                &json!({"summary":"q","decision_needed":"d","background":"b","impact":"i","recommendation":"r"}),
+                None,
+            )
+            .unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for name in ["done", "cancel", "snooze", "update", "reopen"] {
+            let action = json!({"op":name,"todo_id":question,"revision":1,
+                "priority":"A","until":"2099-01-01T09:00"});
+            assert!(manager_todo_op(&mut s, &space, &action).is_err(), "{name}");
+        }
+    }
 
     #[test]
     fn flagged_paths_picks_assume_unchanged_and_skip_worktree() {

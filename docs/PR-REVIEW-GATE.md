@@ -33,11 +33,15 @@ Rules for the review worker:
 - The report states what the PR changes, whether that matches the
   task intent, and anything that should block merge.
 
-The manager detects a PR from a worker's result and enqueues the
-review automatically; merge readiness is not reported until the
-review is back. One review per PR head: the reviewer's own result
-never triggers another review, and new commits after a review need
-a fresh one. See the manager prompt and
+The daemon extracts PR URLs from the raw worker result with a
+strict pattern (`https://github.com/<owner>/<repo>/pull/<number>`)
+and enqueues the review itself, once per PR URL, deduplicated by
+idempotency key — so the trigger does not depend on the worker's
+summary mentioning the PR, and the reviewer's own result cannot
+loop. The manager route stays as a second path: it checks for the
+daemon-enqueued review, enqueues one only when none exists, and
+covers re-review after new commits. Merge readiness is not
+reported until the review is back. See the manager prompt and
 [MANAGER.md](MANAGER.md).
 
 ### Auxiliary: flag detection in the diff view
@@ -67,6 +71,11 @@ methods.
 - Each PR costs one extra review run. Trivial PRs still pay it;
   skipping the gate is the operator's explicit decision, recorded
   as such, not a default.
-- The gate fires when a worker result reports the PR URL. A worker
-  that hides the PR itself does not trigger it; the daemon has no
-  GitHub integration of its own to notice independently.
+- The gate fires when a PR URL appears anywhere in the raw worker
+  result the daemon captures, not only in the worker's summary. A
+  PR whose URL never appears in captured output still does not
+  trigger it; closing that hole fully needs daemon-side GitHub
+  polling, which is a bigger decision. Pattern extraction can also
+  match a URL quoted from elsewhere; deduplication and the
+  reviewer's intent comparison bound the cost to one wasted review
+  run per URL.

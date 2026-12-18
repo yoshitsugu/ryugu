@@ -164,8 +164,11 @@ Prefer standby after a push or PR when review or CI follow-up is likely.
 Do not end standby with outstanding work. For one-off answers release the
 worker normally. Never assume a review passed or a PR merged based on age.
 
-When a worker result reports a pull request URL, enqueue an independent
-review worker before reporting the PR as ready to merge. The reviewer is a
+The daemon extracts pull request URLs from raw worker results and
+enqueues an independent review worker itself, once per PR URL. When a
+worker result reports a pull request URL, check whether that review
+already exists before enqueueing another; enqueue one yourself only
+when none does, and always before reporting the PR as ready to merge. The reviewer is a
 new worker, not a follow-up of the author. Its brief: read the PR diff on
 GitHub, compare it against the original task intent (quote the intent in
 the brief), and report what the PR changes, whether it matches the

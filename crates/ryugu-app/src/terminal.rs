@@ -65,6 +65,20 @@ fn navigation(key: Key, mods: ModifierType) -> Option<&'static str> {
     }
 }
 
+/// Whether a key pressed on the terminal output belongs in the input:
+/// text, paste, and the keys the worker receives.
+fn for_input(key: Key, mods: ModifierType) -> bool {
+    let command = ModifierType::CONTROL_MASK
+        | ModifierType::ALT_MASK
+        | ModifierType::SUPER_MASK
+        | ModifierType::META_MASK;
+    if mods.intersection(command) == ModifierType::CONTROL_MASK {
+        return matches!(key, Key::v | Key::V);
+    }
+    !mods.intersects(command)
+        && (navigation(key, mods).is_some() || key.to_unicode().is_some_and(|c| !c.is_control()))
+}
+
 // One in-flight request per terminal, including local compatibility sends.
 // An uncertain result invalidates any subsequent selection/confirmation.
 struct Keys {
@@ -229,6 +243,44 @@ pub(super) fn controls(
         glib::Propagation::Proceed
     });
     screen.add_controller(click);
+    // After selecting text in the output the focus stays there. Typing,
+    // pasting and the terminal keys then continue in the input, so the
+    // operator never has to click back. Copy and focus keys stay with
+    // the output.
+    let typed = gtk4::EventControllerKey::new();
+    let from_output = input.clone();
+    let weak = entry.downgrade();
+    typed.connect_key_pressed(move |controller, key, _, mods| {
+        let Some(entry) = weak.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
+        if !entry.is_mapped() || entry.has_focus() || !for_input(key, mods) {
+            return glib::Propagation::Proceed;
+        }
+        entry.grab_focus_without_selecting();
+        let text = entry.delegate().and_downcast::<gtk4::Text>();
+        match navigation(key, mods) {
+            Some(name) if entry.text().is_empty() => from_output.push(name),
+            Some("enter") => entry.emit_activate(),
+            Some(_) => {}
+            // Paste is a shortcut of the text widget, which forwarding
+            // a key event does not run.
+            None if mods.contains(ModifierType::CONTROL_MASK) => {
+                if let Some(text) = text {
+                    let _ = text.activate_action("clipboard.paste", None);
+                }
+            }
+            // The text widget, not the entry around it, owns the input
+            // method, so composition starts with this first key.
+            None => {
+                if let Some(text) = text {
+                    controller.forward(&text);
+                }
+            }
+        }
+        glib::Propagation::Stop
+    });
+    screen.add_controller(typed);
     crate::language::bind(entry, |entry| {
         entry.set_placeholder_text(Some(tr!(
             "↑ ↓ ← →  Enter  Esc  ·  文字入力後は Enter で送信",
@@ -331,6 +383,33 @@ fn legacy_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn output_keeps_copy_and_focus_keys_and_passes_typing_on() {
+        let none = ModifierType::empty();
+        let ctrl = ModifierType::CONTROL_MASK;
+        for (key, mods) in [
+            (Key::a, none),
+            (Key::A, ModifierType::SHIFT_MASK),
+            (Key::space, none),
+            (Key::Return, none),
+            (Key::Up, none),
+            (Key::v, ctrl),
+        ] {
+            assert!(for_input(key, mods), "{key:?}");
+        }
+        for (key, mods) in [
+            (Key::c, ctrl),
+            (Key::a, ctrl),
+            (Key::Tab, none),
+            (Key::Shift_L, none),
+            (Key::Left, ModifierType::SHIFT_MASK),
+            (Key::m, ModifierType::ALT_MASK),
+            (Key::v, ctrl | ModifierType::ALT_MASK),
+        ] {
+            assert!(!for_input(key, mods), "{key:?}");
+        }
+    }
+
     #[test]
     fn only_unmodified_navigation_reaches_the_worker() {
         assert_eq!(

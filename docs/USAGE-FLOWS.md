@@ -230,7 +230,9 @@ Submit the same task definition as a normal worker on a schedule.
 A schedule can gather what needs your action from mail, chat and issue
 trackers and keep the TODO list current.
 
-1. Create a schedule whose brief says where to look, then mark it:
+1. Create a schedule whose brief says where to look and which account
+   is yours in each source (so your own messages are not taken for
+   replies), then mark it:
    `ryugu-cli schedule-collect --schedule ID` (`--off` to undo). Only the
    operator can mark one; `ryugu-cli schedules` shows `[collects TODOs]`.
 2. Each run gets the reporting instructions appended to its brief and
@@ -244,7 +246,8 @@ trackers and keep the TODO list current.
      `new_activity`. Then it appears in Today tagged "Reopen?" with
      **Reopen** and **Keep closed**. Collection never reopens it.
 4. A run without open issues is archived without asking for review. You
-   get one chat line only when TODOs were added or flagged. A run that
+   get one chat line only when TODOs were added or flagged, or an
+   awaited reply arrived. A run that
    names a source it could not read stays in Review.
 
 To wait for a reply, send the message yourself, then register the

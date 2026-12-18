@@ -2500,12 +2500,13 @@ impl Store {
             let text = |key: &str| waiting.get(key).map(|v| v.as_str().unwrap_or(""));
             let known = waiting.as_object().is_some_and(|map| {
                 map.keys()
-                    .all(|key| key == "external_id" || key == "last_seen")
+                    .all(|key| ["external_id", "last_seen", "since"].contains(&key.as_str()))
             });
             let valid = |id: &str| !id.is_empty() && id.trim() == id && id.len() <= 512;
             if !known
                 || !text("external_id").is_some_and(valid)
                 || !text("last_seen").is_none_or(valid)
+                || !text("since").is_none_or(valid)
             {
                 return rejected(
                     "invalid_argument",
@@ -2528,6 +2529,32 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// Completes a `waiting_on` the caller just set. Without a known
+    /// last message, everything already in the thread would look like a
+    /// reply, so the position is kept from the same thread's previous
+    /// wait or, failing that, the wait is dated from now. Waiting on a
+    /// thread also means the TODO is waiting unless the caller said
+    /// otherwise.
+    fn start_waiting(payload: &mut Value, before: Option<&Value>, state_given: bool) {
+        let Some(waiting) = payload.get_mut("waiting_on").and_then(Value::as_object_mut) else {
+            return;
+        };
+        if !waiting.contains_key("last_seen") {
+            let earlier = before.filter(|old| old["external_id"] == waiting["external_id"]);
+            if let Some(seen) = earlier.and_then(|old| old.get("last_seen")) {
+                waiting.insert("last_seen".into(), seen.clone());
+            } else {
+                let since = earlier
+                    .and_then(|old| old.get("since").cloned())
+                    .or_else(|| format_local_minute(now_secs()).map(Value::from));
+                waiting.insert("since".into(), since.unwrap_or(Value::Null));
+            }
+        }
+        if !state_given {
+            payload["state"] = json!("waiting");
+        }
     }
 
     /// The reply to a waiting TODO is found by external ID, so the
@@ -2631,6 +2658,8 @@ impl Store {
                 }
             }
         }
+        let state_given = payload.get("state").is_some();
+        Self::start_waiting(&mut payload, None, state_given);
         Self::adopt_waiting_id(&mut payload);
         Self::validate_todo_payload(&payload)?;
         // Outside the insert's transaction: the store is the only
@@ -2727,6 +2756,20 @@ impl Store {
         }
 
         let mut payload = Value::Object(payload);
+        if obj
+            .get("waiting_on")
+            .is_some_and(|waiting| !waiting.is_null())
+        {
+            let before = payload.get("state").cloned();
+            Self::start_waiting(
+                &mut payload,
+                previous.get("waiting_on"),
+                obj.contains_key("state"),
+            );
+            if !obj.contains_key("state") && before.as_ref() != payload.get("state") {
+                previous.insert("state".into(), before.unwrap_or(Value::Null));
+            }
+        }
         Self::adopt_waiting_id(&mut payload);
         Self::validate_todo_payload(&payload)?;
         if obj.contains_key("external_ids") || obj.contains_key("waiting_on") {
@@ -2802,6 +2845,7 @@ impl Store {
                     "priority": payload["priority"],
                     "state": payload["state"],
                     "body_head": head(&payload["body"], 240),
+                    "waiting_on": payload["waiting_on"],
                     "links": links,
                     "task_ids": payload["task_ids"],
                     "snoozed_until": r.get::<_, Option<i64>>(5)?.and_then(format_local_minute),

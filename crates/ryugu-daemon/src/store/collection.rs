@@ -30,12 +30,12 @@ Each candidate: {"external_ids":["slack:TEAM/CHANNEL/TS"],"title":"...","body":"
 - external_ids (required): stable IDs of the source item, the same on every run, such as "github:owner/repo#12", "jira:SITE/ABC-123", "slack:TEAM/CHANNEL/TS", "gmail:THREAD_ID". List every ID when one action appears in several places.
 - title, body, priority: used only when the TODO is new. An existing TODO keeps what the user wrote.
 - update: a short dated note of what changed. It is appended to an existing TODO once.
-- reply: run `ryugu-cli todo-waits` first. It prints the threads the user is waiting on as {"external_id","last_seen"}. For each, look for messages after last_seen written by someone other than the user. If there is one, report a candidate with that external_id, "reply":{"last_seen":"ID of the newest such message"} and the gist of the reply in update. Without a new reply, report nothing for it.
+- reply: run `ryugu-cli todo-waits` first. It prints the threads the user is waiting on as {"external_id","last_seen"} or, when no message is known yet, {"external_id","since"} with a local time. Check only the threads in sources this task reads and ignore the rest; a thread of another source is not an open issue. For each, look for messages written by someone other than the user after last_seen (or after since). If there is one, report a candidate with exactly that external_id, "reply":{"last_seen":"ID of the newest such message"} and the gist of the reply in update; never report an ID older than the one todo-waits gave. Report an awaited thread only this way, and nothing for it without a new reply.
 - new_activity: true only when someone else acted on the item after the previous run. A TODO the user already closed is then shown to them as a candidate to reopen; it is never reopened for them.
 Report only what is in the sources. Never put credentials, tokens or private session URLs in a candidate. Then finish with `ryugu-cli report-result`. When every source was read and the candidates were accepted, pass `--open-issues none`: that run is filed away without asking the user to review it. If a source could not be read or the candidates were rejected, say which and why in --open-issues instead. Send nothing to anyone: this task only reads."#;
 
-/// What one intake changed. A space is notified only when `added` or
-/// `reopen` is not zero.
+/// What one intake changed. A space is notified only when `added`,
+/// `replied` or `reopen` is not zero.
 #[derive(Default)]
 pub struct Intake {
     pub added: usize,
@@ -150,6 +150,14 @@ impl Store {
                     );
                 }
             };
+            let reply = match &candidate["reply"] {
+                Value::Null => None,
+                Value::Object(reply) => match reply.get("last_seen") {
+                    Some(Value::String(seen)) => Some(seen.as_str()),
+                    _ => return rejected("invalid_argument", "reply needs last_seen as a string"),
+                },
+                _ => return rejected("invalid_argument", "reply must be an object"),
+            };
             // Checked before looking at existing TODOs, so the same
             // candidate is accepted or rejected whatever it matches.
             let mut fresh = json!({"external_ids": ids});
@@ -165,7 +173,10 @@ impl Store {
                      FROM inbox_items i, json_each(i.payload_json, '$.external_ids') e
                      WHERE i.kind='todo' AND i.space_id=?1 AND i.status IN ('open','answered')
                        AND e.value IN (SELECT value FROM json_each(?2))
-                     ORDER BY i.status='open' DESC, i.answered_at DESC,
+                     ORDER BY i.status='open' DESC,
+                              json_extract(i.payload_json, '$.waiting_on.external_id')
+                                  IN (SELECT value FROM json_each(?2)) DESC,
+                              i.answered_at DESC,
                               i.created_at DESC, i.rowid DESC LIMIT 1",
                     params![space.as_str(), ids.to_string()],
                     |r| {
@@ -178,6 +189,12 @@ impl Store {
                 )
                 .optional()?;
             let Some((request_id, status, payload_json)) = matched else {
+                // A reply to a thread nobody waits on any more is not a
+                // new TODO, and must not fail the rest of the batch.
+                if reply.is_some() {
+                    intake.unchanged += 1;
+                    continue;
+                }
                 let title = candidate["title"].as_str().unwrap_or("").trim();
                 if title.is_empty() {
                     return rejected("invalid_argument", "a new TODO needs a title");
@@ -282,7 +299,6 @@ impl Store {
             }
             // `last_seen` makes this happen once per reply: the next run
             // reports the same message and finds it already recorded.
-            let reply = candidate["reply"]["last_seen"].as_str();
             let waiting = payload.get("state").is_some_and(|state| state == "waiting");
             let mut replied = false;
             if let (Some(seen), true, Some(waiting_on)) =
@@ -292,6 +308,7 @@ impl Store {
                     .as_array()
                     .is_some_and(|ids| ids.contains(&waiting_on["external_id"]))
             {
+                previous.insert("waiting_on".into(), waiting_on.clone());
                 waiting_on["last_seen"] = json!(seen);
                 replied = true;
             }
@@ -306,9 +323,12 @@ impl Store {
             let payload = Value::Object(payload);
             Self::validate_todo_payload(&payload)?;
             let revision: i64 = tx.query_row(
-                "UPDATE inbox_items SET payload_json=?2, revision=revision+1
+                // A reply also ends a snooze: the TODO was put off until
+                // the answer came.
+                "UPDATE inbox_items SET payload_json=?2, revision=revision+1,
+                        remind_at=CASE WHEN ?3 THEN NULL ELSE remind_at END
                  WHERE request_id=?1 RETURNING revision",
-                params![request_id, payload.to_string()],
+                params![request_id, payload.to_string(), replied],
                 |r| r.get(0),
             )?;
             Self::event(
@@ -625,6 +645,16 @@ mod tests {
         let waiting = json!({"state": "waiting",
             "waiting_on": {"external_id": "slack:T/C/1.0", "last_seen": "1.0"}});
         s.add_todo(&home(), "Ask Ana", Some(&waiting)).unwrap();
+        // A reply for a thread nobody waits on is skipped, not an error.
+        let stray = json!([{"external_ids": ["slack:T/C/9.9"], "reply": {"last_seen": "1"}}]);
+        assert_eq!(
+            s.apply_todo_candidates(&home(), &stray).unwrap().unchanged,
+            1
+        );
+        for bad in [json!("1.5"), json!({"last_seen": 1.5})] {
+            let bad = json!([{"external_ids": ["slack:T/C/1.0"], "reply": bad}]);
+            assert!(s.apply_todo_candidates(&home(), &bad).is_err());
+        }
         assert_eq!(
             s.awaited_replies(&home()).unwrap(),
             [json!({"external_id": "slack:T/C/1.0", "last_seen": "1.0"})]
@@ -657,6 +687,65 @@ mod tests {
         let intake = s.apply_todo_candidates(&home(), &reply).unwrap();
         assert_eq!((intake.replied, intake.unchanged), (0, 1));
         assert_eq!(open_todos(&s)[0]["payload"]["state"], "waiting");
+    }
+
+    #[test]
+    fn waiting_set_later_keeps_its_place_and_its_thread_to_itself() {
+        let mut s = Store::open_in_memory().unwrap();
+        let id_of = |v: Value| v["request_id"].as_str().unwrap().to_owned();
+        let other = json!({"external_ids": ["gh:o/r#2"]});
+        s.add_todo(&home(), "Other", Some(&other)).unwrap();
+        let todo = id_of(s.add_todo(&home(), "Ask", None).unwrap());
+        let wait = |thread: &str| json!({"waiting_on": {"external_id": thread}});
+
+        // Another open TODO already stands for that thread.
+        assert!(
+            s.update_todo(&home(), &todo, 1, &wait("gh:o/r#2"), "reception")
+                .is_err()
+        );
+        s.update_todo(&home(), &todo, 1, &wait("gh:o/r#1"), "reception")
+            .unwrap();
+        // No message is known, so the wait is dated and the TODO waits.
+        let awaited = s.awaited_replies(&home()).unwrap();
+        assert_eq!(awaited[0]["external_id"], "gh:o/r#1");
+        assert!(awaited[0]["since"].is_string());
+
+        // A candidate that also names the other TODO's ID still reaches
+        // the one that waits on the thread.
+        let reply = json!([{"external_ids": ["gh:o/r#2", "gh:o/r#1"],
+            "reply": {"last_seen": "c5"}}]);
+        assert_eq!(s.apply_todo_candidates(&home(), &reply).unwrap().replied, 1);
+        // Waiting on the same thread again keeps the handled position.
+        s.update_todo(&home(), &todo, 3, &wait("gh:o/r#1"), "reception")
+            .unwrap();
+        assert_eq!(s.awaited_replies(&home()).unwrap()[0]["last_seen"], "c5");
+        assert_eq!(s.apply_todo_candidates(&home(), &reply).unwrap().replied, 0);
+    }
+
+    #[test]
+    fn a_reply_ends_the_snooze_and_only_counts_while_waiting() {
+        let mut s = Store::open_in_memory().unwrap();
+        let waiting = json!({"waiting_on": {"external_id": "x:1", "last_seen": "1"}});
+        let id = s.add_todo(&home(), "Ask", Some(&waiting)).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        s.remind(&home(), &id, 1, now_secs() + 3600).unwrap();
+        let reply = |seen: &str| json!([{"external_ids": ["x:1"], "reply": {"last_seen": seen}}]);
+        assert_eq!(
+            s.apply_todo_candidates(&home(), &reply("2"))
+                .unwrap()
+                .replied,
+            1
+        );
+        assert!(open_todos(&s)[0]["remind_at"].is_null());
+        // Back to todo: a later message is not an awaited reply.
+        assert_eq!(
+            s.apply_todo_candidates(&home(), &reply("3"))
+                .unwrap()
+                .replied,
+            0
+        );
     }
 
     #[test]

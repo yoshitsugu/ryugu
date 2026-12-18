@@ -303,6 +303,12 @@ fn todo_fields(
         }
         fields.insert("external_ids".into(), json!(ids));
     }
+    if opts.contains_key("last-seen") && !opts.contains_key("wait-on") {
+        return Err("--last-seen applies only with --wait-on".into());
+    }
+    if opts.contains_key("clear-waiting-on") && opts.contains_key("wait-on") {
+        return Err("--clear-waiting-on and --wait-on cannot be used together".into());
+    }
     if opts.contains_key("clear-waiting-on") {
         fields.insert("waiting_on".into(), Value::Null);
     } else if let Some(id) = opts.get("wait-on") {
@@ -311,10 +317,12 @@ fn todo_fields(
         }
         let mut waiting = json!({"external_id": id});
         if let Some(seen) = opts.get("last-seen") {
+            if seen == BARE_FLAG {
+                return Err("--last-seen requires a value (use --last-seen=ID)".into());
+            }
             waiting["last_seen"] = json!(seen);
         }
         fields.insert("waiting_on".into(), waiting);
-        fields.entry("state").or_insert(json!("waiting"));
     }
     Ok(fields)
 }
@@ -2117,7 +2125,10 @@ mod tests {
             fields["waiting_on"],
             json!({"external_id": "slack:T/C/1.0", "last_seen": "1.0"})
         );
-        assert_eq!(fields["state"], "waiting");
+        let opts = parse_opts(&args(&["--wait-on=a", "--last-seen"]));
+        assert!(todo_fields(&opts, true).is_err());
+        let opts = parse_opts(&args(&["--wait-on=a", "--clear-waiting-on"]));
+        assert!(todo_fields(&opts, true).is_err());
     }
 
     #[test]

@@ -247,22 +247,38 @@ pub(super) fn controls(
     // pasting and the terminal keys then continue in the input, so the
     // operator never has to click back. Copy and focus keys stay with
     // the output.
+    let enter_held = Rc::new(Cell::new(false));
+    let held_from_output = enter_held.clone();
     let typed = gtk4::EventControllerKey::new();
+    // Before the label's own bindings for arrows and Enter.
+    typed.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let from_output = input.clone();
     let weak = entry.downgrade();
     typed.connect_key_pressed(move |controller, key, _, mods| {
         let Some(entry) = weak.upgrade() else {
             return glib::Propagation::Proceed;
         };
-        if !entry.is_mapped() || entry.has_focus() || !for_input(key, mods) {
+        if !entry.is_mapped() || !for_input(key, mods) {
             return glib::Propagation::Proceed;
         }
         entry.grab_focus_without_selecting();
         let text = entry.delegate().and_downcast::<gtk4::Text>();
         match navigation(key, mods) {
-            Some(name) if entry.text().is_empty() => from_output.push(name),
-            Some("enter") => entry.emit_activate(),
-            Some(_) => {}
+            // Escape interrupts an agent. Pressed here it usually means
+            // "drop the selection", so it only moves the focus.
+            Some("escape") => {}
+            Some(name) => {
+                // Shared with the input so a held Enter, which repeats
+                // there once the focus has moved, is not sent twice.
+                if name == "enter" {
+                    held_from_output.set(true);
+                }
+                if entry.text().is_empty() {
+                    from_output.push(name);
+                } else if name == "enter" {
+                    entry.emit_activate();
+                }
+            }
             // Paste is a shortcut of the text widget, which forwarding
             // a key event does not run.
             None if mods.contains(ModifierType::CONTROL_MASK) => {
@@ -270,8 +286,8 @@ pub(super) fn controls(
                     let _ = text.activate_action("clipboard.paste", None);
                 }
             }
-            // The text widget, not the entry around it, owns the input
-            // method, so composition starts with this first key.
+            // The text widget, not the entry around it, takes the key;
+            // forwarding to the entry drops it.
             None => {
                 if let Some(text) = text {
                     controller.forward(&text);
@@ -295,7 +311,6 @@ pub(super) fn controls(
     let keys = gtk4::EventControllerKey::new();
     keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let weak = entry.downgrade();
-    let enter_held = Rc::new(Cell::new(false));
     let held = enter_held.clone();
     let focus = gtk4::EventControllerFocus::new();
     let reset = held.clone();
@@ -394,6 +409,8 @@ mod tests {
             (Key::Return, none),
             (Key::Up, none),
             (Key::v, ctrl),
+            (Key::V, ctrl | ModifierType::SHIFT_MASK),
+            (Key::KP_Enter, none),
         ] {
             assert!(for_input(key, mods), "{key:?}");
         }

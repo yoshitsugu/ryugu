@@ -14,3 +14,4 @@ libadwaita = { version = "0.7", features = ["v1_5"] }
 serde_json = { workspace = true }
 ryugu-client = { version = "0.1.0", path = "../ryugu-client" }
 serde = { workspace = true }
+pulldown-cmark = { version = "0.13.6", default-features = false }

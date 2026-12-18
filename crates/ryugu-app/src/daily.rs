@@ -7,6 +7,7 @@ mod layout;
 mod reminder;
 mod report;
 pub(super) mod resize;
+mod todo;
 use super::{
     MUTATION_TIMEOUT, Rc, RefCell, Ui, Value, adw, attention, call_async, force_refresh, glib,
     json, mark_request_error, now_unix, select_row, select_task, set_status, spaces, update_detail,
@@ -40,6 +41,7 @@ pub(super) struct Daily {
     detail_key: RefCell<Value>,
     pending: std::cell::Cell<bool>,
     drafts: RefCell<std::collections::HashMap<String, String>>,
+    todo_edits: RefCell<std::collections::HashMap<String, todo::Draft>>,
     choices: RefCell<Vec<gtk4::Button>>,
     order: RefCell<Vec<String>>,
     place: std::cell::Cell<usize>,
@@ -235,6 +237,7 @@ impl Daily {
             detail_key: RefCell::default(),
             pending: std::cell::Cell::new(false),
             drafts: RefCell::default(),
+            todo_edits: RefCell::default(),
             choices: RefCell::default(),
             order: RefCell::default(),
             place: std::cell::Cell::default(),
@@ -556,6 +559,15 @@ fn action_in(
 }
 
 fn submit(ui: &Rc<Ui>, method: &str, params: Value) {
+    submit_then(ui, method, params, |_| {});
+}
+/// Rebuilds the list and detail from the current snapshot after a
+/// change that the snapshot itself does not show, such as edit mode.
+fn redraw(ui: &Rc<Ui>) {
+    ui.daily.relabel();
+    refresh(ui);
+}
+fn submit_then(ui: &Rc<Ui>, method: &str, params: Value, saved: impl FnOnce(&Rc<Ui>) + 'static) {
     if !super::can_mutate(ui) {
         set_status(
             ui,
@@ -581,7 +593,10 @@ fn submit(ui: &Rc<Ui>, method: &str, params: Value) {
         target.daily.pending.set(false);
         target.daily.detail.set_sensitive(true);
         match result {
-            Ok(_) => set_status(&target, tr!("保存しました", "Saved")),
+            Ok(_) => {
+                saved(&target);
+                set_status(&target, tr!("保存しました", "Saved"));
+            }
             Err(e) => {
                 mark_request_error(&target, &e);
                 set_status(
@@ -860,10 +875,20 @@ pub fn refresh(ui: &Rc<Ui>) {
                     items(&row["payload"]["work"]).len()
                 )
             }
+            0 if row["kind"] == "todo" => {
+                let q = &row["payload"];
+                let mut tag = "TODO".to_owned();
+                if let Some(priority) = q["priority"].as_str() {
+                    tag = format!("{tag} · {priority}");
+                }
+                if q["state"] == "waiting" {
+                    tag = format!("{tag} · {}", tr!("返事待ち", "Waiting"));
+                }
+                tag
+            }
             0 => match field(row, "kind") {
                 "decision" => tr!("判断", "Decision"),
                 "permission" => tr!("権限の確認", "Permission"),
-                "todo" => "TODO",
                 _ => tr!("質問", "Question"),
             }
             .into(),
@@ -912,10 +937,18 @@ pub fn refresh(ui: &Rc<Ui>) {
             .iter()
             .any(|i| field(i, "request_id") == id)
     });
+    let space_id = &s["space"]["space_id"];
+    d.todo_edits.borrow_mut().retain(|id, draft| {
+        draft.space != *space_id
+            || items(&s["inbox"])
+                .iter()
+                .any(|i| field(i, "request_id") == id)
+    });
     let detail_key = if page == 0 && current.is_some() {
         json!([
             page,
             current,
+            s["todo_edit_supported"],
             s["workflow_supported"],
             s["todo_reminders_supported"],
             current.is_some_and(|r| briefing::waiting(s, r)),
@@ -1144,7 +1177,7 @@ fn change_kind(e: &Value) -> String {
         "collection" => tr!(" · 収集", " · Collection"),
         _ => " · ?",
     };
-    match field(e, "fields") {
+    match field(e, "fields").replace("append_body", "body").as_str() {
         "" => format!("{kind}{actor}"),
         fields => format!("{kind} ({fields}){actor}"),
     }

@@ -45,10 +45,13 @@ pub(super) fn ordered(s: &Value) -> Vec<&Value> {
         } else {
             3
         };
+        // TODOs without a priority sort after C.
+        let priority = r["payload"]["priority"].as_str().unwrap_or("Z").to_owned();
         (
             urgency,
             r["remind_at"].as_i64(),
             Reverse(releases(r)),
+            priority,
             r["created_at"].as_i64(),
         )
     });
@@ -325,6 +328,19 @@ mod tests {
         let rows = ordered(&s);
         assert_eq!(rows[0]["created_at"], 20);
         assert!(summary(&s, &rows).1.contains("停止中"));
+    }
+    #[test]
+    fn todos_sort_by_priority_then_age() {
+        let s = json!({"inbox":[
+            {"created_at":1,"kind":"todo"},
+            {"created_at":2,"kind":"todo","payload":{"priority":"B"}},
+            {"created_at":3,"kind":"todo","payload":{"priority":"A"}},
+            {"created_at":4,"kind":"todo","payload":{"priority":"A"}}]});
+        let order = ordered(&s)
+            .iter()
+            .map(|r| r["created_at"].as_i64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(order, [3, 4, 2, 1]);
     }
     #[test]
     fn distinguishes_attention_review_and_deferred() {

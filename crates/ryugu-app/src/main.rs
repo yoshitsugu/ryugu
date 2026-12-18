@@ -7,6 +7,7 @@
 
 #[macro_use]
 mod language;
+mod markdown;
 mod multiline;
 use language::Language;
 mod attention;

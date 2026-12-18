@@ -1736,6 +1736,7 @@ fn handle_method(
             snap["workflow_supported"] = json!(true);
             snap["batch_answers_supported"] = json!(true);
             snap["todo_reminders_supported"] = json!(true);
+            snap["todo_edit_supported"] = json!(true);
             if params["workflow"] == true {
                 snap["workflow"] = store.workflow_snapshot(&space).map_err(store_err)?;
             }

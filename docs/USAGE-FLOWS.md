@@ -70,6 +70,15 @@ TODO cards are excluded from Chief's inbox context and do not
 start workers or trigger alerts. Requests made in chat remain in chat history.
 Finish open TODOs before archiving the space.
 
+A TODO can carry a Markdown detail, a priority (A, B, C), and a
+"waiting for a reply" state. Today shows the detail formatted, lists
+TODOs by priority, and offers **Edit** for the title, priority, state,
+and detail. Headings, lists, checkboxes, links, code, and emphasis are
+formatted; raw HTML and other syntax appear as typed, and only http(s)
+links open. If the TODO changes elsewhere while you edit, your draft
+stays, saving is blocked, and **Load latest** replaces the draft with
+the current content. Use **Later** for TODOs that are not for today.
+
 The CLI supports the same flow. Use the ID and revision printed by `inbox`.
 
 ```sh

@@ -318,19 +318,7 @@ pub(super) fn question(ui: &Rc<Ui>, row: &Value) {
             action(ui, title, "answer_inbox", args);
         }
     } else if row["kind"] == "todo" {
-        let mut args = base.clone();
-        args["answer"] = json!({"done":true});
-        let slot = super::action_group(p);
-        action_in(
-            ui,
-            &slot(),
-            tr!("完了にする", "Mark done"),
-            "answer_inbox",
-            args,
-        );
-        if st.snapshot["todo_reminders_supported"] == true {
-            super::reminder::append(ui, &slot(), row, base.clone());
-        }
+        super::todo::detail(ui, row, &base);
     } else {
         let id = field(row, "request_id").to_owned();
         button(

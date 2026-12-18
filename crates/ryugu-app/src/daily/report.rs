@@ -80,11 +80,13 @@ fn priority(p: &Panel, body: &str, links: &Links) {
     );
 }
 
-/// Every string the worker reported, so a URL given under open issues
-/// or tests can back a reference in the summary or digest.
+const REPORTED: [&str; 4] = ["summary", "tests_run", "changed_files", "open_issues"];
+
+/// What the worker reported, so a URL given under open issues or tests
+/// can back a reference in the summary or digest.
 fn reported_text(result: &super::Value) -> String {
     let mut out = String::new();
-    for value in result.as_object().into_iter().flat_map(|o| o.values()) {
+    for value in REPORTED.iter().map(|key| &result[*key]) {
         for text in std::iter::once(value)
             .chain(super::items(value))
             .filter_map(super::Value::as_str)
@@ -104,6 +106,7 @@ pub(super) fn render(
 ) {
     let summary = super::field(result, "summary");
     let source = reported_text(result);
+    let links = Links::new(&source);
     if digest_pending && digest["lead"].as_str().is_none() {
         // Raw output stays readable, dimmed, until the digest
         // replaces it. Not folded: the operator may be reading it.
@@ -112,10 +115,9 @@ pub(super) fn render(
             tr!("Chief が要約中…", "Chief is summarizing…"),
             "brief-note",
         );
-        Links::new(&source).label(p, summary, "brief-note", true);
+        links.label(p, summary, "brief-note", true);
         return;
     }
-    let links = Links::new(&source);
     if let Some(lead) = digest["lead"].as_str() {
         label(p, tr!("Chief の要約", "Chief summary"), "brief-head");
         links.label(p, lead, "heading", false);
@@ -209,6 +211,11 @@ mod tests {
         let links = Links::new(&source);
         assert_eq!(links.markup("#7 ABC-1", false).matches("<a ").count(), 2);
         assert_eq!(links.markup("#8", false), "#8");
+        assert_eq!(links.markup("c/d#7 C#7", false), "c/d#7 C#7");
+        let japanese = Links::new(
+            "https://github.com/a/b/issues/7を修正。確認: https://github.com/a/b/pull/9:",
+        );
+        assert_eq!(japanese.markup("#7 #9", false).matches("<a ").count(), 2);
     }
     #[test]
     fn keeps_ambiguous_reports_in_full() {

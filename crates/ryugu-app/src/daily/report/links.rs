@@ -71,10 +71,12 @@ fn urls(text: &str) -> impl Iterator<Item = (usize, Option<&str>, &str, &str)> {
             return None;
         }
         let url = text[i..]
-            .split(|c: char| c.is_whitespace() || ")]}>、。）」】,<>\"'".contains(c))
+            // Non-ASCII ends a URL: Japanese text often follows one
+            // without a space.
+            .split(|c: char| c.is_whitespace() || !c.is_ascii() || ")]}>,<>\"'".contains(c))
             .next()?
-            .trim_end_matches('.');
-        if url[SCHEME.len()..].contains("://") || !url.is_ascii() || url.contains(['\\', '\0']) {
+            .trim_end_matches(['.', ':', ';', '!', '?']);
+        if url[SCHEME.len()..].contains("://") || url.contains(['\\', '\0']) {
             return None;
         }
         let base = url.split(['#', '?']).next()?;
@@ -143,6 +145,11 @@ impl<'a> Links<'a> {
     fn references(&self, text: &str) -> Vec<(usize, usize, &'a str)> {
         let mut found = vec![];
         for (start, _) in text.match_indices('#') {
+            // `owner/repo#7` names another repository than the one a
+            // bare `#7` was reported for.
+            if text[..start].ends_with(|c: char| c.is_ascii_alphanumeric() || "/_.-".contains(c)) {
+                continue;
+            }
             let digits = &text[start + 1..];
             let n = digits.bytes().take_while(u8::is_ascii_digit).count();
             if let Some(Some(url)) = self.0.get(&digits[..n]) {
@@ -211,7 +218,8 @@ mod tests {
             "https://github.com/../b/pull/1",
             "https://github.com/a/b/pulls/1",
             "https://github.com/a/b/issues/1/x",
-            "https://evil.example/browse/ABC-1",
+            "https://evilatlassian.net/browse/ABC-1",
+            "https://evilslack.com/archives/C1/p1",
             "https://atlassian.net/browse/ABC-1",
             "https://team.atlassian.net.evil.example/browse/ABC-1",
             "https://team.atlassian.net/browse/abc-1",

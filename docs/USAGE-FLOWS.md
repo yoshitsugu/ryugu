@@ -256,6 +256,9 @@ waiting. A collection run reads the awaited threads with
 the TODO returns to `todo` with the gist of the reply appended, once per
 reply. Ryugu does not send messages and does not restart work by itself.
 
+One call takes at most 100 candidates. A full TODO (16 links, 16 KiB of
+detail) stops growing rather than failing the run.
+
 The same intake imports an existing list: write the candidates as JSON
 and run `ryugu-cli todo-candidates --file list.json --space NAME` as the
 operator. External IDs make a rerun change nothing.

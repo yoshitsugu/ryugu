@@ -1656,6 +1656,14 @@ fn handle_method(
         "enqueue" => {
             require(role, &[Role::Operator, Role::Reception])?;
             let text = |key: &str| params.get(key).and_then(|v| v.as_str());
+            // Schedule keys mark the tasks a collection schedule fired,
+            // which may change TODOs. A caller must not mint one.
+            if text("idempotency_key").is_some_and(|key| key.starts_with("schedule:")) {
+                return Err((
+                    "invalid_argument",
+                    "idempotency_key must not start with schedule:".into(),
+                ));
+            }
             // Without `space` a follow-up stays where its worker is and a
             // new worker goes to the default space.
             let space = match params.get("space") {
@@ -2441,22 +2449,35 @@ fn handle_method(
         "submit_todo_candidates" => {
             require(role, &[Role::Operator, Role::Worker])?;
             let candidates = params.get("candidates").cloned().unwrap_or(Value::Null);
-            let mut store = daemon.lock_store();
-            let space = if *role == Role::Worker {
-                store
-                    .collector_space(param_str(params, "attempt_id")?, worker_token)
-                    .map_err(store_err)?
+            let worker = *role == Role::Worker;
+            if worker && params.get("space").is_some() {
+                return Err((
+                    "unauthorized",
+                    "worker TODO candidates use the task space".into(),
+                ));
+            }
+            let operator_space = if worker {
+                None
             } else {
-                drop(store);
-                let space = param_space(daemon, params)?;
-                store = daemon.lock_store();
-                space
+                Some(param_space(daemon, params)?)
+            };
+            let mut store = daemon.lock_store();
+            let space = match operator_space {
+                Some(space) => space,
+                None => store
+                    .collector_space(param_str(params, "attempt_id")?, worker_token)
+                    .map_err(store_err)?,
             };
             let intake = store
                 .apply_todo_candidates(&space, &candidates)
                 .map_err(store_err)?;
-            // One chat line per run that found something, instead of a
-            // notification for every run.
+            if worker {
+                store
+                    .mark_candidates_submitted(param_str(params, "attempt_id")?)
+                    .map_err(store_err)?;
+            }
+            // One chat line per call that found something, instead of
+            // a notification for every run.
             if intake.added + intake.reopen + intake.replied > 0 {
                 let _ = store.add_reception_message(
                     &space,

@@ -872,6 +872,7 @@ impl Store {
             "ALTER TABLE manager_alerts ADD COLUMN alert_key TEXT",
             "ALTER TABLE schedules ADD COLUMN idempotency_key TEXT",
             "ALTER TABLE schedules ADD COLUMN collects_todos INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE attempts ADD COLUMN candidates_submitted INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE manager_turns ADD COLUMN placement_host TEXT NOT NULL DEFAULT 'local'",
             "ALTER TABLE attempts ADD COLUMN interactive INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE attempts ADD COLUMN session_started_at INTEGER",
@@ -2913,16 +2914,31 @@ impl Store {
                 format!("revision {expected_revision} != current {revision}; reload"),
             );
         }
-        let Ok(payload) = serde_json::from_str::<Value>(&payload_json) else {
+        let Ok(mut payload) = serde_json::from_str::<Value>(&payload_json) else {
             return rejected("invalid_state", "corrupt payload");
         };
         Self::require_free_external_ids(&tx, space, &payload, Some(request_id))?;
+        // The activity that made the operator reopen it moves into the
+        // detail, and is remembered so collection does not flag it again.
+        if let Some(Value::String(activity)) = payload
+            .as_object_mut()
+            .and_then(|map| map.remove("reopen_candidate"))
+        {
+            let body = payload["body"].as_str().unwrap_or("");
+            if !activity.is_empty() && body.len() + activity.len() + 2 <= 16 * 1024 {
+                payload["body"] = if body.is_empty() {
+                    json!(activity)
+                } else {
+                    json!(format!("{body}\n\n{activity}"))
+                };
+            }
+            payload["reopen_seen"] = json!(activity);
+        }
         let changed = tx.execute(
             "UPDATE inbox_items SET status='open', answer_json=NULL, answered_at=NULL,
-                    remind_at=NULL, revision=revision+1,
-                    payload_json=json_remove(payload_json, '$.reopen_candidate')
+                    remind_at=NULL, revision=revision+1, payload_json=?3
              WHERE request_id=?1 AND revision=?2 AND status='answered' AND kind='todo'",
-            params![request_id, expected_revision],
+            params![request_id, expected_revision, payload.to_string()],
         )?;
         if changed != 1 {
             return rejected("conflict", "TODO was updated concurrently");
@@ -3148,12 +3164,20 @@ impl Store {
         )?;
         // A clean collection run has nothing to review: what it found is
         // already on the TODO list. One that reports open issues (a
-        // source it could not read) stays visible like any result.
+        // source it could not read) or never handed candidates over
+        // stays visible like any result. Workers are told to write
+        // "none" for a field that does not apply.
         let clean = result
             .get("open_issues")
             .and_then(Value::as_str)
-            .is_none_or(|issues| issues.trim().is_empty());
-        if clean && Self::is_collection_task(&tx, &task_id)? {
+            .map(str::trim)
+            .is_none_or(|issues| issues.is_empty() || issues.eq_ignore_ascii_case("none"));
+        let submitted: bool = tx.query_row(
+            "SELECT candidates_submitted FROM attempts WHERE id=?1",
+            [attempt_id],
+            |r| r.get(0),
+        )?;
+        if clean && submitted && Self::is_collection_task(&tx, &task_id)? {
             tx.execute(
                 "UPDATE tasks SET archived=1, seen_revision=revision WHERE id=?1",
                 [&task_id],
@@ -4308,13 +4332,21 @@ impl Store {
                 continue;
             }
             let key = format!("schedule:{id}:{slot}");
-            let collects: bool = self.conn.query_row(
-                "SELECT collects_todos FROM schedules WHERE id=?1",
+            let (collects, last_fired): (bool, Option<i64>) = self.conn.query_row(
+                "SELECT collects_todos, last_fired_at FROM schedules WHERE id=?1",
                 [&id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let brief = if collects {
-                format!("{brief}\n\n{}", collection::WORKER_BRIEF)
+                // The worker cannot see existing TODOs, so this is its
+                // only way to tell what is new since the last run.
+                let previous = last_fired
+                    .and_then(format_local_minute)
+                    .unwrap_or_else(|| "none (this is the first run)".to_owned());
+                format!(
+                    "{brief}\n\nPrevious run (local time): {previous}\n\n{}",
+                    collection::WORKER_BRIEF
+                )
             } else {
                 brief
             };

@@ -136,7 +136,16 @@ fn parse_opts(args: &[String]) -> HashMap<String, String> {
                     }
                 }
                 None => {
-                    map.insert(key.to_string(), BARE_FLAG.to_string());
+                    if key == "link" {
+                        map.entry(key.to_string())
+                            .and_modify(|old: &mut String| {
+                                old.push(MULTI_SEP);
+                                old.push_str(BARE_FLAG);
+                            })
+                            .or_insert_with(|| BARE_FLAG.to_string());
+                    } else {
+                        map.insert(key.to_string(), BARE_FLAG.to_string());
+                    }
                 }
             }
             i += consumed;
@@ -231,10 +240,10 @@ fn todo_fields(opts: &HashMap<String, String>) -> Result<serde_json::Map<String,
     if opts.contains_key("clear-links") {
         fields.insert("links".into(), Value::Null);
     } else if let Some(links) = opts.get("link") {
-        if links == BARE_FLAG {
+        let urls: Vec<&str> = links.split(MULTI_SEP).collect();
+        if urls.contains(&BARE_FLAG) {
             return Err("--link requires a value (use --link=URL)".into());
         }
-        let urls: Vec<&str> = links.split(MULTI_SEP).collect();
         if urls.len() > 16 {
             return Err("at most 16 --link options are allowed".into());
         }
@@ -1949,6 +1958,19 @@ mod tests {
         assert_eq!(links.len(), 2);
         assert_eq!(links[0], json!("https://a.example"));
         assert_eq!(links[1], json!("https://b.example"));
+    }
+
+    #[test]
+    fn todo_fields_rejects_bare_link_mixed_with_valued() {
+        let args = |items: &[&str]| items.iter().map(ToString::to_string).collect::<Vec<_>>();
+
+        // bare first, then valued
+        let opts = parse_opts(&args(&["--link", "--link=https://a.example"]));
+        assert!(todo_fields(&opts).is_err());
+
+        // valued first, then bare
+        let opts = parse_opts(&args(&["--link=https://a.example", "--link"]));
+        assert!(todo_fields(&opts).is_err());
     }
 
     #[test]

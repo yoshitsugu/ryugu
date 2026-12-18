@@ -2793,8 +2793,7 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
     }
     clear_list(&ui.task_list);
     {
-        let claude = std::cell::OnceCell::new();
-        let codex = std::cell::OnceCell::new();
+        let icons: [std::cell::OnceCell<_>; provider::Provider::ALL.len()] = Default::default();
         for w in snap["workers"].as_array().cloned().unwrap_or_default() {
             if !ui.show_all_workers.is_active() && !attention::visible_worker(&w) {
                 continue;
@@ -2834,11 +2833,7 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
                 title.push_str(r#" <span foreground="@accent" size="small">standby</span>"#);
             }
             let icon = provider::Provider::worker(&w, snap).and_then(|provider| {
-                let cache = match provider {
-                    provider::Provider::Claude => &claude,
-                    _ => &codex,
-                };
-                cache
+                icons[provider as usize]
                     .get_or_init(|| provider.icon())
                     .as_ref()
                     .map(|texture| provider.image(texture))

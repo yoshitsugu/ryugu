@@ -1150,9 +1150,13 @@ fn parse_args() -> Result<Config, String> {
 /// interactive attempt later.
 fn check_interactive_backend<'a>(
     backend_kind: &str,
-    mut argvs: impl Iterator<Item = &'a [String]>,
+    argvs: impl Iterator<Item = &'a [String]>,
 ) -> Result<(), String> {
-    if backend_kind != "rex" && argvs.any(is_interactive_worker) {
+    let argvs: Vec<&[String]> = argvs.collect();
+    if let Some(problem) = argvs.iter().find_map(|argv| agents::misconfigured(argv)) {
+        return Err(problem);
+    }
+    if backend_kind != "rex" && argvs.into_iter().any(is_interactive_worker) {
         return Err(format!(
             "interactive workers (--interactive) require the rex backend, not {backend_kind}"
         ));
@@ -4611,7 +4615,9 @@ mod tests {
         assert!(check("process", &[&print, &interactive]).is_err());
         assert!(check("rex", &[&interactive]).is_ok());
         assert!(check("process", &[&codex]).is_err());
-        assert!(check("process", &[&print, &vibe]).is_ok());
+        assert!(check("process", &[&print]).is_ok());
+        // Refused on any backend: nothing would end its turns.
+        assert!(check("rex", &[&print, &vibe]).is_err());
     }
 
     #[test]

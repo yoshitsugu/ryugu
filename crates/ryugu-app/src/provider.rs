@@ -78,7 +78,9 @@ impl ProviderExt for Provider {
     fn icon(self) -> Option<gtk4::gdk::Texture> {
         let svg: &[u8] = match self {
             Provider::Claude => include_bytes!("conversation.svg"),
-            Provider::Codex | Provider::Pi | Provider::Vibe => include_bytes!("command.svg"),
+            Provider::Codex => include_bytes!("command.svg"),
+            Provider::Pi => include_bytes!("pi.svg"),
+            Provider::Vibe => include_bytes!("vibe.svg"),
         };
         let loader = PixbufLoader::with_type("svg").ok()?;
         loader.set_size(32, 32);

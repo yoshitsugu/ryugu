@@ -73,7 +73,9 @@ than the tool's defaults:
 `--model` and `--effort` are passed on in each tool's own spelling, so
 use the names that tool accepts. `--arg X` (repeatable, `--arg=--flag`
 for a value starting with `--`) hands the tool any other argument.
-`claude-worker` and `claude-manager` remain as short forms. With the
+`claude-worker`, `claude-manager` and `codex-manager` remain as short
+forms. A command that names no known tool, or asks for `--interactive`
+from a tool that cannot do it, stops the daemon at startup. With the
 Rex backend every worker runs in a Rex session, whichever tool it is.
 
 | | Claude Code | Codex | pi | Mistral Vibe |
@@ -83,11 +85,32 @@ Rex backend every worker runs in a Rex session, whichever tool it is.
 | Follow-up in the same session | yes | yes | yes | yes (model and effort stay as first set) |
 | `--interactive` | yes | yes | yes | no |
 
-pi has no approval prompts of its own, so the worker loads a small
-extension that asks the Inbox. If you already confine pi another way,
-`--no-inbox-approvals` leaves the asking out. Codex shows its own
-folder-trust question in the terminal the first time it runs in a
-directory; answer it there.
+What each worker can do without asking:
+
+- **Every tool**: a plain `ryugu-cli` worker command (`report-result`,
+  `ask-human`, `todo-add` and the like, with nothing chained to it) is
+  allowed by the approval hook itself. A sandboxed tool has to ask
+  before it can reach the daemon, and that question is not one for you.
+- **Codex** writes inside the workspace and `/tmp` and reads anywhere;
+  the network and writes elsewhere ask the Inbox. Reading anywhere
+  includes Ryugu's state directory and its operator token. The sandbox
+  keeps a worker from using the token without asking, but an approval
+  card for a command that carries it would look like any other, so read
+  cards for `ryugu-cli` commands. Ryugu passes its hooks with
+  `--dangerously-bypass-hook-trust`, which also runs the hooks of your
+  own Codex configuration without their trust check. Codex shows its
+  folder-trust question in the terminal the first time an interactive
+  worker runs in a directory; answer it there.
+- **pi** has no approval prompts of its own, so the worker loads a
+  small extension: shell commands, writes outside the workspace and
+  unknown tools ask the Inbox, and Ryugu's state and config directories
+  are closed to pi's file tools. If you already confine pi another way,
+  `--no-inbox-approvals` leaves the asking out.
+- **Vibe** follows its own approval policy, and nothing reaches the
+  Inbox. Under `ask` a worker cannot run `ryugu-cli` and so cannot
+  report; under `auto-approve` nothing is asked at all. If the first
+  run of a task fails before Vibe saves its session, later follow-ups
+  of that task fail to resume: start a new task instead.
 
 Report summaries and the usage meter are described for Claude Code
 below; summaries work on every tool, the usage meter only for Claude
@@ -136,9 +159,10 @@ says so in the daemon's log.
 
 Chief on Codex runs `codex exec` in a read-only sandbox and without
 your `config.toml`, so it gets no MCP servers and uses Codex's default
-model unless `--model` says otherwise. Codex and Vibe keep tools that
-only read, so Chief on either can read files the daemon's user can
-read.
+model unless `--model` says otherwise. Codex keeps its shell there, so
+Chief on Codex can read files the daemon's user can read. Vibe keeps
+whatever tools its connectors add; calls that need approval are denied,
+and each Chief turn is saved as a Vibe session.
 
 ## Interactive terminals
 

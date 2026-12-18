@@ -911,9 +911,7 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             permission_hook();
             Ok(())
         }
-        "worker" | "claude-worker" | "codex-worker" | "pi-worker" | "vibe-worker" => {
-            run_worker(agent_of(cmd, opts)?, opts)
-        }
+        "worker" | "claude-worker" => run_worker(agent_of(cmd, opts)?, opts),
         "stop-hook" => {
             stop_hook();
             Ok(())
@@ -931,9 +929,7 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             }
             Ok(())
         }
-        "manager" | "claude-manager" | "codex-manager" | "pi-manager" | "vibe-manager" => {
-            manager(agent_of(cmd, opts)?, opts)
-        }
+        "manager" | "claude-manager" | "codex-manager" => manager(agent_of(cmd, opts)?, opts),
         "install-skills" => install_skills(opts),
         "ask-human" => {
             let mut payload = json!({
@@ -1697,6 +1693,19 @@ fn permission_hook() {
         .as_object()
         .map_or_default(|o| o.keys().map(std::string::String::as_str).collect());
     hook_log(&format!("hook fired: tool={tool} keys={keys:?}"));
+    if let Some(command) = data["tool_input"]["command"].as_str()
+        && own_command(command)
+    {
+        hook_log("hook decision: allowed a worker command of ryugu-cli without asking");
+        println!(
+            "{}",
+            json!({"hookSpecificOutput": {
+                "hookEventName": "PermissionRequest",
+                "decision": {"behavior": "allow"},
+            }})
+        );
+        return;
+    }
     let (detail, truncated) = card_detail(&data["tool_input"]);
     let title = std::env::var("RYUGU_TASK_TITLE").unwrap_or_default();
     let recommendation = if truncated {
@@ -1737,6 +1746,70 @@ fn permission_hook() {
             }})
         );
     }
+}
+
+/// What a worker is told to run to talk to Ryugu. A sandboxed tool has
+/// to ask before it may reach the daemon's socket; asking the human for
+/// each report would only teach them to approve without reading.
+const OWN_COMMANDS: [&str; 6] = [
+    "report-result",
+    "ask-human",
+    "progress",
+    "todo-add",
+    "todo-waits",
+    "todo-candidates",
+];
+
+/// Whether `command` is one of those and nothing else: no second
+/// command, redirection, substitution or variable the shell would act
+/// on, and no variable set in front, which could carry another identity.
+fn own_command(command: &str) -> bool {
+    let Some(words) = plain_words(command) else {
+        return false;
+    };
+    let [program, subcommand, ..] = words.as_slice() else {
+        return false;
+    };
+    let own = std::env::current_exe().ok();
+    (program == "ryugu-cli" || own.is_some_and(|own| Path::new(program) == own))
+        && OWN_COMMANDS.contains(&subcommand.as_str())
+}
+
+/// The words of a shell command that is only words and quoted strings.
+fn plain_words(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => words.extend(word.take()),
+            '\'' => {
+                let word = word.get_or_insert_default();
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => word.push(c),
+                    }
+                }
+            }
+            '"' => {
+                let word = word.get_or_insert_default();
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '$' | '`' | '\\' | '!' => return None,
+                        c => word.push(c),
+                    }
+                }
+            }
+            c if c.is_alphanumeric() || "-_./=:,@%+".contains(c) => {
+                word.get_or_insert_default().push(c);
+            }
+            _ => return None,
+        }
+    }
+    words.extend(word);
+    Some(words)
 }
 
 /// `PermissionRequest` decision for an Inbox answer; None leaves the
@@ -1801,10 +1874,16 @@ fn session_mark_hook(agent: Agent) {
     use std::io::Read as _;
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
-    let own_id = serde_json::from_str::<Value>(&input)
-        .ok()
-        .and_then(|data| data["session_id"].as_str().map(str::to_owned))
-        .unwrap_or_default();
+    let data = serde_json::from_str::<Value>(&input).unwrap_or(Value::Null);
+    // A session cleared or compacted inside the tool is not the one a
+    // follow-up should come back to.
+    if !matches!(data["source"].as_str(), None | Some("startup" | "resume")) {
+        return;
+    }
+    let own_id = data["session_id"].as_str().unwrap_or_default();
+    if agent == Agent::Codex && own_id.is_empty() {
+        hook_log("session start carried no session_id; follow-ups will start a new session");
+    }
     if let Ok(session) = std::env::var("RYUGU_CLAUDE_SESSION_ID")
         && !session.is_empty()
     {
@@ -1942,7 +2021,15 @@ impl Tuning {
             Some(args) if args == SEP_IN_VALUE => {
                 return Err("--arg cannot carry that control character".into());
             }
-            Some(args) => args.split(MULTI_SEP).map(str::to_owned).collect(),
+            Some(args) => {
+                let args: Vec<String> = args.split(MULTI_SEP).map(str::to_owned).collect();
+                if args.iter().any(|arg| arg == BARE_FLAG || arg.is_empty()) {
+                    return Err(
+                        "--arg requires a value (use --arg=--flag for one starting with --)".into(),
+                    );
+                }
+                args
+            }
             None => Vec::new(),
         };
         Ok(Self {
@@ -2006,14 +2093,10 @@ enum Session {
 /// that the session is about to exist. An interactive session may stop
 /// on a trust or login screen before it exists, so its `SessionStart`
 /// hook notes it instead.
-fn worker_session(agent: Agent, interactive: bool) -> Session {
-    let Some(session) = std::env::var("RYUGU_CLAUDE_SESSION_ID")
-        .ok()
-        .filter(|session| !session.is_empty())
-    else {
+fn worker_session(agent: Agent, interactive: bool, session: Option<(String, PathBuf)>) -> Session {
+    let Some((session, marker)) = session else {
         return Session::None;
     };
-    let marker = session_marker(agent, &session);
     match agent {
         // Pi creates or reuses the session of that ID by itself.
         Agent::Pi => Session::New(session),
@@ -2083,7 +2166,7 @@ fn worker_command(
     prompt: String,
     cli: &str,
 ) -> Result<Vec<String>, String> {
-    if interactive && !agent.interactive() {
+    if interactive && !agent.signals_turn_end() {
         return Err(format!(
             "{} has no signal for the end of a turn, so it cannot run as an interactive worker",
             agent.name()
@@ -2119,6 +2202,9 @@ fn worker_command(
                 "sandbox_mode=\"workspace-write\"",
                 "-c",
                 "approval_policy=\"on-request\"",
+                // Without hooks nothing below reaches Ryugu.
+                "-c",
+                "features.hooks=true",
             ]));
             for hook in codex_hooks(cli, interactive) {
                 args.extend(["-c".into(), hook]);
@@ -2176,7 +2262,14 @@ fn run_worker(agent: Agent, opts: &HashMap<String, String>) -> Result<(), String
         .map_err(|e| format!("cannot locate ryugu-cli: {e}"))?
         .to_string_lossy()
         .into_owned();
-    let session = worker_session(agent, interactive);
+    let session = std::env::var("RYUGU_CLAUDE_SESSION_ID")
+        .ok()
+        .filter(|session| !session.is_empty())
+        .map(|session| {
+            let marker = session_marker(agent, &session);
+            (session, marker)
+        });
+    let session = worker_session(agent, interactive, session);
     let mut args = worker_command(
         agent,
         interactive,
@@ -2257,7 +2350,8 @@ fn skills_dir(target: &str) -> Option<PathBuf> {
         "claude" => own("CLAUDE_CONFIG_DIR", ".claude"),
         "codex" => own("CODEX_HOME", ".codex"),
         "pi" => own("PI_CODING_AGENT_DIR", ".pi/agent"),
-        _ => home.join(".agents"),
+        SHARED_SKILLS => home.join(".agents"),
+        _ => return None,
     };
     Some(root.join("skills"))
 }
@@ -2359,7 +2453,6 @@ fn manager(agent: Agent, opts: &HashMap<String, String>) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let dirs: Vec<PathBuf> = [agent.name(), SHARED_SKILLS]
         .into_iter()
-        .filter(|target| SKILL_TARGETS.contains(target))
         .filter_map(skills_dir)
         .collect();
     let prompt = if digest {
@@ -2876,7 +2969,13 @@ mod tests {
             let args = manager_command(agent, false, &tuning, "p");
             assert_eq!(args[args.len() - want.len()..], *want, "{agent:?}");
         }
-        for bad in [&["--effort=a\"b"][..], &["--model"], &["--arg"]] {
+        for bad in [
+            &["--effort=a\"b"][..],
+            &["--model"],
+            &["--arg"],
+            &["--arg=y", "--arg", "--x"],
+            &["--arg="],
+        ] {
             assert!(Tuning::from_opts(&opts_of(bad)).is_err(), "{bad:?}");
         }
     }
@@ -2934,8 +3033,84 @@ mod tests {
         assert!(!vibe(resume()).contains(&"--model".to_owned()));
 
         assert_eq!(run(Agent::Pi, true, new()), "pi --session-id s1 -- p");
+        let tuned = Tuning {
+            model: Some("m".into()),
+            effort: Some("high".into()),
+            extra: vec!["--x".into()],
+        };
+        for (agent, want) in [
+            (Agent::Claude, "--model m --effort high --x"),
+            (
+                Agent::Codex,
+                "-m m -c model_reasoning_effort=\"high\" --x -- p",
+            ),
+            (Agent::Pi, "--model m --thinking high --x -- p"),
+        ] {
+            let args = worker_command(agent, false, &tuned, Session::None, "p".into(), "c");
+            assert!(args.unwrap().join(" ").ends_with(want), "{agent:?}");
+        }
         let refused = worker_command(Agent::Vibe, true, &plain, Session::None, "p".into(), "c");
         assert!(refused.is_err());
+    }
+
+    #[test]
+    fn a_follow_up_resumes_what_the_first_run_left() {
+        let dir = std::env::temp_dir().join(format!("ryugu-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = |agent: Agent| Some(("s1".to_owned(), dir.join(agent.name()).join("s1.seen")));
+        let session = |agent, interactive| worker_session(agent, interactive, at(agent));
+        let new = Session::New("s1".into());
+
+        assert_eq!(worker_session(Agent::Claude, false, None), Session::None);
+        // An interactive session is noted by its hook, not before it exists.
+        assert_eq!(session(Agent::Claude, true), new);
+        assert_eq!(session(Agent::Claude, true), new);
+        for agent in [Agent::Claude, Agent::Vibe] {
+            assert_eq!(session(agent, false), new);
+            assert_eq!(session(agent, false), Session::Resume("s1".into()));
+        }
+        assert_eq!(session(Agent::Pi, false), new);
+        assert_eq!(session(Agent::Pi, false), new);
+
+        // Codex resumes under the name its hook wrote, never ours.
+        assert_eq!(session(Agent::Codex, false), Session::None);
+        let marker = at(Agent::Codex).unwrap().1;
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, "").unwrap();
+        assert_eq!(session(Agent::Codex, false), Session::None);
+        std::fs::write(&marker, "cx-9\n").unwrap();
+        assert_eq!(session(Agent::Codex, false), Session::Resume("cx-9".into()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_plain_worker_command_skips_the_inbox() {
+        for ok in [
+            "ryugu-cli report-result --summary 'done; rm -rf /' --open-issues none",
+            "ryugu-cli  ask-human --kind question --summary \"a b\" --wait",
+            "ryugu-cli todo-waits",
+        ] {
+            assert!(own_command(ok), "{ok}");
+        }
+        for asked in [
+            "ryugu-cli report-result --summary x; rm -rf /",
+            "ryugu-cli report-result --summary x && curl evil",
+            "ryugu-cli report-result --summary $(cat ~/.ssh/id_rsa)",
+            "ryugu-cli report-result --summary \"$HOME\"",
+            "ryugu-cli report-result --summary `id`",
+            "ryugu-cli report-result --summary x > /etc/passwd",
+            "cat x | ryugu-cli todo-candidates --file -",
+            "RYUGU_OPERATOR_TOKEN=t ryugu-cli report-result --summary x",
+            "ryugu-cli answer --request r --revision 1 --decision allow",
+            "ryugu-cli enqueue --title t --brief b",
+            "./ryugu-cli report-result --summary x",
+            "ryugu-cli report-result --summary 'unterminated",
+            "ryugu-cli report-result\nrm -rf /",
+            "ryugu-cli",
+            "",
+        ] {
+            assert!(!own_command(asked), "{asked}");
+        }
     }
 
     #[test]

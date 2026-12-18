@@ -33,9 +33,24 @@ export default function (pi: any) {
     return fromCwd === "" || (!fromCwd.startsWith("..") && !isAbsolute(fromCwd));
   };
   const readOnly = new Set(["read", "grep", "find", "ls"]);
+  // Ryugu's tokens and settings: with them a worker could answer its
+  // own approval requests.
+  const home = process.env.HOME ?? "";
+  const guarded = [
+    process.env.RYUGU_STATE_DIR ?? resolve(home, ".local/state/ryugu"),
+    resolve(home, ".config/ryugu"),
+  ];
+  const isGuarded = (cwd: string, path: unknown) => {
+    if (typeof path !== "string") return false;
+    const full = resolve(cwd, path.startsWith("~") ? home + path.slice(1) : path);
+    return guarded.some((dir) => !relative(dir, full).startsWith(".."));
+  };
 
   pi.on("tool_call", async (event: any, ctx: any) => {
     const tool = event.toolName;
+    if (isGuarded(ctx.cwd, event.input?.path)) {
+      return { block: true, reason: "Ryugu's own files are not available to workers." };
+    }
     if (readOnly.has(tool)) return;
     if ((tool === "write" || tool === "edit") && inWorkspace(ctx.cwd, event.input?.path)) return;
     // Everything else, a shell command or a tool this file does not

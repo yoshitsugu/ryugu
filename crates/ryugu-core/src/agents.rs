@@ -46,7 +46,7 @@ impl Agent {
     /// Whether Ryugu can tell when a turn of the tool's own terminal UI
     /// ends, which an interactive worker needs to give its slot back.
     #[must_use]
-    pub fn interactive(self) -> bool {
+    pub fn signals_turn_end(self) -> bool {
         matches!(self, Self::Claude | Self::Codex | Self::Pi)
     }
 }
@@ -64,6 +64,7 @@ pub fn identify<S: AsRef<str>>(argv: &[S]) -> Option<Command> {
     } else {
         executable
     };
+    let own = executable == "ryugu-cli";
     let named = |role| match command
         .strip_prefix("ryugu-")
         .unwrap_or(command)
@@ -72,38 +73,76 @@ pub fn identify<S: AsRef<str>>(argv: &[S]) -> Option<Command> {
         Some((agent, suffix)) if suffix == role => Agent::from_name(agent),
         _ => None,
     };
+    // The last one wins, as it does when `ryugu-cli` reads its options.
     let flagged = || {
+        let mut found = None;
         let mut rest = argv[2..].iter().map(AsRef::as_ref);
         while let Some(arg) = rest.next() {
             if arg == "--agent" {
-                return Agent::from_name(rest.next()?);
-            }
-            if let Some(name) = arg.strip_prefix("--agent=") {
-                return Agent::from_name(name);
+                found = rest.next();
+            } else if let Some(name) = arg.strip_prefix("--agent=") {
+                found = Some(name);
             }
         }
-        None
+        Agent::from_name(found?)
     };
     let (agent, role) = match command {
-        "worker" if executable == "ryugu-cli" => (flagged()?, Some(Role::Worker)),
-        "manager" if executable == "ryugu-cli" => (flagged()?, Some(Role::Manager)),
+        "worker" if own => (flagged()?, Role::Worker),
+        "manager" if own => (flagged()?, Role::Manager),
         _ => {
             if let Some(agent) = named("worker") {
-                (agent, Some(Role::Worker))
+                (agent, Role::Worker)
             } else if let Some(agent) = named("manager") {
-                (agent, Some(Role::Manager))
+                (agent, Role::Manager)
             } else {
-                (Agent::from_name(command)?, None)
+                // Only the role matters below, and a bare tool has none.
+                return Some(Command {
+                    agent: Agent::from_name(command)?,
+                    role: None,
+                    interactive: false,
+                });
             }
         }
     };
-    let interactive = agent.interactive()
-        && role != Some(Role::Manager)
-        && argv.iter().any(|arg| arg.as_ref() == "--interactive");
+    let interactive = agent.signals_turn_end()
+        && role == Role::Worker
+        && argv.iter().any(|arg| asks_interactive(arg.as_ref()));
+    // A wrapper named like a subcommand runs who knows what.
+    let role = own.then_some(role);
     Some(Command {
         agent,
         role,
         interactive,
+    })
+}
+
+fn asks_interactive(arg: &str) -> bool {
+    arg == "--interactive" || arg.starts_with("--interactive=")
+}
+
+/// Why a `ryugu-cli worker|manager` command in the configuration cannot
+/// work, so the daemon can say so at startup instead of failing every
+/// task that uses it.
+#[must_use]
+pub fn misconfigured<S: AsRef<str>>(argv: &[S]) -> Option<String> {
+    let stem = std::path::Path::new(argv.first()?.as_ref()).file_stem()?;
+    let sub = argv.get(1)?.as_ref();
+    if stem != "ryugu-cli" || !(sub == "worker" || sub == "manager") {
+        return None;
+    }
+    let names: Vec<&str> = Agent::ALL.iter().map(|agent| agent.name()).collect();
+    let Some(command) = identify(argv) else {
+        return Some(format!(
+            "ryugu-cli {sub} needs --agent with one of {}",
+            names.join(", ")
+        ));
+    };
+    let asked = argv.iter().any(|arg| asks_interactive(arg.as_ref()));
+    (asked && !command.interactive).then(|| {
+        format!(
+            "ryugu-cli {sub} --agent {} cannot run with --interactive",
+            command.agent.name()
+        )
     })
 }
 
@@ -147,8 +186,23 @@ mod tests {
                 Some((Agent::Codex, manager, false)),
             ),
             (
-                &["/opt/ryugu-codex-worker"],
-                Some((Agent::Codex, worker, false)),
+                &["/opt/ryugu-codex-worker", "--interactive"],
+                Some((Agent::Codex, None, true)),
+            ),
+            (
+                &["/bin/codex-manager.sh"],
+                Some((Agent::Codex, None, false)),
+            ),
+            (
+                &[
+                    "ryugu-cli",
+                    "worker",
+                    "--agent",
+                    "claude",
+                    "--agent=codex",
+                    "--interactive=1",
+                ],
+                Some((Agent::Codex, worker, true)),
             ),
             (&["/usr/bin/pi", "-p"], Some((Agent::Pi, None, false))),
             (&["ryugu-cli", "worker"], None),
@@ -159,5 +213,16 @@ mod tests {
         ] {
             assert_eq!(of(argv), want, "{argv:?}");
         }
+        assert!(misconfigured(&["ryugu-cli", "worker"]).is_some());
+        assert!(
+            misconfigured(&["ryugu-cli", "worker", "--agent", "vibe", "--interactive"]).is_some()
+        );
+        assert!(
+            misconfigured(&["ryugu-cli", "manager", "--agent", "pi", "--interactive"]).is_some()
+        );
+        assert!(
+            misconfigured(&["ryugu-cli", "worker", "--agent", "pi", "--interactive"]).is_none()
+        );
+        assert!(misconfigured(&["/opt/wrapper", "worker"]).is_none());
     }
 }

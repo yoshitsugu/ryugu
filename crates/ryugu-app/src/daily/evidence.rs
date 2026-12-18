@@ -265,7 +265,13 @@ pub(super) fn review(p: &Panel, row: &Value) {
         label(p, tr!("選んだ案の期待結果", "Expected result"), "heading");
         label(p, expected, "");
     }
-    super::report::render(p, summary, &row["digest"], row["digest_pending"] == true);
+    let result = super::json!({
+        "summary": summary,
+        "tests_run": row["tests"],
+        "changed_files": row["changed"],
+        "open_issues": row["issues"],
+    });
+    super::report::render(p, &result, &row["digest"], row["digest_pending"] == true);
     if planned || observed {
         let comparison = Panel::new(Horizontal, 12);
         comparison.set_homogeneous(true);

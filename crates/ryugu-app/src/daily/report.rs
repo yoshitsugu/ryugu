@@ -80,7 +80,30 @@ fn priority(p: &Panel, body: &str, links: &Links) {
     );
 }
 
-pub(super) fn render(p: &Panel, summary: &str, digest: &super::Value, digest_pending: bool) {
+/// Every string the worker reported, so a URL given under open issues
+/// or tests can back a reference in the summary or digest.
+fn reported_text(result: &super::Value) -> String {
+    let mut out = String::new();
+    for value in result.as_object().into_iter().flat_map(|o| o.values()) {
+        for text in std::iter::once(value)
+            .chain(super::items(value))
+            .filter_map(super::Value::as_str)
+        {
+            out.push_str(text);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+pub(super) fn render(
+    p: &Panel,
+    result: &super::Value,
+    digest: &super::Value,
+    digest_pending: bool,
+) {
+    let summary = super::field(result, "summary");
+    let source = reported_text(result);
     if digest_pending && digest["lead"].as_str().is_none() {
         // Raw output stays readable, dimmed, until the digest
         // replaces it. Not folded: the operator may be reading it.
@@ -89,10 +112,10 @@ pub(super) fn render(p: &Panel, summary: &str, digest: &super::Value, digest_pen
             tr!("Chief が要約中…", "Chief is summarizing…"),
             "brief-note",
         );
-        Links::new(summary).label(p, summary, "brief-note", true);
+        Links::new(&source).label(p, summary, "brief-note", true);
         return;
     }
-    let links = Links::new(summary);
+    let links = Links::new(&source);
     if let Some(lead) = digest["lead"].as_str() {
         label(p, tr!("Chief の要約", "Chief summary"), "brief-head");
         links.label(p, lead, "heading", false);
@@ -173,6 +196,19 @@ mod tests {
             priority_rows(text).unwrap(),
             vec![("42", "(一覧)", "計測"), ("42", "", "修正")]
         );
+    }
+    #[test]
+    fn links_come_from_every_reported_field() {
+        let result = serde_json::json!({
+            "summary": "#7 を修正",
+            "open_issues": "https://github.com/a/b/issues/7",
+            "tests_run": ["cargo test", "https://team.atlassian.net/browse/ABC-1"],
+            "nested": {"ignored": "https://github.com/a/b/issues/8"},
+        });
+        let source = reported_text(&result);
+        let links = Links::new(&source);
+        assert_eq!(links.markup("#7 ABC-1", false).matches("<a ").count(), 2);
+        assert_eq!(links.markup("#8", false), "#8");
     }
     #[test]
     fn keeps_ambiguous_reports_in_full() {

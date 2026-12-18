@@ -1561,9 +1561,14 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
         } else {
             section(p, tr!("依頼", "Request"), &row["brief"]);
         }
-        if let Some(summary) = row["result"]["summary"].as_str() {
+        if row["result"]["summary"].is_string() {
             label(p, tr!("結果", "Result"), "heading");
-            report::render(p, summary, &row["digest"], row["digest_pending"] == true);
+            report::render(
+                p,
+                &row["result"],
+                &row["digest"],
+                row["digest_pending"] == true,
+            );
         }
     } else {
         label(

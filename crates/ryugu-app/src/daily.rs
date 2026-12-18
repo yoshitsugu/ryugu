@@ -687,6 +687,7 @@ pub fn refresh(ui: &Rc<Ui>) {
         s["workflow_supported"],
         s["batch_answers_supported"],
         s["todo_reminders_supported"],
+        s["todo_edit_supported"],
         w,
         s["reserved_slots"],
         s["paused"]
@@ -938,12 +939,22 @@ pub fn refresh(ui: &Rc<Ui>) {
             .any(|i| field(i, "request_id") == id)
     });
     let space_id = &s["space"]["space_id"];
+    let editing = d.todo_edits.borrow().len();
     d.todo_edits.borrow_mut().retain(|id, draft| {
         draft.space != *space_id
             || items(&s["inbox"])
                 .iter()
                 .any(|i| field(i, "request_id") == id)
     });
+    if d.todo_edits.borrow().len() < editing {
+        set_status(
+            ui,
+            tr!(
+                "編集中の TODO がほかで完了または取り消しされたため、下書きを破棄しました。",
+                "A TODO you were editing was closed elsewhere, so its draft was discarded."
+            ),
+        );
+    }
     let detail_key = if page == 0 && current.is_some() {
         json!([
             page,
@@ -1177,9 +1188,25 @@ fn change_kind(e: &Value) -> String {
         "collection" => tr!(" · 収集", " · Collection"),
         _ => " · ?",
     };
-    match field(e, "fields").replace("append_body", "body").as_str() {
-        "" => format!("{kind}{actor}"),
-        fields => format!("{kind} ({fields}){actor}"),
+    let fields = field(e, "fields")
+        .split(", ")
+        .filter(|name| !name.is_empty())
+        .map(|name| match name {
+            "title" => tr!("タイトル", "title"),
+            "body" => tr!("詳細", "detail"),
+            "append_body" => tr!("詳細に追記", "detail appended"),
+            "priority" => tr!("優先度", "priority"),
+            "state" => tr!("状態", "state"),
+            "links" => tr!("リンク", "links"),
+            "external_ids" => tr!("外部 ID", "external IDs"),
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join(tr!("・", ", "));
+    if fields.is_empty() {
+        format!("{kind}{actor}")
+    } else {
+        format!("{kind} ({fields}){actor}")
     }
 }
 fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {

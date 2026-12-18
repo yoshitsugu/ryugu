@@ -6,34 +6,52 @@ use super::{
 };
 use gtk4::prelude::*;
 
-/// Unsaved edits to one TODO. `revision` is the revision the edit
-/// started from, so a save after someone else changed the TODO is
-/// rejected instead of overwriting their change.
-pub(super) struct Draft {
-    pub space: Value,
-    revision: Value,
+const PRIORITIES: [&str; 4] = ["", "A", "B", "C"];
+
+/// The fields the editor changes.
+#[derive(Clone, PartialEq)]
+struct Fields {
     title: String,
     body: String,
     priority: String,
     waiting: bool,
 }
 
-impl Draft {
-    fn of(space: &Value, row: &Value) -> Self {
+impl Fields {
+    fn of(row: &Value) -> Self {
         let q = &row["payload"];
         Self {
-            space: space.clone(),
-            revision: row["revision"].clone(),
             title: field(q, "summary").to_owned(),
             body: field(q, "body").to_owned(),
             priority: field(q, "priority").to_owned(),
             waiting: q["state"] == "waiting",
         }
     }
+}
+
+/// Unsaved edits to one TODO. `revision` and `base` are what the edit
+/// started from, so a save after someone else changed these fields is
+/// rejected instead of overwriting their change.
+pub(super) struct Draft {
+    pub space: Value,
+    revision: Value,
+    base: Fields,
+    now: Fields,
+}
+
+impl Draft {
+    fn of(space: &Value, row: &Value) -> Self {
+        Self {
+            space: space.clone(),
+            revision: row["revision"].clone(),
+            base: Fields::of(row),
+            now: Fields::of(row),
+        }
+    }
 
     /// Only the fields that differ, so history names what changed.
     fn changes(&self, row: &Value) -> serde_json::Map<String, Value> {
-        let saved = Self::of(&self.space, row);
+        let saved = Fields::of(row);
         let mut fields = serde_json::Map::new();
         let optional = |text: &str| {
             if text.is_empty() {
@@ -42,20 +60,39 @@ impl Draft {
                 json!(text)
             }
         };
-        if self.title.trim() != saved.title {
-            fields.insert("title".into(), json!(self.title.trim()));
+        if self.now.title.trim() != saved.title {
+            fields.insert("title".into(), json!(self.now.title.trim()));
         }
-        if self.body != saved.body {
-            fields.insert("body".into(), optional(&self.body));
+        if self.now.body != saved.body {
+            fields.insert("body".into(), optional(&self.now.body));
         }
-        if self.priority != saved.priority {
-            fields.insert("priority".into(), optional(&self.priority));
+        if self.now.priority != saved.priority {
+            fields.insert("priority".into(), optional(&self.now.priority));
         }
-        if self.waiting != saved.waiting {
-            let state = if self.waiting { "waiting" } else { "todo" };
+        if self.now.waiting != saved.waiting {
+            let state = if self.now.waiting { "waiting" } else { "todo" };
             fields.insert("state".into(), json!(state));
         }
         fields
+    }
+
+    /// Follows a revision that moved without a real conflict. A snooze,
+    /// a new link, or a task link advances the revision but leaves the
+    /// edited fields alone, and a save whose reply was lost shows up as
+    /// the TODO already holding the draft. Returns false when the draft
+    /// has nothing left to save.
+    fn follow(&mut self, row: &Value) -> bool {
+        if self.revision == row["revision"] {
+            return true;
+        }
+        let latest = Fields::of(row);
+        if latest == self.now {
+            return false;
+        }
+        if latest == self.base {
+            self.revision = row["revision"].clone();
+        }
+        true
     }
 }
 
@@ -67,7 +104,15 @@ fn edit(ui: &Rc<Ui>, id: &str, change: impl FnOnce(&mut Draft)) {
 
 pub(super) fn detail(ui: &Rc<Ui>, row: &Value, base: &Value) {
     let id = field(row, "request_id");
-    if ui.daily.todo_edits.borrow().contains_key(id) {
+    let editing = {
+        let mut edits = ui.daily.todo_edits.borrow_mut();
+        let keep = edits.get_mut(id).map(|draft| draft.follow(row));
+        if keep == Some(false) {
+            edits.remove(id);
+        }
+        keep == Some(true)
+    };
+    if editing {
         editor(ui, row, id);
     } else {
         preview(ui, row, base, id);
@@ -155,9 +200,13 @@ fn preview(ui: &Rc<Ui>, row: &Value, base: &Value, id: &str) {
 
 fn editor(ui: &Rc<Ui>, row: &Value, id: &str) {
     let p = &ui.daily.detail;
-    let edits = ui.daily.todo_edits.borrow();
-    let Some(draft) = edits.get(id) else { return };
-    let stale = draft.revision != row["revision"];
+    // Copied out so no borrow is held while widgets are built: a
+    // signal that fires during construction may update the draft.
+    let (stale, draft) = {
+        let edits = ui.daily.todo_edits.borrow();
+        let Some(draft) = edits.get(id) else { return };
+        (draft.revision != row["revision"], draft.now.clone())
+    };
     if stale {
         label(
             p,
@@ -177,12 +226,8 @@ fn editor(ui: &Rc<Ui>, row: &Value, id: &str) {
     let options = Panel::new(gtk4::Orientation::Horizontal, 12);
     let priority_names = [tr!("優先度なし", "No priority"), "A", "B", "C"];
     let priority = gtk4::DropDown::from_strings(&priority_names);
-    priority.set_selected(match draft.priority.as_str() {
-        "A" => 1,
-        "B" => 2,
-        "C" => 3,
-        _ => 0,
-    });
+    let selected = PRIORITIES.iter().position(|p| *p == draft.priority);
+    priority.set_selected(selected.and_then(|i| u32::try_from(i).ok()).unwrap_or(0));
     options.append(&priority);
     let waiting = gtk4::CheckButton::with_label(tr!("返事待ち", "Waiting for a reply"));
     waiting.set_active(draft.waiting);
@@ -284,23 +329,26 @@ fn editor(ui: &Rc<Ui>, row: &Value, id: &str) {
     title.connect_changed(move |entry| {
         let text = entry.text().to_string();
         save.set_sensitive(!stale && !text.trim().is_empty());
-        changed(Box::new(move |draft| draft.title = text));
+        changed(Box::new(move |draft| draft.now.title = text));
     });
     let changed = on_change.clone();
     priority.connect_selected_notify(move |dropdown| {
-        let value = ["", "A", "B", "C"][dropdown.selected().min(3) as usize];
-        changed(Box::new(move |draft| value.clone_into(&mut draft.priority)));
+        if let Some(&value) = PRIORITIES.get(dropdown.selected() as usize) {
+            changed(Box::new(move |draft| {
+                value.clone_into(&mut draft.now.priority);
+            }));
+        }
     });
     let changed = on_change.clone();
     waiting.connect_toggled(move |check| {
         let active = check.is_active();
-        changed(Box::new(move |draft| draft.waiting = active));
+        changed(Box::new(move |draft| draft.now.waiting = active));
     });
     body.buffer().connect_changed(move |buffer| {
         let text = buffer
             .text(&buffer.start_iter(), &buffer.end_iter(), false)
             .to_string();
-        on_change(Box::new(move |draft| draft.body = text));
+        on_change(Box::new(move |draft| draft.now.body = text));
     });
 }
 
@@ -314,10 +362,10 @@ mod tests {
             "summary":"Call","body":"old","priority":"A","state":"waiting"}});
         let mut draft = Draft::of(&json!("space"), &row);
         assert!(draft.changes(&row).is_empty());
-        draft.title = " Call back ".into();
-        draft.body.clear();
-        draft.priority.clear();
-        draft.waiting = false;
+        draft.now.title = " Call back ".into();
+        draft.now.body.clear();
+        draft.now.priority.clear();
+        draft.now.waiting = false;
         assert_eq!(
             Value::Object(draft.changes(&row)),
             json!({"title":"Call back","body":null,"priority":null,"state":"todo"})
@@ -328,5 +376,21 @@ mod tests {
                 .changes(&plain)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_moved_revision_conflicts_only_when_edited_fields_changed() {
+        let row = |revision: i64, body: &str, links: Value| json!({"revision":revision,"payload":{"summary":"Call","body":body,"links":links}});
+        let mut draft = Draft::of(&json!("space"), &row(1, "old", json!([])));
+        draft.now.body = "mine".into();
+
+        // A link added elsewhere: keep editing on the new revision.
+        assert!(draft.follow(&row(2, "old", json!(["https://example.com"]))));
+        assert_eq!(draft.revision, json!(2));
+        // The body changed elsewhere: a conflict, the revision stays.
+        assert!(draft.follow(&row(3, "theirs", json!([]))));
+        assert_eq!(draft.revision, json!(2));
+        // The TODO already holds the draft, as after a lost reply.
+        assert!(!draft.follow(&row(4, "mine", json!([]))));
     }
 }

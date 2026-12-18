@@ -4,13 +4,14 @@
 //! does not format (raw HTML, images, tables, quotes) is shown as the
 //! source text instead of being dropped.
 use gtk4::glib::markup_escape_text as escape;
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd, TextMergeWithOffset};
 
 fn is_web(url: &str) -> bool {
     ["http://", "https://"].iter().any(|scheme| {
         url.len() > scheme.len()
-            && url.is_char_boundary(scheme.len())
-            && url[..scheme.len()].eq_ignore_ascii_case(scheme)
+            && url
+                .get(..scheme.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
     })
 }
 
@@ -20,9 +21,7 @@ struct Writer {
     /// ends never leave trailing blank lines.
     owed: usize,
     lists: Vec<Option<u64>>,
-    /// Closing markup for each open link; empty when the link was not
-    /// made a target.
-    links: Vec<&'static str>,
+    in_link: bool,
     in_code_block: bool,
 }
 
@@ -53,14 +52,20 @@ impl Writer {
     /// Plain text, with bare http(s) URLs made into links because
     /// pasted and generated bodies rarely use the bracket syntax.
     fn text(&mut self, text: &str) {
-        if !self.links.is_empty() || self.in_code_block {
+        if self.in_link || self.in_code_block {
             self.push(&escape(text));
             return;
         }
         let mut rest = text;
-        while let Some(start) = rest.find("http").filter(|&i| is_web(&rest[i..])) {
+        while let Some(start) = rest
+            .match_indices("http")
+            .map(|(i, _)| i)
+            .find(|&i| is_web(&rest[i..]))
+        {
+            // Stopping at non-ASCII keeps Japanese text that follows a
+            // URL without a space out of the link.
             let end = rest[start..]
-                .find(|c: char| c.is_whitespace() || "<>\"'`、。）」】".contains(c))
+                .find(|c: char| c.is_whitespace() || !c.is_ascii() || "<>\"'`".contains(c))
                 .map_or(rest.len(), |n| start + n);
             let url = rest[start..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')']);
             if !is_web(url) {
@@ -81,11 +86,13 @@ pub fn to_pango(source: &str) -> String {
         out: String::new(),
         owed: 0,
         lists: vec![],
-        links: vec![],
+        in_link: false,
         in_code_block: false,
     };
     let options = Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
-    let mut events = Parser::new_ext(source, options).into_offset_iter();
+    // Merged so a bare URL is one text event even where the parser
+    // splits text at `_`, `~` or `*`.
+    let mut events = TextMergeWithOffset::new(Parser::new_ext(source, options).into_offset_iter());
     while let Some((event, range)) = events.next() {
         match event {
             Event::Start(tag) => match &tag {
@@ -118,7 +125,7 @@ pub fn to_pango(source: &str) -> String {
                 Tag::Link { dest_url, .. } if is_web(dest_url) => {
                     let url = escape(dest_url);
                     w.push(&format!("<a href=\"{url}\" title=\"{url}\">"));
-                    w.links.push("</a>");
+                    w.in_link = true;
                 }
                 // Everything else keeps its source text: skip the
                 // events inside and print the range they came from.
@@ -163,9 +170,8 @@ pub fn to_pango(source: &str) -> String {
                 TagEnd::Strong => w.push("</b>"),
                 TagEnd::Strikethrough => w.push("</s>"),
                 TagEnd::Link => {
-                    if let Some(close) = w.links.pop() {
-                        w.push(close);
-                    }
+                    w.in_link = false;
+                    w.push("</a>");
                 }
                 _ => {}
             },
@@ -173,7 +179,12 @@ pub fn to_pango(source: &str) -> String {
             Event::Code(code) => {
                 w.push(&format!("<tt>{}</tt>", escape(&code)));
             }
-            Event::Html(html) | Event::InlineHtml(html) => w.push(&escape(&html)),
+            Event::InlineHtml(html) => w.push(&escape(&html)),
+            // Each line of an HTML block arrives with its newline.
+            Event::Html(html) => {
+                w.push(&escape(html.trim_end_matches('\n')));
+                w.owed = 1;
+            }
             Event::SoftBreak | Event::HardBreak => w.push("\n"),
             Event::Rule => {
                 w.push("────────────");
@@ -186,6 +197,7 @@ pub fn to_pango(source: &str) -> String {
         }
     }
     if !well_formed(&w.out) {
+        eprintln!("ryugu-app: Markdown preview produced invalid markup; showing the source");
         return escape(source).to_string();
     }
     w.out
@@ -282,6 +294,14 @@ mod tests {
         assert!(out.contains("![img](https://example.com/i.png)"));
         assert!(out.contains("&lt;div&gt;\nhtml\n&lt;/div&gt;"));
         assert!(!out.contains("<a "));
+    }
+
+    #[test]
+    fn bare_urls_survive_markdown_punctuation_and_stop_at_japanese_text() {
+        let out =
+            to_pango("httpd を再起動 https://example.com/~user/_next/a*bを確認。httpsあ http://");
+        assert_eq!(out.matches("<a ").count(), 1);
+        assert!(out.contains(">https://example.com/~user/_next/a*b</a>を確認。"));
     }
 
     #[test]

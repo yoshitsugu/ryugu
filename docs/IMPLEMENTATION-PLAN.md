@@ -97,12 +97,20 @@ recursion, and rate limits as their own problem.
    and "fetch failed" stay distinguishable. TODO.org migration
    feeds the same intake read-only and is reconciled before any
    switch-over; originals are kept.
+   As built: the intake, the collection mark on a schedule, reopen
+   candidates and the notification pacing exist. The non-LLM diff
+   script does not: the collection worker reads the sources itself,
+   and a run that could not read one reports it as an open issue,
+   which keeps the result visible, instead of failing the task.
 7. **Waiting on replies**: TODO `state = waiting` with the target
    external ID and `last_seen`; detection rides on the diff
    script; a new reply from someone else flips it back to `todo`
    and appends a summary via the candidate intake. Returning to
    work is manual (standby continuation or a new brief built from
    the TODO). Sending from Ryugu is stage 2, behind approval.
+   As built: `waiting_on` and the reply candidate exist; telling
+   the user's own messages from a reply is left to the collection
+   worker's brief until the diff script exists.
 8. **Worker terminal input unification** (small): focusing the
    terminal view accepts typing, paste, and existing keys
    directly. Whether Chief may relay answers to a running

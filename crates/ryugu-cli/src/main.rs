@@ -87,8 +87,8 @@ fn usage() {
          \x20         space-archive|space-unarchive --space N | space-move-worker --worker ID --space N\n\
          \x20         detail-config [--sections summary,result,brief | --reset]\n\
          \x20         status | inbox | events [--since N]\n\
-         \x20         todo-add --title TEXT [--body TEXT] [--priority A|B|C] [--state todo|waiting] [--link URL] [--space NAME] | todo-done --request ID --revision N\n\
-         \x20         todo-update --request ID --revision N [--body TEXT] [--priority A|B|C] [--state todo|waiting] [--link URL] [--space NAME]\n\
+         \x20         todo-add --title TEXT [--body TEXT] [--priority A|B|C] [--state todo|waiting] [--link URL]... [--space NAME] | todo-done --request ID --revision N\n\
+         \x20         todo-update --request ID --revision N [--body TEXT] [--priority A|B|C] [--state todo|waiting] [--link URL]... [--clear-body] [--clear-priority] [--clear-state] [--clear-links] [--space NAME]\n\
          \x20         answer --request ID --revision N (--decision allow|deny | --text TEXT)\n\
          \x20         cancel|hold|resume|retry|end-standby --task ID\n\
          \x20         priority --task ID --priority N\n\
@@ -106,22 +106,40 @@ fn usage() {
     );
 }
 
+const BARE_FLAG: &str = "\0";
+const MULTI_SEP: char = '\x1f';
+
 fn parse_opts(args: &[String]) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
         if let Some(key) = a.strip_prefix("--") {
-            if let Some((key, value)) = key.split_once('=') {
-                map.insert(key.to_string(), value.to_string());
-                i += 1;
+            let (key, value, consumed) = if let Some((k, v)) = key.split_once('=') {
+                (k, Some(v.to_string()), 1)
             } else if i + 1 < args.len() && !args[i + 1].starts_with("--") {
-                map.insert(key.to_string(), args[i + 1].clone());
-                i += 2;
+                (key, Some(args[i + 1].clone()), 2)
             } else {
-                map.insert(key.to_string(), "true".to_string());
-                i += 1;
+                (key, None, 1)
+            };
+            match value {
+                Some(v) => {
+                    if key == "link" {
+                        map.entry(key.to_string())
+                            .and_modify(|old: &mut String| {
+                                old.push(MULTI_SEP);
+                                old.push_str(&v);
+                            })
+                            .or_insert(v);
+                    } else {
+                        map.insert(key.to_string(), v);
+                    }
+                }
+                None => {
+                    map.insert(key.to_string(), BARE_FLAG.to_string());
+                }
             }
+            i += consumed;
         } else {
             i += 1;
         }
@@ -194,21 +212,35 @@ fn in_space(opts: &HashMap<String, String>, mut params: Value) -> Value {
     params
 }
 
-fn todo_fields(opts: &HashMap<String, String>) -> serde_json::Map<String, Value> {
+fn todo_fields(opts: &HashMap<String, String>) -> Result<serde_json::Map<String, Value>, String> {
     let mut fields = serde_json::Map::new();
-    if let Some(body) = opts.get("body") {
-        fields.insert("body".into(), json!(body));
+    for (opt, field) in [
+        ("body", "body"),
+        ("priority", "priority"),
+        ("state", "state"),
+    ] {
+        if opts.contains_key(&format!("clear-{opt}")) {
+            fields.insert(field.into(), Value::Null);
+        } else if let Some(v) = opts.get(opt) {
+            if v == BARE_FLAG {
+                return Err(format!("--{opt} requires a value (use --{opt}=TEXT)"));
+            }
+            fields.insert(field.into(), json!(v));
+        }
     }
-    if let Some(priority) = opts.get("priority") {
-        fields.insert("priority".into(), json!(priority));
+    if opts.contains_key("clear-links") {
+        fields.insert("links".into(), Value::Null);
+    } else if let Some(links) = opts.get("link") {
+        if links == BARE_FLAG {
+            return Err("--link requires a value (use --link=URL)".into());
+        }
+        let urls: Vec<&str> = links.split(MULTI_SEP).collect();
+        if urls.len() > 16 {
+            return Err("at most 16 --link options are allowed".into());
+        }
+        fields.insert("links".into(), json!(urls));
     }
-    if let Some(state) = opts.get("state") {
-        fields.insert("state".into(), json!(state));
-    }
-    if let Some(link) = opts.get("link") {
-        fields.insert("links".into(), json!([link]));
-    }
-    fields
+    Ok(fields)
 }
 
 /// Fields of `space-add` and `space-set`, as the daemon names them.
@@ -587,7 +619,7 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
         }
         "todo-add" => {
             let mut params = json!({"title": need(opts,"title")?});
-            let extra = todo_fields(opts);
+            let extra = todo_fields(opts)?;
             let has_extra = !extra.is_empty();
             if has_extra {
                 params["extra"] = Value::Object(extra);
@@ -609,10 +641,11 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             Ok(())
         }
         "todo-update" => {
-            let fields = todo_fields(opts);
+            let fields = todo_fields(opts)?;
             if fields.is_empty() {
                 return Err(
-                    "at least one of --body, --priority, --state, --link is required".into(),
+                    "at least one of --body, --priority, --state, --link, --clear-* is required"
+                        .into(),
                 );
             }
             op(
@@ -1864,14 +1897,58 @@ mod tests {
         let opts = parse_opts(&args(&["--body=a=b"]));
         assert_eq!(opts.get("body").map(String::as_str), Some("a=b"));
 
-        // bare flag still records "true"
+        // bare flag records BARE_FLAG sentinel
         let opts = parse_opts(&args(&["--verbose"]));
-        assert_eq!(opts.get("verbose").map(String::as_str), Some("true"));
+        assert_eq!(opts.get("verbose").map(String::as_str), Some(BARE_FLAG));
 
-        // --opt followed by another option still records "true" (existing behavior)
+        // --opt followed by another option records BARE_FLAG
         let opts = parse_opts(&args(&["--verbose", "--body", "text"]));
-        assert_eq!(opts.get("verbose").map(String::as_str), Some("true"));
+        assert_eq!(opts.get("verbose").map(String::as_str), Some(BARE_FLAG));
         assert_eq!(opts.get("body").map(String::as_str), Some("text"));
+    }
+
+    #[test]
+    fn parse_opts_collects_repeated_link_values() {
+        let args = |items: &[&str]| items.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let opts = parse_opts(&args(&[
+            "--link=https://a.example",
+            "--link",
+            "https://b.example",
+            "--title=test",
+        ]));
+        let links = opts.get("link").unwrap();
+        let urls: Vec<&str> = links.split(MULTI_SEP).collect();
+        assert_eq!(urls, vec!["https://a.example", "https://b.example"]);
+        assert_eq!(opts.get("title").map(String::as_str), Some("test"));
+    }
+
+    #[test]
+    fn todo_fields_rejects_bare_value_options() {
+        let opts = parse_opts(&["--body".to_string()]);
+        assert!(todo_fields(&opts).is_err());
+
+        let opts = parse_opts(&["--link".to_string()]);
+        assert!(todo_fields(&opts).is_err());
+    }
+
+    #[test]
+    fn todo_fields_supports_clear_and_multi_link() {
+        let args = |items: &[&str]| items.iter().map(ToString::to_string).collect::<Vec<_>>();
+
+        let opts = parse_opts(&args(&["--clear-body", "--clear-links"]));
+        let fields = todo_fields(&opts).unwrap();
+        assert!(fields.get("body").unwrap().is_null());
+        assert!(fields.get("links").unwrap().is_null());
+
+        let opts = parse_opts(&args(&[
+            "--link=https://a.example",
+            "--link=https://b.example",
+        ]));
+        let fields = todo_fields(&opts).unwrap();
+        let links = fields.get("links").unwrap().as_array().unwrap();
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0], json!("https://a.example"));
+        assert_eq!(links[1], json!("https://b.example"));
     }
 
     #[test]

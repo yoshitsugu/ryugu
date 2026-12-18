@@ -87,7 +87,8 @@ names for compatibility.
 
 ## Delegation and reporting
 
-Chief running on Claude Code uses [the embedded prompt](../crates/ryugu-cli/src/manager_prompt.txt).
+Chief uses [the `ryugu-chief` skill](../crates/ryugu-core/skills/ryugu-chief/chief.md),
+or the user's installed copy of it (see [Chief's prompts as skills](RUNNING-RYUGU.md#chiefs-prompts-as-skills)).
 On each turn, reconstruct pending work and decisions from the space snapshot.
 Answer status questions directly. Give workers the goal, scope, constraints,
 acceptance checks and exact permissions up front. Parallel tasks need

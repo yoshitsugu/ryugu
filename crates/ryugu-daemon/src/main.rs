@@ -1283,7 +1283,7 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
     let built_in = cfg
         .reception_argv
         .last()
-        .is_some_and(|arg| arg == "claude-manager");
+        .is_some_and(|arg| arg == "claude-manager" || arg == "codex-manager");
     let daemon = Arc::new(Daemon {
         digests: built_in.then_some(sender),
         digest_pending: Mutex::new(std::collections::HashSet::new()),

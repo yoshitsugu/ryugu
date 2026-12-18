@@ -48,6 +48,52 @@ best-effort step skips inputs over 16 KiB and may be dropped on restart or
 overload. The original report remains available even if summarization fails.
 Summaries cannot approve work or enqueue tasks.
 
+## Chief's prompts as skills
+
+The prompts Ryugu ships are agent skills built into `ryugu-cli`:
+
+| Skill | Content |
+|---|---|
+| `ryugu-chief` | `chief.md`, the prompt of a Chief chat turn, and `digest.md`, the prompt of a report summary |
+| `ryugu-collect` | How a [collection task](USAGE-FLOWS.md#collect-todos-on-a-schedule) reports TODO candidates and awaited replies |
+
+Ryugu works without installing them. Install them to read or change them:
+
+```bash
+ryugu-cli install-skills --agent claude,codex,agents   # or --dir PATH
+ryugu-cli install-skills                               # show what is installed
+```
+
+`claude` writes to `~/.claude/skills`, `codex` to `~/.codex/skills`
+(`CLAUDE_CONFIG_DIR` and `CODEX_HOME` are honored) and `agents` to
+`~/.agents/skills`, which several tools read.
+
+- **Chief** reads `ryugu-chief` on every turn from its own tool's
+  directory, then from `~/.agents/skills`, and uses the built-in prompt
+  for a file found in neither. Chief runs without tools, so `ryugu-cli`
+  reads the files; nothing has to be loaded by the agent.
+- **A collection worker** always gets the built-in steps in its brief
+  and is told to also follow `ryugu-collect` if its tool has that skill.
+  Add your own steps per source to the installed copy; where the two
+  differ, the brief wins.
+
+Files in these directories become Chief's instructions, and Chief can
+start workers. Treat `ryugu-chief` there like your tool's own settings,
+`~/.agents/skills` included, where other installers also write.
+
+A file you edited is never overwritten: installing again keeps it and
+lists it, and `--force` replaces it. After upgrading Ryugu, run
+`ryugu-cli install-skills` to see whether an installed copy differs from
+the new version; an old `chief.md` does not know actions added since.
+While Chief uses a copy that differs from the built-in prompt, each turn
+says so in the daemon's log.
+
+To run Chief on Codex, set `"manager_cmd": ["ryugu-cli", "codex-manager"]`.
+It runs `codex exec` in a read-only sandbox and without your
+`config.toml`, so Chief gets no MCP servers and uses Codex's default
+model. Unlike Claude Code, Codex keeps its shell tool there, so Chief on
+Codex can read files the daemon's user can read.
+
 ## Interactive terminals
 
 To make every Claude Code worker interactive, set `"backend": "rex"` and

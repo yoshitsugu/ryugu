@@ -10,4 +10,5 @@ workspace = true
 
 [dependencies]
 serde_json = { workspace = true }
+ryugu-core = { version = "0.1.0", path = "../ryugu-core" }
 ryugu-client = { version = "0.1.0", path = "../ryugu-client" }

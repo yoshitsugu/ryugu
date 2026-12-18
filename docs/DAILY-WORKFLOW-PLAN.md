@@ -75,7 +75,7 @@ Manager の仕様案と通常質問では、各選択肢に任意の `preview` �
 
 ### 開発時の確認方法
 
-- manager の出力例は `crates/ryugu-cli/src/manager_prompt.txt` の `decision` を参照する。単一の論点と2～4案、同じホストとリポジトリを使う独立した新規作業1～8件を指定する。通常質問の比較案には `ask-human --kind question --choices-json` で同じ形式の配列を渡す。推奨する案には `"recommended": true` を1件だけ指定できる。指定がなければ同じ強さで表示する。
+- manager の出力例は `crates/ryugu-core/skills/ryugu-chief/chief.md` の `decision` を参照する。単一の論点と2～4案、同じホストとリポジトリを使う独立した新規作業1～8件を指定する。通常質問の比較案には `ask-human --kind question --choices-json` で同じ形式の配列を渡す。推奨する案には `"recommended": true` を1件だけ指定できる。指定がなければ同じ強さで表示する。
 - operator RPC で直接試すには `propose_plan` に `space`、一意な `operation_id`、`plan` を渡す。`snapshot` に `workflow: true` を指定すると回答、レビュー、変更を含む。`decide_plan` は表示した `request_id` と `expected_revision`、0始まりの `choice` または `dismiss: true` を受け取る。同じ版と同じ選択の再送は最初の登録結果を返す。
 - `snapshot.batch_answers_supported` が真なら operator の `answer_questions` が利用できる。`space`、`text`（4000文字以内）、各質問の `request_id`、`attempt_id`、`expected_revision` を含む配列 `targets` を渡す。回答の履歴は `group_id` で対応づける。
 - 複数論点の合流、コミット単位の承認、利用者別の確認位置は後続。Rex は CLI で照合する。直接購読と端末描画は未移行。
@@ -140,7 +140,7 @@ PR 1 と 2 は並行可能。PR 3 でつなぐ。PR 4 と 5 は同じ表示契�
 
 #### 判断に必要な情報と回答の控えを出す
 
-- `ryugu-core/src/domain.rs` に通常質問用の任意データを定義。既存の必須5項目は残す。`ryugu-cli` の `ask-human` と worker 指示、`manager_prompt.txt`、daemon の `ask_human_in` を揃える。
+- `ryugu-core/src/domain.rs` に通常質問用の任意データを定義。既存の必須5項目は残す。`ryugu-cli` の `ask-human` と worker 指示、`skills/ryugu-chief/chief.md`、daemon の `ask_human_in` を揃える。
 - 選択肢の安定したキー、表示名、選ぶと起きること、推奨キー、保留の影響、前回の合意、根拠の参照、任意の期限を受け取る。配列長・文字数・キー重複・参照先を検証する。比較は GTK のテキスト・表など許可した形式で描く。任意の HTML やコマンドは実行しない。
 - 情報が欠ける場合は既存の質問と自由回答へ戻す。推奨案だけを選べる UI にしない。比較の各列直下に回答ボタンを置き、自由回答も残す。「manager に聞く」は質問を添えた下書きを開き、利用者が送ったときだけ既存チャットへ渡す。
 - `answer_selected` の送信対象は描画時の論点 ID・版と適用先の版に固定（旧経路のみ request ID と revision）。回答形式は既存 CLI で読めるようにする。送信中の二重押下を防止し、次の質問へクリックを持ち越さない。成功時は選択内容と「受付済み」を表示する。タイムアウト時は 操作 ID による決定照会（旧経路は `inbox_answer_status`）と再取得で照合し、自動再送しない。

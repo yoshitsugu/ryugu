@@ -4387,9 +4387,15 @@ impl Store {
                 let previous = last_fired
                     .and_then(format_local_minute)
                     .unwrap_or_else(|| "none (this is the first run)".to_owned());
+                // An installed skill carries the user's own steps per
+                // source. The steps here win: that copy may be older
+                // than this daemon.
                 format!(
-                    "{brief}\n\nPrevious run (local time): {previous}\n\n{}",
-                    collection::WORKER_BRIEF
+                    "{brief}\n\nPrevious run (local time): {previous}\n\n\
+                     If your tool has a skill named {}, also follow its steps for each source; \
+                     where they differ from the steps below, the steps below win.\n\n{}",
+                    ryugu_core::skills::COLLECT,
+                    ryugu_core::skills::collect_steps()
                 )
             } else {
                 brief

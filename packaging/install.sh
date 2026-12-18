@@ -13,3 +13,5 @@ cp share/ryugu/* ~/.local/share/ryugu/
 [ -f ~/.config/ryugu/claude-settings.json ] || cp share/ryugu/claude-settings.json ~/.config/ryugu/
 echo "installed: $(ls bin/ | tr '\n' ' ')"
 echo "restart the daemon to pick up the new version"
+echo "Chief's prompts as skills for your agent tool (optional):"
+~/.local/bin/ryugu-cli install-skills

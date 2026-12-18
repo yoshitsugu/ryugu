@@ -641,6 +641,7 @@ name = "ryugu-cli"
 version = "0.1.0"
 dependencies = [
  "ryugu-client",
+ "ryugu-core",
  "serde_json",
 ]
 

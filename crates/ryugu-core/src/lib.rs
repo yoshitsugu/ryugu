@@ -1,11 +1,13 @@
 //! Ryugu domain core: state machines and scheduler rules.
 //!
 //! This crate is pure logic (no I/O) so the invariants can be
-//! property-tested without a database or processes.
+//! property-tested without a database or processes. It also carries
+//! the prompts Ryugu ships as agent skills, as compile-time text.
 
 use serde::{Deserialize, Serialize};
 
 mod domain;
+pub mod skills;
 
 pub use domain::{
     Alternative, AttemptId, DailyTime, DecisionPlan, DetailConfig, DetailSection, DomainError,

@@ -80,6 +80,12 @@ fn priority(p: &Panel, body: &str, links: &Links) {
     );
 }
 
+/// A reported field shown as written, with the URLs it contains made
+/// clickable.
+pub(super) fn linked(p: &Panel, text: &str) {
+    Links::new(text).label(p, text, "", true);
+}
+
 const REPORTED: [&str; 4] = ["summary", "tests_run", "changed_files", "open_issues"];
 
 /// What the worker reported, so a URL given under open issues or tests

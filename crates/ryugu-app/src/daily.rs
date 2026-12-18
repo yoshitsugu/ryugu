@@ -471,7 +471,7 @@ fn section(p: &Panel, name: &str, v: &Value) {
         let block = Panel::new(Vertical, 4);
         block.add_css_class("section");
         label(&block, name, "brief-note");
-        label(&block, &text, "");
+        report::linked(&block, &text);
         p.append(&block);
     }
 }

@@ -227,7 +227,7 @@ pub(super) fn changes<'a>(list: &Panel, entries: impl Iterator<Item = &'a Value>
         let title = line(&text, "change-title", true);
         title.set_tooltip_text(Some(&text));
         row.append(&title);
-        let kind = line(super::change_kind(e), "brief-note", false);
+        let kind = line(&super::change_kind(e), "brief-note", false);
         kinds.add_widget(&kind);
         row.append(&kind);
         list.append(&row);

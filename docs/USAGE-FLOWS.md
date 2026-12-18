@@ -78,6 +78,15 @@ ryugu-cli inbox
 ryugu-cli todo-done --request REQUEST_ID --revision 1
 ```
 
+`todo-update` changes the title, detail, priority, state, links, and
+external IDs of an open TODO; `--append-body` adds to the detail
+without replacing it. `todo-cancel` closes a TODO without doing it,
+and `todo-reopen` returns a done or canceled TODO to the list. Every
+command takes the current revision and is rejected when the TODO has
+changed since. An external ID (for example `jira:SITE/ABC-123`) can
+belong to only one open TODO in a space. Changes appear in Handoff
+with the title as it was at the time.
+
 ## Flow 2: Add a new request
 
 1. Write the request in RECEPTION. Example:

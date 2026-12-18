@@ -2434,7 +2434,27 @@ fn handle_method(
             let space = param_space(daemon, params)?;
             daemon
                 .lock_store()
-                .update_todo(&space, request_id, revision, &fields)
+                .update_todo(&space, request_id, revision, &fields, "operator")
+                .map_err(store_err)
+        }
+        "reopen_todo" => {
+            require(role, &[Role::Operator])?;
+            let revision = params
+                .get("expected_revision")
+                .and_then(serde_json::Value::as_i64)
+                .ok_or((
+                    "invalid_argument",
+                    "params.expected_revision required".into(),
+                ))?;
+            let space = param_space(daemon, params)?;
+            daemon
+                .lock_store()
+                .reopen_todo(
+                    &space,
+                    param_str(params, "request_id")?,
+                    revision,
+                    "operator",
+                )
                 .map_err(store_err)
         }
         "answer_questions" | "propose_plan" | "decide_plan" | "set_reminder" | "check_result"

@@ -25,8 +25,9 @@ See [PR review gate](PR-REVIEW-GATE.md).
 
 Extend the INBOX TODO payload instead of adding a table: `body`
 (Markdown, 16 KiB cap), `priority` (A/B/C), `state`
-(`todo`/`waiting`; done and canceled reuse `answered` with an
-outcome), `links` (display URLs), `external_ids` (normalized
+(`todo`/`waiting`; done and canceled reuse `answered`: done keeps
+the existing `{"done":true}` answer, canceled is
+`{"outcome":"canceled"}`), `links` (display URLs), `external_ids` (normalized
 dedupe IDs, kept separate from display URLs), and `task_ids`.
 Updates use revision-checked optimistic locking. Reopen returns
 `answered` to `open`, clears `remind_at`, keeps decision history,

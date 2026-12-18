@@ -517,13 +517,16 @@ impl Store {
     ) -> StoreResult<Vec<Value>> {
         let order = if cursor.is_none() { "DESC" } else { "ASC" };
         let sql=format!("SELECT e.seq,e.created_at,e.event_type,
-                COALESCE(json_extract(i.payload_json,'$.summary'),t.title),
-                json_extract(e.payload_json,'$.task_status'),it.title
+                COALESCE(json_extract(e.payload_json,'$.title'),json_extract(i.payload_json,'$.summary'),t.title),
+                json_extract(e.payload_json,'$.task_status'),it.title,
+                json_extract(e.payload_json,'$.outcome'),
+                CASE WHEN i.kind='todo' THEN json_extract(e.payload_json,'$.actor') END,
+                (SELECT group_concat(key, ', ') FROM json_each(e.payload_json,'$.previous'))
             FROM events e LEFT JOIN tasks t ON t.id=json_extract(e.payload_json,'$.task_id')
             LEFT JOIN inbox_items i ON i.request_id=json_extract(e.payload_json,'$.request_id')
             LEFT JOIN tasks it ON it.id=i.task_id LEFT JOIN workers w ON w.id=COALESCE(it.worker_id,t.worker_id)
             WHERE e.seq>?1 AND COALESCE(w.space_id,i.space_id)=?2
-            AND (e.event_type IN ('task_enqueued','task_done','inbox_answered','result_checked','diff_checked','answer_received','inbox_opened','task_cancelled')
+            AND (e.event_type IN ('task_enqueued','task_done','inbox_answered','result_checked','diff_checked','answer_received','inbox_opened','task_cancelled','todo_updated','todo_reopened')
                 OR (e.event_type='worker_exited' AND json_extract(e.payload_json,'$.task_status') IN ('failed','needs_attention','cancelled')))
             ORDER BY e.seq {order} LIMIT 50");
         let mut stmt = conn.prepare(&sql)?;
@@ -533,7 +536,10 @@ impl Store {
                     "seq":r.get::<_,i64>(0)?, "at":r.get::<_,i64>(1)?,
                     "kind":r.get::<_,String>(2)?, "title":r.get::<_,Option<String>>(3)?,
                     "status":r.get::<_,Option<String>>(4)?,
-                    "work":r.get::<_,Option<String>>(5)?
+                    "work":r.get::<_,Option<String>>(5)?,
+                    "outcome":r.get::<_,Option<String>>(6)?,
+                    "actor":r.get::<_,Option<String>>(7)?,
+                    "fields":r.get::<_,Option<String>>(8)?
                 }))
             })?
             .collect::<Result<Vec<_>, _>>()?;

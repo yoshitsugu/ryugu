@@ -72,6 +72,18 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
+/// How a TODO was closed, from its stored answer. Done keeps the
+/// `{"done":true}` form that existed before TODOs could be canceled.
+pub fn todo_outcome(answer: &Value) -> Option<&'static str> {
+    if answer == &json!({"done": true}) {
+        Some("done")
+    } else if answer == &json!({"outcome": "canceled"}) {
+        Some("canceled")
+    } else {
+        None
+    }
+}
+
 fn rejected<T>(code: &'static str, msg: impl Into<String>) -> StoreResult<T> {
     Err(StoreError::Rejected(code, msg.into()))
 }
@@ -539,6 +551,8 @@ pub const SPACE_COLORS: &[&str] = &[
 ];
 
 const SPACE_INSTRUCTIONS_MAX_CHARS: usize = 4000;
+/// Optional TODO payload fields a caller may set or clear directly.
+const TODO_FIELDS: [&str; 5] = ["body", "priority", "state", "links", "external_ids"];
 
 /// Settings key of the alerts that wait for a space's next user message.
 fn pending_alerts_key(space: &SpaceId) -> String {
@@ -2427,23 +2441,80 @@ impl Store {
                 }
             }
         }
-        if let Some(v) = payload.get("links") {
-            let Some(arr) = v.as_array() else {
-                return rejected("invalid_argument", "links must be an array");
-            };
-            if arr.len() > 16 {
-                return rejected("invalid_argument", "links accepts at most 16 entries");
-            }
-            for link in arr {
-                let Some(s) = link.as_str() else {
-                    return rejected("invalid_argument", "links entries must be strings");
-                };
-                if s.len() > 2 * 1024 {
-                    return rejected("invalid_argument", "link exceeds 2 KiB limit");
-                }
+        Self::validate_string_list(payload, "links", 2 * 1024)?;
+        Self::validate_string_list(payload, "external_ids", 512)?;
+        // IDs are compared byte for byte, so stray whitespace or a
+        // repeated entry would defeat the one-open-TODO rule.
+        let ids = payload["external_ids"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        for (index, id) in ids.iter().enumerate() {
+            let id = id.as_str().unwrap_or_default();
+            if id.is_empty() || id.trim() != id || ids[..index].iter().any(|seen| seen == id) {
+                return rejected(
+                    "invalid_argument",
+                    "external_ids entries must be distinct, non-empty, and without surrounding whitespace",
+                );
             }
         }
         Ok(())
+    }
+
+    fn validate_string_list(payload: &Value, key: &str, max_bytes: usize) -> StoreResult<()> {
+        let Some(v) = payload.get(key) else {
+            return Ok(());
+        };
+        let Some(arr) = v.as_array() else {
+            return rejected("invalid_argument", format!("{key} must be an array"));
+        };
+        if arr.len() > 16 {
+            return rejected(
+                "invalid_argument",
+                format!("{key} accepts at most 16 entries"),
+            );
+        }
+        if arr
+            .iter()
+            .any(|entry| entry.as_str().is_none_or(|s| s.len() > max_bytes))
+        {
+            return rejected(
+                "invalid_argument",
+                format!("{key} entries must be strings up to {max_bytes} bytes"),
+            );
+        }
+        Ok(())
+    }
+
+    /// An external item maps to at most one open TODO per space, so
+    /// collection can match by ID instead of creating duplicates.
+    fn require_free_external_ids(
+        conn: &rusqlite::Connection,
+        space: &SpaceId,
+        payload: &Value,
+        except: Option<&str>,
+    ) -> StoreResult<()> {
+        let Some(ids) = payload.get("external_ids") else {
+            return Ok(());
+        };
+        let taken: Option<(String, String)> = conn
+            .query_row(
+                "SELECT e.value, i.request_id
+                 FROM inbox_items i, json_each(i.payload_json, '$.external_ids') e
+                 WHERE i.kind='todo' AND i.status='open' AND i.space_id=?1
+                   AND i.request_id IS NOT ?2
+                   AND e.value IN (SELECT value FROM json_each(?3))
+                 LIMIT 1",
+                params![space.as_str(), except, ids.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match taken {
+            Some((id, request_id)) => rejected(
+                "conflict",
+                format!("external id {id} already belongs to open TODO {request_id}"),
+            ),
+            None => Ok(()),
+        }
     }
 
     pub fn add_todo(
@@ -2462,11 +2533,11 @@ impl Store {
                 return rejected("invalid_argument", "extra must be a JSON object");
             };
             for key in map.keys() {
-                if !["body", "priority", "state", "links"].contains(&key.as_str()) {
+                if !TODO_FIELDS.contains(&key.as_str()) {
                     return rejected("invalid_argument", format!("unknown field: {key}"));
                 }
             }
-            for key in ["body", "priority", "state", "links"] {
+            for key in TODO_FIELDS {
                 if let Some(v) = map.get(key)
                     && !v.is_null()
                 {
@@ -2475,15 +2546,21 @@ impl Store {
             }
         }
         Self::validate_todo_payload(&payload)?;
+        // Outside the insert's transaction: the store is the only
+        // connection and is held by `&mut self` across both calls.
+        Self::require_free_external_ids(&self.conn, space, &payload, None)?;
         self.open_inbox_item(Some(space), None, None, "todo", &payload, None)
     }
 
+    /// `fields` may set or clear (null) any of `TODO_FIELDS`, set `title`,
+    /// or append to the body with `append_body`.
     pub fn update_todo(
         &mut self,
         space: &SpaceId,
         request_id: &str,
         expected_revision: i64,
         fields: &Value,
+        actor: &str,
     ) -> StoreResult<Value> {
         let tx = self
             .conn
@@ -2493,8 +2570,7 @@ impl Store {
         let row = tx
             .query_row(
                 "SELECT payload_json, revision, status FROM inbox_items
-                 WHERE request_id=?1 AND kind='todo'
-                   AND COALESCE(space_id,(SELECT w.space_id FROM tasks t JOIN workers w ON t.worker_id=w.id WHERE t.id=inbox_items.task_id))=?2",
+                 WHERE request_id=?1 AND kind='todo' AND space_id=?2",
                 params![request_id, space.as_str()],
                 |r| {
                     Ok((
@@ -2519,54 +2595,148 @@ impl Store {
             );
         }
 
-        let mut payload: Value = match serde_json::from_str(&payload_json) {
-            Ok(v) => v,
-            Err(_) => return rejected("invalid_state", "corrupt payload"),
+        let Ok(Value::Object(mut payload)) = serde_json::from_str::<Value>(&payload_json) else {
+            return rejected("invalid_state", "corrupt payload");
         };
-        if !payload.is_object() {
-            return rejected("invalid_state", "corrupt payload: not an object");
-        }
         let Some(obj) = fields.as_object() else {
             return rejected("invalid_argument", "fields must be a JSON object");
         };
-
-        for key in obj.keys() {
-            if !["body", "priority", "state", "links"].contains(&key.as_str()) {
-                return rejected("invalid_argument", format!("unknown field: {key}"));
-            }
+        if obj.is_empty() {
+            return rejected("invalid_argument", "no fields to update");
+        }
+        if obj.contains_key("body") && obj.contains_key("append_body") {
+            return rejected(
+                "invalid_argument",
+                "body and append_body cannot be used together",
+            );
         }
 
-        for key in ["body", "priority", "state", "links"] {
-            if let Some(v) = obj.get(key) {
-                if v.is_null() {
-                    if let Value::Object(ref mut p) = payload {
-                        p.remove(key);
+        let mut previous = serde_json::Map::new();
+        for (key, value) in obj {
+            let (stored_key, new_value) = match key.as_str() {
+                "title" => match value.as_str().map(str::trim) {
+                    Some(title) if !title.is_empty() => ("summary", json!(title)),
+                    _ => return rejected("invalid_argument", "TODO title is required"),
+                },
+                "append_body" => match value.as_str().map(str::trim) {
+                    Some(text) if !text.is_empty() => {
+                        let body = match payload.get("body").and_then(Value::as_str) {
+                            Some(body) if !body.is_empty() => format!("{body}\n\n{text}"),
+                            _ => text.to_owned(),
+                        };
+                        ("body", json!(body))
                     }
-                } else {
-                    payload[key] = v.clone();
-                }
-            }
+                    _ => return rejected("invalid_argument", "append_body requires text"),
+                },
+                key if TODO_FIELDS.contains(&key) => (key, value.clone()),
+                _ => return rejected("invalid_argument", format!("unknown field: {key}")),
+            };
+            let old = if new_value.is_null() {
+                payload.remove(stored_key)
+            } else {
+                payload.insert(stored_key.to_owned(), new_value)
+            };
+            previous.insert(key.clone(), old.unwrap_or(Value::Null));
         }
 
+        let payload = Value::Object(payload);
         Self::validate_todo_payload(&payload)?;
+        if obj.contains_key("external_ids") {
+            Self::require_free_external_ids(&tx, space, &payload, Some(request_id))?;
+        }
 
         let changed = tx.execute(
             "UPDATE inbox_items SET payload_json=?2, revision=revision+1
-             WHERE request_id=?1 AND revision=?3 AND status='open' AND kind='todo'
-               AND COALESCE(space_id,(SELECT w.space_id FROM tasks t JOIN workers w ON t.worker_id=w.id WHERE t.id=inbox_items.task_id))=?4",
-            params![request_id, payload.to_string(), expected_revision, space.as_str()],
+             WHERE request_id=?1 AND revision=?3 AND status='open' AND kind='todo'",
+            params![request_id, payload.to_string(), expected_revision],
         )?;
         if changed == 0 {
             return rejected("conflict", "TODO was updated concurrently");
         }
 
+        // `previous` is the only record of what a field held before the
+        // change: there is no undo, so the operator restores by hand.
         Self::event(
             &tx,
             "todo_updated",
-            &json!({"request_id": request_id, "actor": "operator"}),
+            &json!({
+                "request_id": request_id,
+                "actor": actor,
+                "title": payload["summary"],
+                "from_revision": expected_revision,
+                "to_revision": expected_revision + 1,
+                "previous": previous,
+            }),
         )?;
         tx.commit()?;
-        Ok(json!({"ok": true}))
+        Ok(json!({"ok": true, "revision": expected_revision + 1}))
+    }
+
+    /// Returns a done or canceled TODO to `open`. The answer stays in
+    /// `decisions` as history.
+    pub fn reopen_todo(
+        &mut self,
+        space: &SpaceId,
+        request_id: &str,
+        expected_revision: i64,
+        actor: &str,
+    ) -> StoreResult<Value> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::require_space(&tx, space)?;
+        let row = tx
+            .query_row(
+                "SELECT payload_json, revision, status FROM inbox_items
+                 WHERE request_id=?1 AND kind='todo' AND space_id=?2",
+                params![request_id, space.as_str()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((payload_json, revision, status)) = row else {
+            return rejected("not_found", "TODO not found in this space");
+        };
+        if status != "answered" {
+            return rejected("conflict", format!("TODO is {status}, not closed"));
+        }
+        if revision != expected_revision {
+            return rejected(
+                "stale_revision",
+                format!("revision {expected_revision} != current {revision}; reload"),
+            );
+        }
+        let Ok(payload) = serde_json::from_str::<Value>(&payload_json) else {
+            return rejected("invalid_state", "corrupt payload");
+        };
+        Self::require_free_external_ids(&tx, space, &payload, Some(request_id))?;
+        let changed = tx.execute(
+            "UPDATE inbox_items SET status='open', answer_json=NULL, answered_at=NULL,
+                    remind_at=NULL, revision=revision+1
+             WHERE request_id=?1 AND revision=?2 AND status='answered' AND kind='todo'",
+            params![request_id, expected_revision],
+        )?;
+        if changed != 1 {
+            return rejected("conflict", "TODO was updated concurrently");
+        }
+        Self::event(
+            &tx,
+            "todo_reopened",
+            &json!({
+                "request_id": request_id,
+                "actor": actor,
+                "title": payload["summary"],
+                "from_revision": expected_revision,
+                "to_revision": expected_revision + 1,
+            }),
+        )?;
+        tx.commit()?;
+        Ok(json!({"ok": true, "revision": expected_revision + 1}))
     }
 
     fn open_inbox_item(
@@ -2637,7 +2807,12 @@ impl Store {
         Self::event(
             &tx,
             "inbox_opened",
-            &json!({"request_id": request_id, "task_id": task_id, "kind": kind}),
+            &json!({
+                "request_id": request_id,
+                "task_id": task_id,
+                "kind": kind,
+                "title": payload.get("summary"),
+            }),
         )?;
         tx.commit()?;
         Ok(json!({"request_id": request_id, "deduplicated": false}))
@@ -3105,7 +3280,9 @@ impl Store {
     ) -> StoreResult<()> {
         let row = tx
             .query_row(
-                "SELECT status, revision, attempt_id, kind FROM inbox_items WHERE request_id=?1",
+                "SELECT status, revision, attempt_id, kind,
+                        json_extract(payload_json, '$.summary')
+                 FROM inbox_items WHERE request_id=?1",
                 [request_id],
                 |r| {
                     Ok((
@@ -3113,11 +3290,12 @@ impl Store {
                         r.get::<_, i64>(1)?,
                         r.get::<_, Option<String>>(2)?,
                         r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((status, revision, attempt_id, kind)) = row else {
+        let Some((status, revision, attempt_id, kind, summary)) = row else {
             return rejected("not_found", "unknown request_id");
         };
         if kind == "decision" {
@@ -3126,8 +3304,12 @@ impl Store {
                 "review all work and choose via decide_plan",
             );
         }
-        if (kind == "todo") != (answer == &json!({"done": true})) {
-            return rejected("invalid_argument", "Mark done applies only to TODOs");
+        let todo_outcome = todo_outcome(answer);
+        if (kind == "todo") != todo_outcome.is_some() {
+            return rejected(
+                "invalid_argument",
+                "a TODO takes done or canceled, and only a TODO does",
+            );
         }
         if status != "open" {
             return rejected("conflict", format!("request already {status}"));
@@ -3168,11 +3350,12 @@ impl Store {
                 ],
             )?;
         }
-        Self::event(
-            tx,
-            "inbox_answered",
-            &json!({"request_id": request_id, "actor": actor}),
-        )?;
+        let mut event = json!({"request_id": request_id, "actor": actor});
+        if let Some(outcome) = todo_outcome {
+            event["outcome"] = json!(outcome);
+            event["title"] = json!(summary);
+        }
+        Self::event(tx, "inbox_answered", &event)?;
         Ok(())
     }
 
@@ -8011,7 +8194,7 @@ mod tests {
         assert_eq!(item["revision"], 1);
 
         let fields = json!({"priority": "B", "state": "todo"});
-        s.update_todo(&work, id, 1, &fields).unwrap();
+        s.update_todo(&work, id, 1, &fields, "operator").unwrap();
 
         let snap = s.snapshot(&work).unwrap();
         let item = &snap["inbox"][0];
@@ -8021,16 +8204,233 @@ mod tests {
         assert_eq!(item["revision"], 2);
 
         let stale = json!({"priority": "C"});
-        assert!(s.update_todo(&work, id, 1, &stale).is_err());
+        assert!(s.update_todo(&work, id, 1, &stale, "operator").is_err());
 
         let clear = json!({"body": null, "links": null});
-        s.update_todo(&work, id, 2, &clear).unwrap();
+        s.update_todo(&work, id, 2, &clear, "operator").unwrap();
         let snap = s.snapshot(&work).unwrap();
         let item = &snap["inbox"][0];
         assert!(item["payload"].get("body").is_none());
         assert!(item["payload"].get("links").is_none());
         assert_eq!(item["payload"]["priority"], "B");
         assert_eq!(item["revision"], 3);
+    }
+
+    #[test]
+    fn todo_title_and_append_body_keep_existing_text_and_record_previous_values() {
+        let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
+        let id = s
+            .add_todo(&work, "Old title", Some(&json!({"body": "first"})))
+            .unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        s.update_todo(
+            &work,
+            &id,
+            1,
+            &json!({"title": " New title ", "append_body": "second"}),
+            "reception",
+        )
+        .unwrap();
+        let item = &s.snapshot(&work).unwrap()["inbox"][0];
+        assert_eq!(item["payload"]["summary"], "New title");
+        assert_eq!(item["payload"]["body"], "first\n\nsecond");
+
+        let event: String = s
+            .conn
+            .query_row(
+                "SELECT payload_json FROM events WHERE event_type='todo_updated'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let event: Value = serde_json::from_str(&event).unwrap();
+        assert_eq!(event["actor"], "reception");
+        assert_eq!(event["from_revision"], 1);
+        assert_eq!(event["to_revision"], 2);
+        assert_eq!(event["previous"]["title"], "Old title");
+        assert_eq!(event["previous"]["append_body"], "first");
+
+        for bad in [
+            json!({"title": "  "}),
+            json!({"title": null}),
+            json!({"append_body": ""}),
+            json!({"body": "x", "append_body": "y"}),
+            json!({}),
+        ] {
+            assert!(s.update_todo(&work, &id, 2, &bad, "operator").is_err());
+        }
+        let empty = s.add_todo(&work, "No body", None).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        s.update_todo(
+            &work,
+            &empty,
+            1,
+            &json!({"append_body": "only"}),
+            "operator",
+        )
+        .unwrap();
+        assert_eq!(
+            s.snapshot(&work).unwrap()["inbox"][1]["payload"]["body"],
+            "only"
+        );
+        let near_limit = "a".repeat(16 * 1024 - 2);
+        s.update_todo(&work, &id, 2, &json!({"body": near_limit}), "operator")
+            .unwrap();
+        assert!(
+            s.update_todo(&work, &id, 3, &json!({"append_body": "b"}), "operator")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn external_id_belongs_to_one_open_todo_per_space() {
+        let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
+        let other = space(&mut s, "Other");
+        let ids = json!({"external_ids": ["jira:example/ABC-1", "slack:T1/C1/1.2"]});
+        let first = s.add_todo(&work, "first", Some(&ids)).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let overlap = json!({"external_ids": ["slack:T1/C1/1.2"]});
+        assert!(s.add_todo(&work, "dup", Some(&overlap)).is_err());
+        s.add_todo(&other, "other space", Some(&overlap)).unwrap();
+
+        let plain = s.add_todo(&work, "plain", None).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            s.update_todo(&work, &plain, 1, &overlap, "operator")
+                .is_err()
+        );
+        s.update_todo(&work, &first, 1, &ids, "operator").unwrap();
+
+        s.answer_inbox(&first, 2, &json!({"outcome": "canceled"}), "operator")
+            .unwrap();
+        s.update_todo(&work, &plain, 1, &overlap, "operator")
+            .unwrap();
+        assert!(s.reopen_todo(&work, &first, 3, "operator").is_err());
+        s.update_todo(&work, &plain, 2, &json!({"external_ids": null}), "operator")
+            .unwrap();
+        s.reopen_todo(&work, &first, 3, "operator").unwrap();
+
+        for bad in [
+            json!({"external_ids": "x"}),
+            json!({"external_ids": [1]}),
+            json!({"external_ids": [" "]}),
+            json!({"external_ids": ["a "]}),
+            json!({"external_ids": ["a", "a"]}),
+            json!({"external_ids": (0..17).map(|n| n.to_string()).collect::<Vec<_>>()}),
+            json!({"external_ids": ["x".repeat(513)]}),
+        ] {
+            assert!(s.add_todo(&work, "bad", Some(&bad)).is_err());
+        }
+    }
+
+    #[test]
+    fn todo_cancel_and_reopen_keep_history_and_clear_the_reminder() {
+        let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
+        let other = space(&mut s, "Other");
+        let id = s.add_todo(&work, "Call back", None).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(s.reopen_todo(&work, &id, 1, "operator").is_err());
+        s.remind(&work, &id, 1, now_secs() + 3600).unwrap();
+        s.answer_inbox(&id, 2, &json!({"outcome": "canceled"}), "operator")
+            .unwrap();
+        assert_eq!(s.snapshot(&work).unwrap()["inbox"], json!([]));
+        let answer: String = s
+            .conn
+            .query_row(
+                "SELECT answer_json FROM inbox_items WHERE request_id=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            todo_outcome(&serde_json::from_str(&answer).unwrap()),
+            Some("canceled")
+        );
+
+        assert!(s.reopen_todo(&other, &id, 3, "operator").is_err());
+        assert!(s.reopen_todo(&work, &id, 2, "operator").is_err());
+        s.reopen_todo(&work, &id, 3, "reception").unwrap();
+        let item = &s.snapshot(&work).unwrap()["inbox"][0];
+        assert_eq!(item["revision"], 4);
+        assert!(item["remind_at"].is_null());
+        let decisions: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM decisions WHERE request_id=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(decisions, 1);
+
+        s.update_todo(
+            &work,
+            &id,
+            4,
+            &json!({"title": "Call back today"}),
+            "operator",
+        )
+        .unwrap();
+        s.answer_inbox(&id, 5, &json!({"done": true}), "operator")
+            .unwrap();
+        let changes = s.workflow_snapshot(&work).unwrap()["changes"].clone();
+        let seen = changes
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["kind"].as_str().unwrap(),
+                    c["title"].as_str().unwrap(),
+                    c["outcome"].as_str().unwrap_or(""),
+                    c["actor"].as_str().unwrap_or(""),
+                    c["fields"].as_str().unwrap_or(""),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            seen,
+            [
+                ("inbox_opened", "Call back", "", "", ""),
+                ("inbox_answered", "Call back", "canceled", "operator", ""),
+                ("todo_reopened", "Call back", "", "reception", ""),
+                ("todo_updated", "Call back today", "", "operator", "title"),
+                ("inbox_answered", "Call back today", "done", "operator", ""),
+            ]
+        );
+        let question = s
+            .ask_human_in(
+                Some(&work),
+                None,
+                None,
+                "reception_question",
+                &reception_payload(),
+                None,
+            )
+            .unwrap();
+        assert!(
+            s.answer_inbox(
+                question["request_id"].as_str().unwrap(),
+                1,
+                &json!({"outcome": "canceled"}),
+                "operator"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -8091,12 +8491,15 @@ mod tests {
         let id = result["request_id"].as_str().unwrap();
 
         let fields = json!({"priority": "A"});
-        assert!(s.update_todo(&other, id, 1, &fields).is_err());
-        assert!(s.update_todo(&work, "nonexistent", 1, &fields).is_err());
+        assert!(s.update_todo(&other, id, 1, &fields, "operator").is_err());
+        assert!(
+            s.update_todo(&work, "nonexistent", 1, &fields, "operator")
+                .is_err()
+        );
 
         s.answer_inbox(id, 1, &json!({"done": true}), "operator")
             .unwrap();
-        assert!(s.update_todo(&work, id, 2, &fields).is_err());
+        assert!(s.update_todo(&work, id, 2, &fields, "operator").is_err());
     }
 
     #[test]
@@ -8108,12 +8511,18 @@ mod tests {
         let id = result["request_id"].as_str().unwrap();
 
         let unknown = json!({"summary": "new title"});
-        assert!(s.update_todo(&work, id, 1, &unknown).is_err());
+        assert!(s.update_todo(&work, id, 1, &unknown, "operator").is_err());
 
         let numeric_priority = json!({"priority": 123});
-        assert!(s.update_todo(&work, id, 1, &numeric_priority).is_err());
+        assert!(
+            s.update_todo(&work, id, 1, &numeric_priority, "operator")
+                .is_err()
+        );
 
         let non_array_links = json!({"links": "not an array"});
-        assert!(s.update_todo(&work, id, 1, &non_array_links).is_err());
+        assert!(
+            s.update_todo(&work, id, 1, &non_array_links, "operator")
+                .is_err()
+        );
     }
 }

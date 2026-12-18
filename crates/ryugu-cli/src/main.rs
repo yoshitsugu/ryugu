@@ -87,8 +87,10 @@ fn usage() {
          \x20         space-archive|space-unarchive --space N | space-move-worker --worker ID --space N\n\
          \x20         detail-config [--sections summary,result,brief | --reset]\n\
          \x20         status | inbox | events [--since N]\n\
-         \x20         todo-add --title TEXT [--body TEXT] [--priority A|B|C] [--state todo|waiting] [--link URL]... [--space NAME] | todo-done --request ID --revision N\n\
-         \x20         todo-update --request ID --revision N [--body TEXT] [--priority A|B|C] [--state todo|waiting] [--link URL]... [--clear-body] [--clear-priority] [--clear-state] [--clear-links] [--space NAME]\n\
+         \x20         todo-add --title TEXT [--body TEXT] [--priority A|B|C] [--state todo|waiting] [--link URL]... [--external-id ID]... [--space NAME]\n\
+         \x20         todo-update --request ID --revision N [--title TEXT] [--body TEXT | --append-body TEXT] [--priority A|B|C] [--state todo|waiting] [--link URL]... [--external-id ID]...\n\
+         \x20                     [--clear-body] [--clear-priority] [--clear-state] [--clear-links] [--clear-external-ids] [--space NAME]\n\
+         \x20         todo-done|todo-cancel|todo-reopen --request ID --revision N [--space NAME]\n\
          \x20         answer --request ID --revision N (--decision allow|deny | --text TEXT)\n\
          \x20         cancel|hold|resume|retry|end-standby --task ID\n\
          \x20         priority --task ID --priority N\n\
@@ -109,6 +111,8 @@ fn usage() {
 const BARE_FLAG: &str = "\0";
 const SEP_IN_VALUE: &str = "\0\x01";
 const MULTI_SEP: char = '\x1f';
+/// Options that may be given more than once; the values are joined with `MULTI_SEP`.
+const REPEATABLE: [&str; 2] = ["link", "external-id"];
 
 fn parse_opts(args: &[String]) -> HashMap<String, String> {
     let mut map = HashMap::new();
@@ -125,7 +129,7 @@ fn parse_opts(args: &[String]) -> HashMap<String, String> {
             };
             match value {
                 Some(v) => {
-                    if key == "link" {
+                    if REPEATABLE.contains(&key) {
                         if v.contains(MULTI_SEP) {
                             map.insert(key.to_string(), SEP_IN_VALUE.to_string());
                         } else {
@@ -141,7 +145,7 @@ fn parse_opts(args: &[String]) -> HashMap<String, String> {
                     }
                 }
                 None => {
-                    if key == "link" {
+                    if REPEATABLE.contains(&key) {
                         map.entry(key.to_string())
                             .and_modify(|old: &mut String| {
                                 old.push(MULTI_SEP);
@@ -226,8 +230,26 @@ fn in_space(opts: &HashMap<String, String>, mut params: Value) -> Value {
     params
 }
 
-fn todo_fields(opts: &HashMap<String, String>) -> Result<serde_json::Map<String, Value>, String> {
+/// `update` adds the options that only make sense on an existing TODO;
+/// `todo-add` takes its title as a separate parameter.
+fn todo_fields(
+    opts: &HashMap<String, String>,
+    update: bool,
+) -> Result<serde_json::Map<String, Value>, String> {
     let mut fields = serde_json::Map::new();
+    if !update && opts.contains_key("append-body") {
+        return Err("--append-body applies only to todo-update".into());
+    }
+    if update {
+        for opt in ["title", "append-body"] {
+            if let Some(v) = opts.get(opt) {
+                if v == BARE_FLAG {
+                    return Err(format!("--{opt} requires a value (use --{opt}=TEXT)"));
+                }
+                fields.insert(opt.replace('-', "_"), json!(v));
+            }
+        }
+    }
     for (opt, field) in [
         ("body", "body"),
         ("priority", "priority"),
@@ -263,6 +285,21 @@ fn todo_fields(opts: &HashMap<String, String>) -> Result<serde_json::Map<String,
             return Err("at most 16 --link options are allowed".into());
         }
         fields.insert("links".into(), json!(urls));
+    }
+    if opts.contains_key("clear-external-ids") && opts.contains_key("external-id") {
+        return Err("--clear-external-ids and --external-id cannot be used together".into());
+    }
+    if opts.contains_key("clear-external-ids") {
+        fields.insert("external_ids".into(), Value::Null);
+    } else if let Some(ids) = opts.get("external-id") {
+        if ids == SEP_IN_VALUE {
+            return Err("--external-id value must not contain control characters".into());
+        }
+        let ids: Vec<&str> = ids.split(MULTI_SEP).collect();
+        if ids.contains(&BARE_FLAG) {
+            return Err("--external-id requires a value (use --external-id=ID)".into());
+        }
+        fields.insert("external_ids".into(), json!(ids));
     }
     Ok(fields)
 }
@@ -645,7 +682,7 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
         }
         "todo-add" => {
             let mut params = json!({"title": need(opts,"title")?});
-            let extra = todo_fields(opts)?;
+            let extra = todo_fields(opts, false)?;
             let has_extra = !extra.is_empty();
             if has_extra {
                 params["extra"] = Value::Object(extra);
@@ -667,14 +704,11 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             Ok(())
         }
         "todo-update" => {
-            let fields = todo_fields(opts)?;
+            let fields = todo_fields(opts, true)?;
             if fields.is_empty() {
-                return Err(
-                    "at least one of --body, --priority, --state, --link, --clear-* is required"
-                        .into(),
-                );
+                return Err("at least one field option is required".into());
             }
-            op(
+            let updated = op(
                 "update_todo",
                 &in_space(
                     opts,
@@ -686,12 +720,29 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
                     }),
                 ),
             )?;
-            println!("updated");
+            println!("updated (revision {})", updated["revision"]);
             Ok(())
         }
-        "answer" | "todo-done" => {
+        "todo-reopen" => {
+            let reopened = op(
+                "reopen_todo",
+                &in_space(
+                    opts,
+                    json!({
+                        "request_id": need(opts, "request")?,
+                        "expected_revision": need(opts, "revision")?
+                            .parse::<i64>().map_err(|_| "bad --revision")?,
+                    }),
+                ),
+            )?;
+            println!("reopened (revision {})", reopened["revision"]);
+            Ok(())
+        }
+        "answer" | "todo-done" | "todo-cancel" => {
             let answer = if cmd == "todo-done" {
                 json!({"done":true})
+            } else if cmd == "todo-cancel" {
+                json!({"outcome":"canceled"})
             } else if let Some(d) = opts.get("decision") {
                 if d != "allow" && d != "deny" {
                     return Err("--decision must be allow|deny".into());
@@ -704,19 +755,22 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             };
             op(
                 "answer_inbox",
-                &json!({
-                    "request_id": need(opts, "request")?,
-                    "expected_revision": need(opts, "revision")?
-                        .parse::<i64>().map_err(|_| "bad --revision")?,
-                    "answer": answer,
-                }),
+                &in_space(
+                    opts,
+                    json!({
+                        "request_id": need(opts, "request")?,
+                        "expected_revision": need(opts, "revision")?
+                            .parse::<i64>().map_err(|_| "bad --revision")?,
+                        "answer": answer,
+                    }),
+                ),
             )?;
             println!(
                 "{}",
-                if cmd == "todo-done" {
-                    "done"
-                } else {
-                    "answered"
+                match cmd {
+                    "todo-done" => "done",
+                    "todo-cancel" => "canceled",
+                    _ => "answered",
                 }
             );
             Ok(())
@@ -1951,10 +2005,10 @@ mod tests {
     #[test]
     fn todo_fields_rejects_bare_value_options() {
         let opts = parse_opts(&["--body".to_string()]);
-        assert!(todo_fields(&opts).is_err());
+        assert!(todo_fields(&opts, true).is_err());
 
         let opts = parse_opts(&["--link".to_string()]);
-        assert!(todo_fields(&opts).is_err());
+        assert!(todo_fields(&opts, true).is_err());
     }
 
     #[test]
@@ -1962,7 +2016,7 @@ mod tests {
         let args = |items: &[&str]| items.iter().map(ToString::to_string).collect::<Vec<_>>();
 
         let opts = parse_opts(&args(&["--clear-body", "--clear-links"]));
-        let fields = todo_fields(&opts).unwrap();
+        let fields = todo_fields(&opts, true).unwrap();
         assert!(fields.get("body").unwrap().is_null());
         assert!(fields.get("links").unwrap().is_null());
 
@@ -1970,11 +2024,29 @@ mod tests {
             "--link=https://a.example",
             "--link=https://b.example",
         ]));
-        let fields = todo_fields(&opts).unwrap();
+        let fields = todo_fields(&opts, true).unwrap();
         let links = fields.get("links").unwrap().as_array().unwrap();
         assert_eq!(links.len(), 2);
         assert_eq!(links[0], json!("https://a.example"));
         assert_eq!(links[1], json!("https://b.example"));
+
+        let opts = parse_opts(&args(&[
+            "--external-id=jira:example/ABC-1",
+            "--external-id",
+            "slack:T1/C1/1.2",
+            "--title=New",
+            "--append-body=more",
+        ]));
+        let fields = todo_fields(&opts, true).unwrap();
+        assert_eq!(
+            fields["external_ids"],
+            json!(["jira:example/ABC-1", "slack:T1/C1/1.2"])
+        );
+        assert_eq!(fields["title"], "New");
+        assert_eq!(fields["append_body"], "more");
+        assert!(todo_fields(&opts, false).is_err());
+        let opts = parse_opts(&args(&["--external-id", "--external-id=a"]));
+        assert!(todo_fields(&opts, true).is_err());
     }
 
     #[test]
@@ -1983,11 +2055,11 @@ mod tests {
 
         // bare first, then valued
         let opts = parse_opts(&args(&["--link", "--link=https://a.example"]));
-        assert!(todo_fields(&opts).is_err());
+        assert!(todo_fields(&opts, true).is_err());
 
         // valued first, then bare
         let opts = parse_opts(&args(&["--link=https://a.example", "--link"]));
-        assert!(todo_fields(&opts).is_err());
+        assert!(todo_fields(&opts, true).is_err());
     }
 
     #[test]
@@ -1995,17 +2067,17 @@ mod tests {
         let args = |items: &[&str]| items.iter().map(ToString::to_string).collect::<Vec<_>>();
 
         let opts = parse_opts(&args(&["--clear-body", "--body=text"]));
-        assert!(todo_fields(&opts).is_err());
+        assert!(todo_fields(&opts, true).is_err());
 
         let opts = parse_opts(&args(&["--clear-links", "--link=https://a.example"]));
-        assert!(todo_fields(&opts).is_err());
+        assert!(todo_fields(&opts, true).is_err());
     }
 
     #[test]
     fn todo_fields_rejects_separator_in_link_value() {
         let args = |items: &[&str]| items.iter().map(ToString::to_string).collect::<Vec<_>>();
         let opts = parse_opts(&args(&["--link=https://a.example\x1fhttps://b.example"]));
-        assert!(todo_fields(&opts).is_err());
+        assert!(todo_fields(&opts, true).is_err());
     }
 
     #[test]

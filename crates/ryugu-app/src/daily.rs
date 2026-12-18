@@ -1120,8 +1120,12 @@ fn answer_detail(ui: &Rc<Ui>, s: &Value, answer: &Value) {
     }
 }
 
-fn change_kind(e: &Value) -> &str {
-    match field(e, "kind") {
+fn change_kind(e: &Value) -> String {
+    let kind = match field(e, "kind") {
+        "inbox_answered" if e["outcome"] == "done" => tr!("TODO 完了", "TODO done"),
+        "inbox_answered" if e["outcome"] == "canceled" => tr!("TODO 取り消し", "TODO canceled"),
+        "todo_reopened" => tr!("TODO 再開", "TODO reopened"),
+        "todo_updated" => tr!("TODO 更新", "TODO updated"),
         "task_done" => tr!("完了", "Done"),
         "worker_exited" => status(e),
         "task_cancelled" => tr!("中止", "Canceled"),
@@ -1132,6 +1136,17 @@ fn change_kind(e: &Value) -> &str {
         "result_checked" => tr!("報告確認", "Reviewed"),
         "diff_checked" => tr!("差分確認", "Diff checked"),
         k => k,
+    };
+    // Who changed a TODO matters once Chief and collection can edit it.
+    let actor = match field(e, "actor") {
+        "" | "operator" => "",
+        "reception" => " · Chief",
+        "collection" => tr!(" · 収集", " · Collection"),
+        _ => " · ?",
+    };
+    match field(e, "fields") {
+        "" => format!("{kind}{actor}"),
+        fields => format!("{kind} ({fields}){actor}"),
     }
 }
 fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {

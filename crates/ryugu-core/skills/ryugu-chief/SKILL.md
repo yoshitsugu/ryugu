@@ -5,11 +5,11 @@ description: The prompts Ryugu gives Chief, its Chief of Staff agent. Ryugu read
 
 # Ryugu Chief
 
-Ryugu's daemon starts Chief through `ryugu-cli claude-manager` or
-`ryugu-cli codex-manager`. Each turn, that command reads a prompt from
+Ryugu's daemon starts Chief through `ryugu-cli manager --agent NAME`
+(Claude Code, Codex, pi or Mistral Vibe). Each turn, that command reads a prompt from
 the tool's own skills directory, fills in the space's state, and runs
-the agent once with nothing to act with (Claude Code without tools,
-Codex in a read-only sandbox without your config). The agent does not
+the agent once with as little to act with as the tool allows (see
+Ryugu's RUNNING-RYUGU.md). The agent does not
 load this skill itself; editing the files below is what changes Chief.
 
 | File | Used for |

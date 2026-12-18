@@ -632,6 +632,7 @@ dependencies = [
  "libadwaita",
  "pulldown-cmark",
  "ryugu-client",
+ "ryugu-core",
  "serde",
  "serde_json",
 ]

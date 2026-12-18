@@ -12,6 +12,7 @@ use super::{
     MUTATION_TIMEOUT, Rc, RefCell, Ui, Value, adw, attention, call_async, force_refresh, glib,
     json, mark_request_error, now_unix, select_row, select_task, set_status, spaces, update_detail,
 };
+use crate::provider::ProviderExt as _;
 use adw::prelude::BreakpointBinExt;
 use gtk4::prelude::*;
 use gtk4::{Box as Panel, Orientation::Vertical};

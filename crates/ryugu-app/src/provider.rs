@@ -2,93 +2,83 @@ use gtk4::gdk_pixbuf::{PixbufLoader, prelude::*};
 use gtk4::prelude::*;
 use serde_json::Value;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Provider {
-    Claude,
-    Codex,
-}
+use ryugu_core::agents;
+pub use ryugu_core::agents::Agent as Provider;
 
 /// Daemons still send the original role labels. Preserve operator-defined names.
 pub fn chief_label(label: Option<&str>) -> &str {
     match label {
-        None | Some("" | "manager" | "manager (claude)" | "manager (codex)") => "Chief",
+        None | Some("" | "manager") => "Chief",
         Some("manager (simulated)") => "Chief (simulated)",
+        Some(name) if labeled(name).is_some() => "Chief",
         Some(name) => name,
     }
 }
 
-impl Provider {
-    pub fn identify(snapshot: &Value) -> Option<Self> {
-        let args = snapshot["diagnostics"]["reception_argv"].as_array();
-        if let Some(args) = args {
-            let executable = std::path::Path::new(args.first()?.as_str()?)
-                .file_stem()?
-                .to_str()?;
-            let command = if executable == "ryugu-cli" {
-                args.get(1)?.as_str()?
-            } else {
-                executable
-            };
-            match command {
-                "claude" | "claude-manager" | "ryugu-claude-manager" => return Some(Self::Claude),
-                "codex" | "codex-manager" | "ryugu-codex-manager" => return Some(Self::Codex),
-                "simulated-reception" => return None,
-                _ => {}
-            }
+/// The tool in a daemon-made label such as `manager (codex)`.
+fn labeled(label: &str) -> Option<Provider> {
+    Provider::from_name(label.strip_prefix("manager (")?.strip_suffix(')')?)
+}
+
+fn command(args: &Value) -> Option<agents::Command> {
+    let args: Vec<&str> = args.as_array()?.iter().filter_map(Value::as_str).collect();
+    agents::identify(&args)
+}
+
+/// What the app adds to a tool: how to find it in a snapshot and how
+/// to show it.
+pub trait ProviderExt: Sized {
+    fn identify(snapshot: &Value) -> Option<Self>;
+    fn worker(worker: &Value, snapshot: &Value) -> Option<Self>;
+    fn image(self, texture: &gtk4::gdk::Texture) -> gtk4::Image;
+    fn label(self) -> &'static str;
+    fn icon(self) -> Option<gtk4::gdk::Texture>;
+}
+
+impl ProviderExt for Provider {
+    fn identify(snapshot: &Value) -> Option<Self> {
+        let args = &snapshot["diagnostics"]["reception_argv"];
+        if let Some(command) = command(args) {
+            return Some(command.agent);
         }
-        match snapshot["reception_label"].as_str()? {
-            "manager (claude)" => Some(Self::Claude),
-            "manager (codex)" => Some(Self::Codex),
-            _ => None,
+        if args[1] == "simulated-reception" {
+            return None;
         }
+        labeled(snapshot["reception_label"].as_str()?)
     }
 
-    pub fn worker(worker: &Value, snapshot: &Value) -> Option<Self> {
-        match worker["provider"].as_str() {
-            Some("claude") => return Some(Self::Claude),
-            Some("codex") => return Some(Self::Codex),
-            Some(_) => return None,
-            None => {}
+    fn worker(worker: &Value, snapshot: &Value) -> Option<Self> {
+        if let Some(name) = worker["provider"].as_str() {
+            return Provider::from_name(name);
         }
         // Older daemons only report the default local command.
         if worker["host"] != "local" || worker["latest_task_id"].is_null() {
             return None;
         }
-        let args = snapshot["diagnostics"]["worker_argv"].as_array()?;
-        let exe = std::path::Path::new(args.first()?.as_str()?)
-            .file_stem()?
-            .to_str()?;
-        let command = if exe == "ryugu-cli" {
-            args.get(1)?.as_str()?
-        } else {
-            exe
-        };
-        match command {
-            "claude" | "claude-worker" | "ryugu-claude-worker" => Some(Self::Claude),
-            "codex" | "codex-worker" | "ryugu-codex-worker" => Some(Self::Codex),
-            _ => None,
-        }
+        Some(command(&snapshot["diagnostics"]["worker_argv"])?.agent)
     }
 
-    pub fn image(self, texture: &gtk4::gdk::Texture) -> gtk4::Image {
+    fn image(self, texture: &gtk4::gdk::Texture) -> gtk4::Image {
         let image = gtk4::Image::from_paintable(Some(texture));
         image.set_pixel_size(14);
-        image.set_tooltip_text(Some(self.name()));
-        image.update_property(&[gtk4::accessible::Property::Label(self.name())]);
+        image.set_tooltip_text(Some(self.label()));
+        image.update_property(&[gtk4::accessible::Property::Label(self.label())]);
         image
     }
 
-    pub fn name(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
-            Self::Claude => "Claude",
-            Self::Codex => "Codex",
+            Provider::Claude => "Claude",
+            Provider::Codex => "Codex",
+            Provider::Pi => "pi",
+            Provider::Vibe => "Mistral Vibe",
         }
     }
 
-    pub fn icon(self) -> Option<gtk4::gdk::Texture> {
+    fn icon(self) -> Option<gtk4::gdk::Texture> {
         let svg: &[u8] = match self {
-            Self::Claude => include_bytes!("conversation.svg"),
-            Self::Codex => include_bytes!("command.svg"),
+            Provider::Claude => include_bytes!("conversation.svg"),
+            Provider::Codex | Provider::Pi | Provider::Vibe => include_bytes!("command.svg"),
         };
         let loader = PixbufLoader::with_type("svg").ok()?;
         loader.set_size(32, 32);
@@ -112,6 +102,7 @@ mod tests {
             Some("manager"),
             Some("manager (claude)"),
             Some("manager (codex)"),
+            Some("manager (vibe)"),
         ] {
             assert_eq!(super::chief_label(name), "Chief");
         }
@@ -129,6 +120,8 @@ mod tests {
         assert_eq!(Provider::worker(&worker, &snap), Some(Provider::Claude));
         worker["provider"] = json!("codex");
         assert_eq!(Provider::worker(&worker, &snap), Some(Provider::Codex));
+        worker["provider"] = json!("pi");
+        assert_eq!(Provider::worker(&worker, &snap), Some(Provider::Pi));
         worker["provider"] = json!("unknown");
         assert_eq!(Provider::worker(&worker, &snap), None);
     }
@@ -145,6 +138,10 @@ mod tests {
                 Some(Provider::Codex),
             ),
             (json!(["/bin/codex-manager.sh"]), Some(Provider::Codex)),
+            (
+                json!(["ryugu-cli", "manager", "--agent", "vibe"]),
+                Some(Provider::Vibe),
+            ),
             (json!(["ryugu-cli", "simulated-reception"]), None),
         ] {
             assert_eq!(

@@ -12,6 +12,7 @@ workspace = true
 gtk4 = { version = "0.9", features = ["v4_12"] }
 libadwaita = { version = "0.7", features = ["v1_5"] }
 serde_json = { workspace = true }
+ryugu-core = { version = "0.1.0", path = "../ryugu-core" }
 ryugu-client = { version = "0.1.0", path = "../ryugu-client" }
 serde = { workspace = true }
 pulldown-cmark = { version = "0.13.6", default-features = false }

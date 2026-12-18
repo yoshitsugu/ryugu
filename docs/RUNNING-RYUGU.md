@@ -48,6 +48,44 @@ best-effort step skips inputs over 16 KiB and may be dropped on restart or
 overload. The original report remains available even if summarization fails.
 Summaries cannot approve work or enqueue tasks.
 
+## Choose the agent tool, model and effort
+
+Chief and workers run on Claude Code, Codex, pi or Mistral Vibe. Name the
+tool in the daemon config, with a model and an effort if you want other
+than the tool's defaults:
+
+```json
+{
+  "manager_cmd": ["ryugu-cli", "manager", "--agent", "codex", "--effort", "low"],
+  "worker_cmd": ["ryugu-cli", "worker", "--agent", "claude", "--model", "opus"],
+  "worker_cmds": {
+    "claude": ["ryugu-cli", "worker", "--agent", "claude"],
+    "claude-interactive": ["ryugu-cli", "worker", "--agent", "claude", "--interactive"],
+    "codex": ["ryugu-cli", "worker", "--agent", "codex", "--effort", "high"],
+    "codex-interactive": ["ryugu-cli", "worker", "--agent", "codex", "--interactive"],
+    "pi": ["ryugu-cli", "worker", "--agent", "pi", "--model", "anthropic/claude-sonnet-5-5"],
+    "vibe": ["ryugu-cli", "worker", "--agent", "vibe"]
+  }
+}
+```
+
+`--model` and `--effort` are passed on in each tool's own spelling, so
+use the names that tool accepts. `--arg X` (repeatable, `--arg=--flag`
+for a value starting with `--`) hands the tool any other argument.
+`claude-worker` and `claude-manager` remain as short forms. With the
+Rex backend every worker runs in a Rex session, whichever tool it is.
+
+| | Claude Code | Codex | pi | Mistral Vibe |
+|---|---|---|---|---|
+| Chief | no tools | read-only sandbox, without your config | no tools, extensions or MCP | approval policy `ask`: nothing that needs approval runs |
+| Worker approvals | Inbox | Inbox (writes inside the workspace need none) | pi's own settings and extensions | Vibe's own approval policy |
+| Follow-up in the same session | yes | yes | yes | yes (model and effort stay as first set) |
+| `--interactive` | yes | yes | no | no |
+
+Report summaries and the usage meter are described for Claude Code
+below; summaries work on every tool, the usage meter only for Claude
+Code and Codex.
+
 ## Chief's prompts as skills
 
 The prompts Ryugu ships are agent skills built into `ryugu-cli`:
@@ -64,9 +102,10 @@ ryugu-cli install-skills --agent claude,codex,agents   # or --dir PATH
 ryugu-cli install-skills                               # show what is installed
 ```
 
-`claude` writes to `~/.claude/skills`, `codex` to `~/.codex/skills`
-(`CLAUDE_CONFIG_DIR` and `CODEX_HOME` are honored) and `agents` to
-`~/.agents/skills`, which several tools read.
+`claude` writes to `~/.claude/skills`, `codex` to `~/.codex/skills`, `pi`
+to `~/.pi/agent/skills` (`CLAUDE_CONFIG_DIR`, `CODEX_HOME` and
+`PI_CODING_AGENT_DIR` are honored) and `agents` to `~/.agents/skills`,
+which several tools read. Chief on Vibe reads only the last.
 
 - **Chief** reads `ryugu-chief` on every turn from its own tool's
   directory, then from `~/.agents/skills`, and uses the built-in prompt
@@ -88,11 +127,11 @@ the new version; an old `chief.md` does not know actions added since.
 While Chief uses a copy that differs from the built-in prompt, each turn
 says so in the daemon's log.
 
-To run Chief on Codex, set `"manager_cmd": ["ryugu-cli", "codex-manager"]`.
-It runs `codex exec` in a read-only sandbox and without your
-`config.toml`, so Chief gets no MCP servers and uses Codex's default
-model. Unlike Claude Code, Codex keeps its shell tool there, so Chief on
-Codex can read files the daemon's user can read.
+Chief on Codex runs `codex exec` in a read-only sandbox and without
+your `config.toml`, so it gets no MCP servers and uses Codex's default
+model unless `--model` says otherwise. Codex and Vibe keep tools that
+only read, so Chief on either can read files the daemon's user can
+read.
 
 ## Interactive terminals
 

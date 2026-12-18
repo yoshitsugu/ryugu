@@ -24,6 +24,7 @@ use gtk4::prelude::*;
 use gtk4::{gio, glib};
 use libadwaita as adw;
 use libadwaita::prelude::*;
+use provider::ProviderExt as _;
 use ryugu_client::{
     AsyncClient, ClientError, Connection, ConnectionKind, ConnectionProfile, new_operation_id,
 };
@@ -2835,7 +2836,7 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
             let icon = provider::Provider::worker(&w, snap).and_then(|provider| {
                 let cache = match provider {
                     provider::Provider::Claude => &claude,
-                    provider::Provider::Codex => &codex,
+                    _ => &codex,
                 };
                 cache
                     .get_or_init(|| provider.icon())

@@ -26,7 +26,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use ryugu_core::{DetailConfig, Priority, SpaceId, SpaceName, WorkerLimit, ct_eq, sha256_hex};
+use ryugu_core::{
+    DetailConfig, Priority, SpaceId, SpaceName, WorkerLimit, agents, ct_eq, sha256_hex,
+};
 use store::{
     AdoptedSession, AutoLimitBasis, CapChange, Claim, EnqueueRequest, ManagerTurn, NewSpace,
     RepoChange, ScheduleSpec, SidecarRecord, SpaceChanges, Store, StoreError,
@@ -118,29 +120,15 @@ impl Daemon {
     }
 }
 
-/// `ryugu-cli claude-worker --interactive`: Claude Code stays at its
-/// prompt in a Rex block instead of running once with `-p`.
-fn is_interactive_claude(argv: &[String]) -> bool {
-    worker_provider(argv) == "claude" && argv.iter().any(|arg| arg == "--interactive")
+/// A worker that stays at its tool's own prompt in a Rex block instead
+/// of running once and exiting.
+fn is_interactive_worker(argv: &[String]) -> bool {
+    agents::identify(argv).is_some_and(|command| command.interactive)
 }
 
 // Only expose a display hint for command overrides, never their arguments.
 fn worker_provider(argv: &[String]) -> &'static str {
-    let executable = argv
-        .first()
-        .and_then(|arg| std::path::Path::new(arg).file_stem())
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    let command = if executable == "ryugu-cli" {
-        argv.get(1).map_or("", String::as_str)
-    } else {
-        executable
-    };
-    match command {
-        "claude" | "claude-worker" | "ryugu-claude-worker" => "claude",
-        "codex" | "codex-worker" | "ryugu-codex-worker" => "codex",
-        _ => "unknown",
-    }
+    agents::identify(argv).map_or("unknown", |command| command.agent.name())
 }
 
 fn main() {
@@ -1102,6 +1090,8 @@ fn parse_args() -> Result<Config, String> {
             .any(|a| a.contains("simulated-reception"))
         {
             "manager (simulated)".into()
+        } else if let Some(command) = agents::identify(&reception_argv) {
+            format!("manager ({})", command.agent.name())
         } else if reception_argv.iter().any(|a| a.contains("claude")) {
             "manager (claude)".into()
         } else {
@@ -1162,9 +1152,9 @@ fn check_interactive_backend<'a>(
     backend_kind: &str,
     mut argvs: impl Iterator<Item = &'a [String]>,
 ) -> Result<(), String> {
-    if backend_kind != "rex" && argvs.any(is_interactive_claude) {
+    if backend_kind != "rex" && argvs.any(is_interactive_worker) {
         return Err(format!(
-            "interactive Claude Code workers (claude-worker --interactive) require the rex backend, not {backend_kind}"
+            "interactive workers (--interactive) require the rex backend, not {backend_kind}"
         ));
     }
     Ok(())
@@ -1280,10 +1270,9 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("ryugu-daemon: listening on {}", cfg.socket_path.display());
 
     let (sender, receiver) = std::sync::mpsc::sync_channel(32);
-    let built_in = cfg
-        .reception_argv
-        .last()
-        .is_some_and(|arg| arg == "claude-manager" || arg == "codex-manager");
+    // Only Ryugu's own Chief command takes `--digest`.
+    let built_in = agents::identify(&cfg.reception_argv)
+        .is_some_and(|command| command.role == Some(agents::Role::Manager));
     let daemon = Arc::new(Daemon {
         digests: built_in.then_some(sender),
         digest_pending: Mutex::new(std::collections::HashSet::new()),
@@ -3122,11 +3111,11 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
             // the manager can pick per task without relying on how the
             // operator happened to name the entry. The argv itself
             // stays out of the manager input.
-            "default_worker_interactive": is_interactive_claude(&daemon.cfg.worker_argv),
+            "default_worker_interactive": is_interactive_worker(&daemon.cfg.worker_argv),
             "worker_cmds": daemon.cfg.worker_cmds.iter()
                 .map(|(name, argv)| json!({
                     "name": name,
-                    "interactive": is_interactive_claude(argv),
+                    "interactive": is_interactive_worker(argv),
                 }))
                 .collect::<Vec<_>>(),
             "sidecar_presets": daemon.cfg.sidecar_cmds,
@@ -3781,7 +3770,7 @@ fn prepare_interactive(daemon: &Daemon, claim: &Claim, argv: &[String]) -> Resul
     if daemon.cfg.backend_kind != "rex" {
         return Ok(());
     }
-    let interactive = is_interactive_claude(argv);
+    let interactive = is_interactive_worker(argv);
     let leftover = {
         let store = daemon.lock_store();
         if interactive {
@@ -4610,16 +4599,19 @@ mod tests {
         let argv = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         let interactive = argv(&["/usr/bin/ryugu-cli", "claude-worker", "--interactive"]);
         let print = argv(&["ryugu-cli", "claude-worker"]);
-        let codex = argv(&["ryugu-cli", "codex-worker", "--interactive"]);
-        assert!(is_interactive_claude(&interactive));
-        assert!(!is_interactive_claude(&print));
-        assert!(!is_interactive_claude(&codex));
+        let codex = argv(&["ryugu-cli", "worker", "--agent", "codex", "--interactive"]);
+        let vibe = argv(&["ryugu-cli", "worker", "--agent", "vibe", "--interactive"]);
+        assert!(is_interactive_worker(&interactive));
+        assert!(is_interactive_worker(&codex));
+        assert!(!is_interactive_worker(&print));
+        assert!(!is_interactive_worker(&vibe));
         let check = |backend: &str, argvs: &[&Vec<String>]| {
             check_interactive_backend(backend, argvs.iter().map(|argv| argv.as_slice()))
         };
         assert!(check("process", &[&print, &interactive]).is_err());
         assert!(check("rex", &[&interactive]).is_ok());
-        assert!(check("process", &[&print, &codex]).is_ok());
+        assert!(check("process", &[&codex]).is_err());
+        assert!(check("process", &[&print, &vibe]).is_ok());
     }
 
     #[test]

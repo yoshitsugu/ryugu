@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod agents;
 mod domain;
 pub mod skills;
 

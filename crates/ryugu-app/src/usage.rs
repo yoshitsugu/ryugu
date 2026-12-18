@@ -1,5 +1,8 @@
 //! Account usage recorded by the local CLIs. Never start an agent or request credentials.
-use crate::{Ui, provider::Provider};
+use crate::{
+    Ui,
+    provider::{Provider, ProviderExt as _},
+};
 use gtk4::{gio, glib, prelude::*};
 use ryugu_client::ConnectionKind;
 use serde_json::Value;
@@ -68,7 +71,10 @@ fn activity(snapshot: &Value) -> Activity {
         if w["host"] != "local" {
             continue;
         }
-        if let Some(provider) = Provider::worker(w, snapshot) {
+        // The others leave no usage record Ryugu can read.
+        if let Some(provider) = Provider::worker(w, snapshot)
+            .filter(|provider| matches!(provider, Provider::Claude | Provider::Codex))
+        {
             if !result.providers.contains(&provider) {
                 result.providers.push(provider);
             }
@@ -76,7 +82,7 @@ fn activity(snapshot: &Value) -> Activity {
         }
     }
     result.attempts.sort();
-    result.providers.sort_by_key(|p| p.name());
+    result.providers.sort_by_key(|p| p.label());
     result
 }
 
@@ -230,6 +236,8 @@ fn read(provider: Provider) -> Option<UsageReport> {
             claude(&dir("XDG_CACHE_HOME", ".cache").join("claude-statusline/usage-api.json"))
         }
         Provider::Codex => codex(&dir("CODEX_HOME", ".codex").join("sessions")),
+        // Neither leaves a usage record Ryugu can read.
+        Provider::Pi | Provider::Vibe => None,
     }
 }
 
@@ -278,7 +286,7 @@ fn attach_tooltip(group: &gtk4::Box, provider: Provider, report: Option<&UsageRe
     let title = gtk4::Label::new(Some(&tr_format!(
         "{} の使用量",
         "{} usage",
-        provider.name()
+        provider.label()
     )));
     title.add_css_class("usage-heading");
     header.append(&title);
@@ -372,7 +380,7 @@ pub(super) fn render(ui: &Ui) {
         if i > 0 {
             label(" · ");
         }
-        let name = provider.name();
+        let name = provider.label();
         let group = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         strip.append(&group);
         let add = |text: &str| group.append(&gtk4::Label::new(Some(text)));

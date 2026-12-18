@@ -3,7 +3,7 @@
 use super::{
     Panel, Value, Vertical, field, items, label, now_unix, receipt, section, status, time,
 };
-use crate::provider::Provider;
+use crate::provider::{Provider, ProviderExt as _};
 use gtk4::{Orientation::Horizontal, prelude::*};
 
 fn pair(keys: &gtk4::SizeGroup, p: &Panel, key: &str, value: &str) {
@@ -161,7 +161,7 @@ pub(super) fn work(p: &Panel, s: &Value, row: &Value) {
         |w| {
             let name = field(w, "title");
             Provider::worker(w, s)
-                .map_or_else(|| name.into(), |v| format!("{name}　/　{}", v.name()))
+                .map_or_else(|| name.into(), |v| format!("{name}　/　{}", v.label()))
         },
     );
     let facts = Panel::new(Vertical, 6);

@@ -3,7 +3,7 @@ use super::{
     Panel, Rc, Ui, Value, Vertical, attention, button, field, items, label, page_names, refresh,
     time,
 };
-use crate::provider::Provider;
+use crate::provider::{Provider, ProviderExt as _};
 use gtk4::{Orientation::Horizontal, prelude::*};
 
 fn line(text: &str, style: &str, expand: bool) -> gtk4::Label {

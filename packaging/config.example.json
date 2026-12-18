@@ -5,7 +5,10 @@
   ],
   "worker_cmds": {
     "claude": ["ryugu-cli", "claude-worker"],
-    "claude-interactive": ["ryugu-cli", "claude-worker", "--interactive"]
+    "claude-interactive": ["ryugu-cli", "claude-worker", "--interactive"],
+    "codex": ["ryugu-cli", "worker", "--agent", "codex"],
+    "pi": ["ryugu-cli", "worker", "--agent", "pi"],
+    "vibe": ["ryugu-cli", "worker", "--agent", "vibe"]
   },
   "sidecar_cmds": {
     "tests": ["cargo", "test"],

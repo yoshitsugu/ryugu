@@ -105,7 +105,7 @@ fn usage() {
          \x20         sidecar-capture|sidecar-close --block ID | sidecar-send --block ID --text TEXT\n\
          \x20         rex-sessions [--host H] | adopt (--session LABEL | --current) [--name N] [--host H]\n\
          \x20         schedules | schedule-disable|schedule-enable|schedule-delete --schedule ID\n\
-         \x20         worker|manager --agent claude|codex|pi|vibe [--model M] [--effort LEVEL] [--arg EXTRA]... (worker: [--interactive])\n\
+         \x20         worker|manager --agent claude|codex|pi|vibe [--model M] [--effort LEVEL] [--arg EXTRA]... (worker: [--interactive], pi: [--no-inbox-approvals])\n\
          \x20         install-skills [--agent claude,codex,pi,agents] [--dir PATH] [--force]  (no target: show what is installed)\n\
          worker:   ask-human --kind permission|question [--choices-json JSON] [--explanation-json JSON] --summary S --decision-needed D\n\
          \x20                  --background B --impact I --recommendation R [--wait]\n\
@@ -1707,7 +1707,7 @@ fn permission_hook() {
     let payload = json!({
         "summary": format!("{tool} permission for task '{title}'"),
         "decision_needed": format!("Allow {tool} with input: {detail}"),
-        "background": format!("Claude Code worker for task '{title}' requested {tool}."),
+        "background": format!("The worker for task '{title}' requested {tool}."),
         "impact": format!("Runs {tool} in the task worktree. Input: {detail}"),
         "recommendation": recommendation,
     });
@@ -2136,7 +2136,9 @@ fn worker_command(
             args.push(prompt);
         }
         Agent::Pi => {
-            args.push("-p".into());
+            if !interactive {
+                args.push("-p".into());
+            }
             if let Session::New(id) | Session::Resume(id) = session {
                 args.extend(["--session-id".into(), id]);
             }
@@ -2164,6 +2166,7 @@ fn worker_command(
 }
 
 fn run_worker(agent: Agent, opts: &HashMap<String, String>) -> Result<(), String> {
+    use std::os::unix::process::CommandExt as _;
     let interactive = opts.contains_key("interactive");
     let tuning = Tuning::from_opts(opts)?;
     let brief_path = std::env::var("RYUGU_BRIEF_PATH").unwrap_or_default();
@@ -2182,6 +2185,19 @@ fn run_worker(agent: Agent, opts: &HashMap<String, String>) -> Result<(), String
         worker_prompt(&title, &brief),
         &cli,
     )?;
+    let mut env = Vec::new();
+    if agent == Agent::Pi {
+        let extension = write_beside_brief(&brief_path, "ryugu-pi-extension.ts", PI_EXTENSION)?;
+        // Before the `--` that ends pi's options.
+        let at = args.len() - 2;
+        args.splice(at..at, ["-e".to_owned(), extension]);
+        env.push(("RYUGU_CLI", cli.clone()));
+        env.push(("RYUGU_PI_INTERACTIVE", u8::from(interactive).to_string()));
+        let approvals = !opts.contains_key("no-inbox-approvals");
+        env.push(("RYUGU_PI_APPROVALS", u8::from(approvals).to_string()));
+    } else if opts.contains_key("no-inbox-approvals") {
+        return Err("--no-inbox-approvals applies only to --agent pi".into());
+    }
     if agent == Agent::Claude {
         let home = std::env::var("HOME").unwrap_or_default();
         let mut settings = std::env::var("RYUGU_CLAUDE_SETTINGS")
@@ -2193,7 +2209,34 @@ fn run_worker(agent: Agent, opts: &HashMap<String, String>) -> Result<(), String
             args.extend(["--settings".into(), settings]);
         }
     }
-    exec_agent(&args[0], &args[1..])
+    let err = std::process::Command::new(&args[0])
+        .args(&args[1..])
+        .envs(env)
+        .exec();
+    Err(format!("cannot exec {}: {err}", args[0]))
+}
+
+const PI_EXTENSION: &str = include_str!("pi_extension.ts");
+
+/// Writes a file the tool loads into the attempt's own directory,
+/// readable only by the user.
+fn write_beside_brief(brief_path: &str, name: &str, text: &str) -> Result<String, String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = Path::new(brief_path)
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or(format!("RYUGU_BRIEF_PATH is not set; cannot place {name}"))?;
+    let path = dir.join(name);
+    let _ = std::fs::remove_file(&path);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(path.to_string_lossy().into_owned())
 }
 
 /// Where skills can be installed: each tool's own directory, and the
@@ -2890,10 +2933,9 @@ mod tests {
         assert!(vibe(new()).contains(&"--model".to_owned()));
         assert!(!vibe(resume()).contains(&"--model".to_owned()));
 
-        for agent in [Agent::Pi, Agent::Vibe] {
-            let refused = worker_command(agent, true, &plain, Session::None, "p".into(), "c");
-            assert!(refused.is_err(), "{agent:?}");
-        }
+        assert_eq!(run(Agent::Pi, true, new()), "pi --session-id s1 -- p");
+        let refused = worker_command(Agent::Vibe, true, &plain, Session::None, "p".into(), "c");
+        assert!(refused.is_err());
     }
 
     #[test]

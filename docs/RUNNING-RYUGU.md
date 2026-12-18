@@ -64,6 +64,7 @@ than the tool's defaults:
     "codex": ["ryugu-cli", "worker", "--agent", "codex", "--effort", "high"],
     "codex-interactive": ["ryugu-cli", "worker", "--agent", "codex", "--interactive"],
     "pi": ["ryugu-cli", "worker", "--agent", "pi", "--model", "anthropic/claude-sonnet-5-5"],
+    "pi-interactive": ["ryugu-cli", "worker", "--agent", "pi", "--interactive"],
     "vibe": ["ryugu-cli", "worker", "--agent", "vibe"]
   }
 }
@@ -78,9 +79,15 @@ Rex backend every worker runs in a Rex session, whichever tool it is.
 | | Claude Code | Codex | pi | Mistral Vibe |
 |---|---|---|---|---|
 | Chief | no tools | read-only sandbox, without your config | no tools, extensions or MCP | approval policy `ask`: nothing that needs approval runs |
-| Worker approvals | Inbox | Inbox (writes inside the workspace need none) | pi's own settings and extensions | Vibe's own approval policy |
+| Worker approvals | Inbox | Inbox (writes inside the workspace need none) | Inbox for shell commands, writes outside the workspace and other tools | Vibe's own approval policy |
 | Follow-up in the same session | yes | yes | yes | yes (model and effort stay as first set) |
-| `--interactive` | yes | yes | no | no |
+| `--interactive` | yes | yes | yes | no |
+
+pi has no approval prompts of its own, so the worker loads a small
+extension that asks the Inbox. If you already confine pi another way,
+`--no-inbox-approvals` leaves the asking out. Codex shows its own
+folder-trust question in the terminal the first time it runs in a
+directory; answer it there.
 
 Report summaries and the usage meter are described for Claude Code
 below; summaries work on every tool, the usage meter only for Claude

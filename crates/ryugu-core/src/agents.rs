@@ -47,7 +47,7 @@ impl Agent {
     /// ends, which an interactive worker needs to give its slot back.
     #[must_use]
     pub fn interactive(self) -> bool {
-        matches!(self, Self::Claude | Self::Codex)
+        matches!(self, Self::Claude | Self::Codex | Self::Pi)
     }
 }
 
@@ -133,7 +133,7 @@ mod tests {
                 &["ryugu-cli", "worker", "--agent=pi", "--model", "x"],
                 Some((Agent::Pi, worker, false)),
             ),
-            // Vibe has no signal for the end of a turn.
+            // Vibe gives Ryugu no signal for the end of a turn.
             (
                 &["ryugu-cli", "worker", "--agent", "vibe", "--interactive"],
                 Some((Agent::Vibe, worker, false)),

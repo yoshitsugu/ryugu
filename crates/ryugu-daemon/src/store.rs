@@ -2639,6 +2639,27 @@ impl Store {
             [attempt], |r|Ok(json!({"title":r.get::<_,String>(0)?,"summary":r.get::<_,String>(1)?,"issues":r.get::<_,Option<String>>(2)?}))).optional()?)
     }
 
+    /// Task context for the daemon-enqueued PR review: the original
+    /// intent, where the author ran, and its space.
+    pub fn attempt_task_context(&self, attempt: &str) -> StoreResult<Option<Value>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT t.title,t.brief,t.repo_path,a.host,COALESCE(w.space_id,'space_default')
+             FROM attempts a JOIN tasks t ON t.id=a.task_id
+             LEFT JOIN workers w ON w.id=t.worker_id WHERE a.id=?1",
+                [attempt],
+                |r| {
+                    Ok(
+                        json!({"title":r.get::<_,String>(0)?,"brief":r.get::<_,String>(1)?,
+                "repo_path":r.get::<_,Option<String>>(2)?,"host":r.get::<_,Option<String>>(3)?,
+                "space_id":r.get::<_,String>(4)?}),
+                    )
+                },
+            )
+            .optional()?)
+    }
+
     pub fn save_digest(&mut self, attempt: &str, digest: &Value) -> StoreResult<()> {
         let tx = self
             .conn

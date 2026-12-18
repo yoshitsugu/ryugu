@@ -2404,22 +2404,169 @@ impl Store {
         let Some(space) = self.task_space(&task)? else {
             return rejected("not_found", "worker task not found");
         };
-        self.add_todo(&space, title)
+        self.add_todo(&space, title, None)
     }
 
-    pub fn add_todo(&mut self, space: &SpaceId, title: &str) -> StoreResult<Value> {
+    fn validate_todo_payload(payload: &Value) -> StoreResult<()> {
+        for key in ["body", "priority", "state"] {
+            if let Some(v) = payload.get(key) {
+                let Some(s) = v.as_str() else {
+                    return rejected("invalid_argument", format!("{key} must be a string"));
+                };
+                match key {
+                    "body" if s.len() > 16 * 1024 => {
+                        return rejected("invalid_argument", "body exceeds 16 KiB limit");
+                    }
+                    "priority" if !["A", "B", "C"].contains(&s) => {
+                        return rejected("invalid_argument", "priority must be A, B, or C");
+                    }
+                    "state" if !["todo", "waiting"].contains(&s) => {
+                        return rejected("invalid_argument", "state must be todo or waiting");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(v) = payload.get("links") {
+            let Some(arr) = v.as_array() else {
+                return rejected("invalid_argument", "links must be an array");
+            };
+            if arr.len() > 16 {
+                return rejected("invalid_argument", "links accepts at most 16 entries");
+            }
+            for link in arr {
+                let Some(s) = link.as_str() else {
+                    return rejected("invalid_argument", "links entries must be strings");
+                };
+                if s.len() > 2 * 1024 {
+                    return rejected("invalid_argument", "link exceeds 2 KiB limit");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn add_todo(
+        &mut self,
+        space: &SpaceId,
+        title: &str,
+        extra: Option<&Value>,
+    ) -> StoreResult<Value> {
         let title = title.trim();
         if title.is_empty() {
             return rejected("invalid_argument", "TODO title is required");
         }
-        self.open_inbox_item(
-            Some(space),
-            None,
-            None,
-            "todo",
-            &json!({"summary": title}),
-            None,
-        )
+        let mut payload = json!({"summary": title});
+        if let Some(extra) = extra {
+            let Some(map) = extra.as_object() else {
+                return rejected("invalid_argument", "extra must be a JSON object");
+            };
+            for key in map.keys() {
+                if !["body", "priority", "state", "links"].contains(&key.as_str()) {
+                    return rejected("invalid_argument", format!("unknown field: {key}"));
+                }
+            }
+            for key in ["body", "priority", "state", "links"] {
+                if let Some(v) = map.get(key)
+                    && !v.is_null()
+                {
+                    payload[key] = v.clone();
+                }
+            }
+        }
+        Self::validate_todo_payload(&payload)?;
+        self.open_inbox_item(Some(space), None, None, "todo", &payload, None)
+    }
+
+    pub fn update_todo(
+        &mut self,
+        space: &SpaceId,
+        request_id: &str,
+        expected_revision: i64,
+        fields: &Value,
+    ) -> StoreResult<Value> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::require_space(&tx, space)?;
+
+        let row = tx
+            .query_row(
+                "SELECT payload_json, revision, status FROM inbox_items
+                 WHERE request_id=?1 AND kind='todo'
+                   AND COALESCE(space_id,(SELECT w.space_id FROM tasks t JOIN workers w ON t.worker_id=w.id WHERE t.id=inbox_items.task_id))=?2",
+                params![request_id, space.as_str()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((payload_json, revision, status)) = row else {
+            return rejected("not_found", "TODO not found in this space");
+        };
+        if status != "open" {
+            return rejected("conflict", format!("TODO already {status}"));
+        }
+        if revision != expected_revision {
+            return rejected(
+                "stale_revision",
+                format!("revision {expected_revision} != current {revision}; reload"),
+            );
+        }
+
+        let mut payload: Value = match serde_json::from_str(&payload_json) {
+            Ok(v) => v,
+            Err(_) => return rejected("invalid_state", "corrupt payload"),
+        };
+        if !payload.is_object() {
+            return rejected("invalid_state", "corrupt payload: not an object");
+        }
+        let Some(obj) = fields.as_object() else {
+            return rejected("invalid_argument", "fields must be a JSON object");
+        };
+
+        for key in obj.keys() {
+            if !["body", "priority", "state", "links"].contains(&key.as_str()) {
+                return rejected("invalid_argument", format!("unknown field: {key}"));
+            }
+        }
+
+        for key in ["body", "priority", "state", "links"] {
+            if let Some(v) = obj.get(key) {
+                if v.is_null() {
+                    if let Value::Object(ref mut p) = payload {
+                        p.remove(key);
+                    }
+                } else {
+                    payload[key] = v.clone();
+                }
+            }
+        }
+
+        Self::validate_todo_payload(&payload)?;
+
+        let changed = tx.execute(
+            "UPDATE inbox_items SET payload_json=?2, revision=revision+1
+             WHERE request_id=?1 AND revision=?3 AND status='open' AND kind='todo'
+               AND COALESCE(space_id,(SELECT w.space_id FROM tasks t JOIN workers w ON t.worker_id=w.id WHERE t.id=inbox_items.task_id))=?4",
+            params![request_id, payload.to_string(), expected_revision, space.as_str()],
+        )?;
+        if changed == 0 {
+            return rejected("conflict", "TODO was updated concurrently");
+        }
+
+        Self::event(
+            &tx,
+            "todo_updated",
+            &json!({"request_id": request_id, "actor": "operator"}),
+        )?;
+        tx.commit()?;
+        Ok(json!({"ok": true}))
     }
 
     fn open_inbox_item(
@@ -6488,7 +6635,7 @@ mod tests {
     fn todo_reminder_is_scoped_and_returns_without_a_worker_or_alert() {
         let mut s = Store::open_in_memory().unwrap();
         let work = space(&mut s, "Work");
-        let todo = s.add_todo(&work, "later").unwrap();
+        let todo = s.add_todo(&work, "later", None).unwrap();
         let id = todo["request_id"].as_str().unwrap();
         let until = now_secs() + 28 * 86400;
         assert!(s.remind(&d(), id, 1, until).is_err());
@@ -6519,12 +6666,12 @@ mod tests {
     fn todos_belong_to_one_space_without_workers_or_notifications() {
         let mut s = Store::open_in_memory().unwrap();
         let work = space(&mut s, "Work");
-        assert!(s.add_todo(&work, "  ").is_err());
+        assert!(s.add_todo(&work, "  ", None).is_err());
         assert!(
             s.ask_human(None, None, "todo", &reception_payload(), None)
                 .is_err()
         );
-        let result = s.add_todo(&work, "  予定を確認  ").unwrap();
+        let result = s.add_todo(&work, "  予定を確認  ", None).unwrap();
         let id = result["request_id"].as_str().unwrap();
         let snap = s.snapshot(&work).unwrap();
         let item = &snap["inbox"][0];
@@ -7817,5 +7964,135 @@ mod tests {
         };
         assert_eq!(status(&reported.task_id), "done");
         assert_eq!(status(&silent.task_id), "failed");
+    }
+
+    #[test]
+    fn todo_add_with_extended_payload_and_update_with_revision() {
+        let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
+
+        let extra = json!({
+            "body": "# Detail\nSome markdown body",
+            "priority": "A",
+            "state": "waiting",
+            "links": ["https://example.com/1"]
+        });
+        let result = s.add_todo(&work, "Extended TODO", Some(&extra)).unwrap();
+        let id = result["request_id"].as_str().unwrap();
+
+        let snap = s.snapshot(&work).unwrap();
+        let item = &snap["inbox"][0];
+        assert_eq!(item["payload"]["summary"], "Extended TODO");
+        assert_eq!(item["payload"]["body"], "# Detail\nSome markdown body");
+        assert_eq!(item["payload"]["priority"], "A");
+        assert_eq!(item["payload"]["state"], "waiting");
+        assert_eq!(item["payload"]["links"][0], "https://example.com/1");
+        assert_eq!(item["revision"], 1);
+
+        let fields = json!({"priority": "B", "state": "todo"});
+        s.update_todo(&work, id, 1, &fields).unwrap();
+
+        let snap = s.snapshot(&work).unwrap();
+        let item = &snap["inbox"][0];
+        assert_eq!(item["payload"]["priority"], "B");
+        assert_eq!(item["payload"]["state"], "todo");
+        assert_eq!(item["payload"]["body"], "# Detail\nSome markdown body");
+        assert_eq!(item["revision"], 2);
+
+        let stale = json!({"priority": "C"});
+        assert!(s.update_todo(&work, id, 1, &stale).is_err());
+
+        let clear = json!({"body": null, "links": null});
+        s.update_todo(&work, id, 2, &clear).unwrap();
+        let snap = s.snapshot(&work).unwrap();
+        let item = &snap["inbox"][0];
+        assert!(item["payload"].get("body").is_none());
+        assert!(item["payload"].get("links").is_none());
+        assert_eq!(item["payload"]["priority"], "B");
+        assert_eq!(item["revision"], 3);
+    }
+
+    #[test]
+    fn todo_add_validates_extended_fields() {
+        let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
+
+        let bad_priority = json!({"priority": "X"});
+        assert!(s.add_todo(&work, "test", Some(&bad_priority)).is_err());
+
+        let bad_state = json!({"state": "invalid"});
+        assert!(s.add_todo(&work, "test", Some(&bad_state)).is_err());
+
+        let long_body = json!({"body": "x".repeat(16 * 1024 + 1)});
+        assert!(s.add_todo(&work, "test", Some(&long_body)).is_err());
+
+        let ok_body = json!({"body": "x".repeat(16 * 1024)});
+        assert!(s.add_todo(&work, "test", Some(&ok_body)).is_ok());
+
+        let numeric_priority = json!({"priority": 123});
+        assert!(s.add_todo(&work, "test", Some(&numeric_priority)).is_err());
+
+        let numeric_state = json!({"state": 42});
+        assert!(s.add_todo(&work, "test", Some(&numeric_state)).is_err());
+
+        let numeric_body = json!({"body": 123});
+        assert!(s.add_todo(&work, "test", Some(&numeric_body)).is_err());
+
+        let non_array_links = json!({"links": "https://example.com"});
+        assert!(s.add_todo(&work, "test", Some(&non_array_links)).is_err());
+
+        let non_string_link_entry = json!({"links": [123]});
+        assert!(
+            s.add_todo(&work, "test", Some(&non_string_link_entry))
+                .is_err()
+        );
+
+        let non_object_extra = json!("not an object");
+        assert!(s.add_todo(&work, "test", Some(&non_object_extra)).is_err());
+
+        let too_many_links = json!({"links": vec!["https://example.com"; 17]});
+        assert!(s.add_todo(&work, "test", Some(&too_many_links)).is_err());
+
+        let long_link = json!({"links": ["x".repeat(2 * 1024 + 1)]});
+        assert!(s.add_todo(&work, "test", Some(&long_link)).is_err());
+
+        let unknown_key = json!({"prioriy": "A"});
+        assert!(s.add_todo(&work, "test", Some(&unknown_key)).is_err());
+    }
+
+    #[test]
+    fn todo_update_rejects_wrong_space_and_non_todo() {
+        let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
+        let other = space(&mut s, "Other");
+
+        let result = s.add_todo(&work, "TODO", None).unwrap();
+        let id = result["request_id"].as_str().unwrap();
+
+        let fields = json!({"priority": "A"});
+        assert!(s.update_todo(&other, id, 1, &fields).is_err());
+        assert!(s.update_todo(&work, "nonexistent", 1, &fields).is_err());
+
+        s.answer_inbox(id, 1, &json!({"done": true}), "operator")
+            .unwrap();
+        assert!(s.update_todo(&work, id, 2, &fields).is_err());
+    }
+
+    #[test]
+    fn todo_update_rejects_unknown_fields_and_bad_types() {
+        let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
+
+        let result = s.add_todo(&work, "TODO", None).unwrap();
+        let id = result["request_id"].as_str().unwrap();
+
+        let unknown = json!({"summary": "new title"});
+        assert!(s.update_todo(&work, id, 1, &unknown).is_err());
+
+        let numeric_priority = json!({"priority": 123});
+        assert!(s.update_todo(&work, id, 1, &numeric_priority).is_err());
+
+        let non_array_links = json!({"links": "not an array"});
+        assert!(s.update_todo(&work, id, 1, &non_array_links).is_err());
     }
 }

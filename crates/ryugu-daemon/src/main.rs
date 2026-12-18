@@ -2398,15 +2398,42 @@ fn handle_method(
                         "worker TODOs use the worker's space".into(),
                     ));
                 }
+                if params.get("extra").is_some() {
+                    return Err((
+                        "invalid_argument",
+                        "worker TODOs do not support extended fields".into(),
+                    ));
+                }
                 return daemon
                     .lock_store()
                     .add_worker_todo(param_str(params, "attempt_id")?, worker_token, title)
                     .map_err(store_err);
             }
             let space = param_space(daemon, params)?;
+            let extra = params.get("extra").cloned();
             daemon
                 .lock_store()
-                .add_todo(&space, title)
+                .add_todo(&space, title, extra.as_ref())
+                .map_err(store_err)
+        }
+        "update_todo" => {
+            require(role, &[Role::Operator])?;
+            let request_id = param_str(params, "request_id")?;
+            let revision = params
+                .get("expected_revision")
+                .and_then(serde_json::Value::as_i64)
+                .ok_or((
+                    "invalid_argument",
+                    "params.expected_revision required".into(),
+                ))?;
+            let fields = params.get("fields").cloned().unwrap_or(Value::Null);
+            if fields.is_null() {
+                return Err(("invalid_argument", "params.fields required".into()));
+            }
+            let space = param_space(daemon, params)?;
+            daemon
+                .lock_store()
+                .update_todo(&space, request_id, revision, &fields)
                 .map_err(store_err)
         }
         "answer_questions" | "propose_plan" | "decide_plan" | "set_reminder" | "check_result"
@@ -3057,8 +3084,9 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
             }
             Some("add_todo") => {
                 let title = action["title"].as_str().unwrap_or("").trim();
+                let extra = action.get("extra").cloned();
                 let mut store = daemon.lock_store();
-                let body = match store.add_todo(space, title) {
+                let body = match store.add_todo(space, title, extra.as_ref()) {
                     Ok(_) => format!("TODO added: {title}"),
                     Err(e) => format!("Could not add TODO: {e}"),
                 };

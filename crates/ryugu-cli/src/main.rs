@@ -87,7 +87,8 @@ fn usage() {
          \x20         space-archive|space-unarchive --space N | space-move-worker --worker ID --space N\n\
          \x20         detail-config [--sections summary,result,brief | --reset]\n\
          \x20         status | inbox | events [--since N]\n\
-         \x20         todo-add --title TEXT [--space NAME] | todo-done --request ID --revision N\n\
+         \x20         todo-add --title TEXT [--body TEXT] [--priority A|B|C] [--state todo|waiting] [--link URL] [--space NAME] | todo-done --request ID --revision N\n\
+         \x20         todo-update --request ID --revision N [--body TEXT] [--priority A|B|C] [--state todo|waiting] [--link URL] [--space NAME]\n\
          \x20         answer --request ID --revision N (--decision allow|deny | --text TEXT)\n\
          \x20         cancel|hold|resume|retry|end-standby --task ID\n\
          \x20         priority --task ID --priority N\n\
@@ -188,6 +189,23 @@ fn in_space(opts: &HashMap<String, String>, mut params: Value) -> Value {
         params["space"] = json!(space);
     }
     params
+}
+
+fn todo_fields(opts: &HashMap<String, String>) -> serde_json::Map<String, Value> {
+    let mut fields = serde_json::Map::new();
+    if let Some(body) = opts.get("body") {
+        fields.insert("body".into(), json!(body));
+    }
+    if let Some(priority) = opts.get("priority") {
+        fields.insert("priority".into(), json!(priority));
+    }
+    if let Some(state) = opts.get("state") {
+        fields.insert("state".into(), json!(state));
+    }
+    if let Some(link) = opts.get("link") {
+        fields.insert("links".into(), json!([link]));
+    }
+    fields
 }
 
 /// Fields of `space-add` and `space-set`, as the daemon names them.
@@ -565,18 +583,48 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             Ok(())
         }
         "todo-add" => {
-            let params = json!({"title": need(opts,"title")?});
+            let mut params = json!({"title": need(opts,"title")?});
+            let extra = todo_fields(opts);
+            let has_extra = !extra.is_empty();
+            if has_extra {
+                params["extra"] = Value::Object(extra);
+            }
             let added = if std::env::var_os("RYUGU_ATTEMPT_ID").is_some()
                 || std::env::var_os("RYUGU_CAPABILITY").is_some()
             {
                 if opts.contains_key("space") {
                     return Err("worker TODOs use the worker's space".into());
                 }
+                if has_extra {
+                    return Err("worker TODOs do not support extended fields".into());
+                }
                 worker("add_todo", params)?
             } else {
                 op("add_todo", &in_space(opts, params))?
             };
             println!("{}", added["request_id"].as_str().unwrap_or_default());
+            Ok(())
+        }
+        "todo-update" => {
+            let fields = todo_fields(opts);
+            if fields.is_empty() {
+                return Err(
+                    "at least one of --body, --priority, --state, --link is required".into(),
+                );
+            }
+            op(
+                "update_todo",
+                &in_space(
+                    opts,
+                    json!({
+                        "request_id": need(opts, "request")?,
+                        "expected_revision": need(opts, "revision")?
+                            .parse::<i64>().map_err(|_| "bad --revision")?,
+                        "fields": Value::Object(fields),
+                    }),
+                ),
+            )?;
+            println!("updated");
             Ok(())
         }
         "answer" | "todo-done" => {

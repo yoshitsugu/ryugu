@@ -1,0 +1,12 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "ryugu",
+  "version": "1.0.0",
+  "description": "Lets Ryugu workers ask the Ryugu Inbox before a tool acts, and tells Ryugu when an interactive worker's turn ends. Does nothing in a Vibe that Ryugu did not start.",
+  "extensions": {
+    "ai.mistral.vibe": {
+      "schemaVersion": 1,
+      "displayName": "Ryugu"
+    }
+  }
+}

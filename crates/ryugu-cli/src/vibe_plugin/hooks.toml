@@ -1,0 +1,28 @@
+# Installed by `ryugu-cli install-skills --agent vibe`. Every hook exits at
+# once unless `ryugu-cli worker --agent vibe` started this Vibe, which runs
+# it with the auto-approve policy: the approve hook is what asks first.
+
+[[hooks]]
+name = "approve"
+type = "pre_tool"
+strict = true
+timeout = 86400.0
+command = '[ -n "$RYUGU_VIBE_HOOKS" ] || exit 0; exec "$RYUGU_CLI" permission-hook --agent vibe'
+description = "Ask the Ryugu Inbox before a tool acts beyond reading and writing the workspace"
+
+[[hooks]]
+name = "session-start"
+type = "session_start"
+timeout = 30.0
+command = '[ -n "$RYUGU_VIBE_HOOKS" ] || exit 0; exec "$RYUGU_CLI" "session-${RYUGU_VIBE_HOOKS}-hook" --agent vibe'
+description = "Note the session so a follow-up resumes it"
+
+# Not post_agent: a later hook may still send the turn back, and a
+# queued message starts the next turn at once.
+[[hooks]]
+name = "turn-end"
+type = "notification"
+match = "re:turn_completed|turn_failed"
+timeout = 30.0
+command = '[ "$RYUGU_VIBE_HOOKS" = start ] || exit 0; exec "$RYUGU_CLI" stop-hook'
+description = "Give an interactive worker's slot back when its turn has ended"

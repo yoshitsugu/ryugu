@@ -42,13 +42,6 @@ impl Agent {
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|agent| agent.name() == name)
     }
-
-    /// Whether Ryugu can tell when a turn of the tool's own terminal UI
-    /// ends, which an interactive worker needs to give its slot back.
-    #[must_use]
-    pub fn signals_turn_end(self) -> bool {
-        matches!(self, Self::Claude | Self::Codex | Self::Pi)
-    }
 }
 
 /// Recognizes `ryugu-cli worker|manager --agent NAME`, the older
@@ -104,9 +97,7 @@ pub fn identify<S: AsRef<str>>(argv: &[S]) -> Option<Command> {
             }
         }
     };
-    let interactive = agent.signals_turn_end()
-        && role == Role::Worker
-        && argv.iter().any(|arg| asks_interactive(arg.as_ref()));
+    let interactive = role == Role::Worker && argv.iter().any(|arg| asks_interactive(arg.as_ref()));
     // A wrapper named like a subcommand runs who knows what.
     let role = own.then_some(role);
     Some(Command {
@@ -172,10 +163,9 @@ mod tests {
                 &["ryugu-cli", "worker", "--agent=pi", "--model", "x"],
                 Some((Agent::Pi, worker, false)),
             ),
-            // Vibe gives Ryugu no signal for the end of a turn.
             (
                 &["ryugu-cli", "worker", "--agent", "vibe", "--interactive"],
-                Some((Agent::Vibe, worker, false)),
+                Some((Agent::Vibe, worker, true)),
             ),
             (
                 &["ryugu-cli", "manager", "--model", "m", "--agent", "vibe"],
@@ -214,9 +204,6 @@ mod tests {
             assert_eq!(of(argv), want, "{argv:?}");
         }
         assert!(misconfigured(&["ryugu-cli", "worker"]).is_some());
-        assert!(
-            misconfigured(&["ryugu-cli", "worker", "--agent", "vibe", "--interactive"]).is_some()
-        );
         assert!(
             misconfigured(&["ryugu-cli", "manager", "--agent", "pi", "--interactive"]).is_some()
         );

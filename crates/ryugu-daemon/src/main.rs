@@ -4182,6 +4182,11 @@ fn prepare_and_spawn(daemon: &Daemon, claim: &Claim) -> Result<rex_adapter::Spaw
                 claim.claude_session_id.clone(),
             ),
             ("RYUGU_REX_SESSION".into(), claim.rex_session_label.clone()),
+            // Where a worker's hooks look for what to keep from it.
+            (
+                "RYUGU_STATE_DIR".into(),
+                daemon.cfg.state_dir.to_string_lossy().into_owned(),
+            ),
         ],
         correlation_id: claim.attempt_id.clone(),
         session_label: Some(claim.rex_session_label.clone()),
@@ -4374,6 +4379,7 @@ fn prepare_remote_and_spawn(
         ("RYUGU_CLAUDE_SESSION_ID", claim.claude_session_id.as_str()),
         ("RYUGU_REX_SESSION", claim.rex_session_label.as_str()),
         ("RYUGU_EXIT_FILE", exit_file.as_str()),
+        ("RYUGU_STATE_DIR", state_dir.as_str()),
     ];
     let mut env_body = String::new();
     for (k, v) in &env {
@@ -4604,11 +4610,10 @@ mod tests {
         let interactive = argv(&["/usr/bin/ryugu-cli", "claude-worker", "--interactive"]);
         let print = argv(&["ryugu-cli", "claude-worker"]);
         let codex = argv(&["ryugu-cli", "worker", "--agent", "codex", "--interactive"]);
-        let vibe = argv(&["ryugu-cli", "worker", "--agent", "vibe", "--interactive"]);
+        let manager = argv(&["ryugu-cli", "manager", "--agent", "vibe", "--interactive"]);
         assert!(is_interactive_worker(&interactive));
         assert!(is_interactive_worker(&codex));
         assert!(!is_interactive_worker(&print));
-        assert!(!is_interactive_worker(&vibe));
         let check = |backend: &str, argvs: &[&Vec<String>]| {
             check_interactive_backend(backend, argvs.iter().map(|argv| argv.as_slice()))
         };
@@ -4616,8 +4621,8 @@ mod tests {
         assert!(check("rex", &[&interactive]).is_ok());
         assert!(check("process", &[&codex]).is_err());
         assert!(check("process", &[&print]).is_ok());
-        // Refused on any backend: nothing would end its turns.
-        assert!(check("rex", &[&print, &vibe]).is_err());
+        // Chief runs one turn at a time, never interactively.
+        assert!(check("rex", &[&print, &manager]).is_err());
     }
 
     #[test]

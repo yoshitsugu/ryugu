@@ -106,7 +106,7 @@ fn usage() {
          \x20         rex-sessions [--host H] | adopt (--session LABEL | --current) [--name N] [--host H]\n\
          \x20         schedules | schedule-disable|schedule-enable|schedule-delete --schedule ID\n\
          \x20         worker|manager --agent claude|codex|pi|vibe [--model M] [--effort LEVEL] [--arg EXTRA]... (worker: [--interactive], pi: [--no-inbox-approvals])\n\
-         \x20         install-skills [--agent claude,codex,pi,agents] [--dir PATH] [--force]  (no target: show what is installed)\n\
+         \x20         install-skills [--agent claude,codex,pi,vibe,agents] [--dir PATH] [--force]  (no target: show what is installed)\n\
          worker:   ask-human --kind permission|question [--choices-json JSON] [--explanation-json JSON] --summary S --decision-needed D\n\
          \x20                  --background B --impact I --recommendation R [--wait]\n\
          \x20         report-result --summary S [--preview-json JSON] [--changed C] [--tests T] [--open-issues O]\n\
@@ -908,7 +908,13 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
         }
 
         "permission-hook" => {
-            permission_hook();
+            match opts.get("agent") {
+                Some(_) => match agent_of("hook", opts)? {
+                    agent @ (Agent::Vibe | Agent::Pi) => tool_hook(agent),
+                    _ => return Err("permission-hook --agent takes vibe or pi".into()),
+                },
+                None => permission_hook(),
+            }
             Ok(())
         }
         "worker" | "claude-worker" => run_worker(agent_of(cmd, opts)?, opts),
@@ -1688,23 +1694,33 @@ fn permission_hook() {
     let Ok(data) = serde_json::from_str::<Value>(&input) else {
         return;
     };
-    let tool = data["tool_name"].as_str().unwrap_or("tool");
     let keys: Vec<&str> = data
         .as_object()
         .map_or_default(|o| o.keys().map(std::string::String::as_str).collect());
-    hook_log(&format!("hook fired: tool={tool} keys={keys:?}"));
-    if let Some(command) = data["tool_input"]["command"].as_str()
-        && own_command(command)
-    {
-        hook_log("hook decision: allowed a worker command of ryugu-cli without asking");
+    hook_log(&format!(
+        "hook fired: tool={} keys={keys:?}",
+        data["tool_name"].as_str().unwrap_or("tool")
+    ));
+    if let Some(decision) = inbox_decision(&data) {
         println!(
             "{}",
             json!({"hookSpecificOutput": {
                 "hookEventName": "PermissionRequest",
-                "decision": {"behavior": "allow"},
+                "decision": decision,
             }})
         );
-        return;
+    }
+}
+
+/// The Inbox's answer to a tool call, as a `PermissionRequest`
+/// decision; None when there is no answer.
+fn inbox_decision(data: &Value) -> Option<Value> {
+    let tool = data["tool_name"].as_str().unwrap_or("tool");
+    if let Some(command) = data["tool_input"]["command"].as_str()
+        && own_command(command)
+    {
+        hook_log("hook decision: allowed a worker command of ryugu-cli without asking");
+        return Some(json!({"behavior": "allow"}));
     }
     let (detail, truncated) = card_detail(&data["tool_input"]);
     let title = std::env::var("RYUGU_TASK_TITLE").unwrap_or_default();
@@ -1720,16 +1736,12 @@ fn permission_hook() {
         "impact": format!("Runs {tool} in the task worktree. Input: {detail}"),
         "recommendation": recommendation,
     });
-    let Ok(r) = worker(
+    let r = worker(
         "ask_human",
         json!({"kind": "permission", "payload": payload}),
-    ) else {
-        return;
-    };
-    let request_id = r["request_id"].as_str().unwrap_or("");
-    let Ok(answer) = wait_answer(request_id) else {
-        return;
-    };
+    )
+    .ok()?;
+    let answer = wait_answer(r["request_id"].as_str().unwrap_or("")).ok()?;
     let inner = if answer.get("answer").is_some() {
         &answer["answer"]
     } else {
@@ -1737,15 +1749,170 @@ fn permission_hook() {
     };
     let decision = hook_decision(inner);
     hook_log(&format!("hook decision: {decision:?}"));
-    if let Some(decision) = decision {
-        println!(
-            "{}",
-            json!({"hookSpecificOutput": {
-                "hookEventName": "PermissionRequest",
-                "decision": decision,
-            }})
-        );
+    decision
+}
+
+/// Tool hook of a worker whose tool has no approvals of its own that
+/// Ryugu can use: Vibe's `pre_tool` (Vibe runs under auto-approve) and
+/// pi's extension. This is the only thing that asks, so it answers every
+/// call, and a failure to answer denies.
+fn tool_hook(agent: Agent) {
+    use std::io::Read as _;
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    let reply = match serde_json::from_str::<Value>(&input) {
+        Ok(data) => tool_reply(agent, &data, inbox_decision),
+        Err(_) => json!({"decision": "deny", "reason": "Unreadable tool call."}),
+    };
+    println!("{reply}");
+}
+
+/// The hook's answer, in Vibe's form, which pi's extension reads too.
+fn tool_reply(
+    agent: Agent,
+    data: &Value,
+    ask_inbox: impl FnOnce(&Value) -> Option<Value>,
+) -> Value {
+    let reason = match tool_verdict(agent, data) {
+        Verdict::Pass => return json!({"decision": "allow"}),
+        Verdict::Deny => "Ryugu's own files are not available to workers.",
+        Verdict::Ask => match ask_inbox(data) {
+            Some(decision) if decision["behavior"] == "allow" => {
+                return json!({"decision": "allow"});
+            }
+            Some(decision) => {
+                let reason = decision["message"].as_str();
+                return json!({
+                    "decision": "deny",
+                    "reason": reason.unwrap_or("Not approved in the Ryugu Inbox."),
+                });
+            }
+            None => "No answer from the Ryugu Inbox.",
+        },
+    };
+    json!({"decision": "deny", "reason": reason})
+}
+
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Pass,
+    Deny,
+    Ask,
+}
+
+/// Reading, the tool's own bookkeeping and writing inside the workspace
+/// go ahead; anything else, a shell command or a tool not named here,
+/// asks.
+fn tool_verdict(agent: Agent, data: &Value) -> Verdict {
+    let Some(cwd) = data["cwd"]
+        .as_str()
+        .map(Path::new)
+        .filter(|cwd| cwd.is_absolute())
+    else {
+        return Verdict::Ask;
+    };
+    let cwd = real_path(cwd);
+    let input = &data["tool_input"];
+    let path = match input["file_path"].as_str().or(input["path"].as_str()) {
+        Some(path) if ambiguous(path) => return Verdict::Ask,
+        Some(path) => real_path(&lexical_path(&cwd, path)),
+        None => cwd.clone(),
+    };
+    let inside = path.strip_prefix(&cwd).ok();
+    if inside.is_none() && is_ryugu_own(&path) {
+        return Verdict::Deny;
     }
+    // Settings a tool or git reads from the workspace run code later,
+    // outside of any approval.
+    let writable = inside.is_some_and(|rest| {
+        !rest.components().next().is_some_and(|first| {
+            [".git", ".vibe", ".pi", ".agents", ".claude", ".codex"]
+                .iter()
+                .any(|dir| first.as_os_str() == *dir)
+        })
+    });
+    let tool = data["tool_name"].as_str().unwrap_or_default();
+    let (reads, writes): (&[&str], &[&str]) = match agent {
+        // The calls Vibe itself never asks about, which only observe or
+        // stop what an approved call started, or coordinate subagents
+        // that run under this same hook.
+        Agent::Vibe => (
+            &[
+                "file_system.read_file",
+                "skill.read",
+                "process.output",
+                "process.list",
+                "process.stop",
+                "self.wait",
+                "self.sleep",
+                "agents.list",
+                "agents.list_configs",
+                "agents.spawn",
+                "vibe.todo",
+                "vibe.unified_harness_scratchpad",
+            ],
+            &["file_system.write_file", "file_system.edit"],
+        ),
+        Agent::Pi => (&["read", "grep", "find", "ls"], &["write", "edit"]),
+        Agent::Claude | Agent::Codex => (&[], &[]),
+    };
+    if reads.contains(&tool) || (writable && writes.contains(&tool)) {
+        Verdict::Pass
+    } else {
+        Verdict::Ask
+    }
+}
+
+/// A path the tool may read differently from how it is read here:
+/// surrounding spaces, or another user's home.
+fn ambiguous(path: &str) -> bool {
+    path.trim() != path || (path.starts_with('~') && path != "~" && !path.starts_with("~/"))
+}
+
+/// `path` resolved against `cwd` without touching the file system, so
+/// a `..` cannot step out of the workspace unnoticed.
+fn lexical_path(cwd: &Path, path: &str) -> PathBuf {
+    use std::path::Component;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let path = match path.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
+        _ => path.to_owned(),
+    };
+    let mut full = PathBuf::new();
+    for part in cwd.join(path).components() {
+        match part {
+            Component::ParentDir => {
+                full.pop();
+            }
+            Component::CurDir => {}
+            part => full.push(part),
+        }
+    }
+    full
+}
+
+/// `path` with the symbolic links of its existing part resolved, so a
+/// link in the repository cannot lead a write or a read elsewhere.
+fn real_path(path: &Path) -> PathBuf {
+    for existing in path.ancestors() {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            let rest = path.strip_prefix(existing).unwrap_or(Path::new(""));
+            return if rest.as_os_str().is_empty() {
+                real
+            } else {
+                real.join(rest)
+            };
+        }
+    }
+    path.to_owned()
+}
+
+/// Ryugu's state and settings, which hold the tokens that answer the
+/// Inbox: a worker that could read them could approve itself.
+fn is_ryugu_own(path: &Path) -> bool {
+    [ryugu_client::state_dir(), ryugu_client::config_dir()]
+        .iter()
+        .any(|dir| path.starts_with(real_path(dir)))
 }
 
 /// What a worker is told to run to talk to Ryugu. A sandboxed tool has
@@ -2105,7 +2272,13 @@ fn worker_session(agent: Agent, interactive: bool, session: Option<(String, Path
             Ok(own_id) if !own_id.trim().is_empty() => Session::Resume(own_id.trim().to_owned()),
             _ => Session::None,
         },
-        Agent::Claude | Agent::Vibe => {
+        // Vibe's hook notes the session under Vibe's own ID once it has
+        // started; an empty note was not written by that hook.
+        Agent::Vibe => match std::fs::read_to_string(&marker) {
+            Ok(own_id) if !own_id.trim().is_empty() => Session::Resume(session),
+            _ => Session::New(session),
+        },
+        Agent::Claude => {
             if marker.exists() {
                 return Session::Resume(session);
             }
@@ -2165,13 +2338,7 @@ fn worker_command(
     session: Session,
     prompt: String,
     cli: &str,
-) -> Result<Vec<String>, String> {
-    if interactive && !agent.signals_turn_end() {
-        return Err(format!(
-            "{} has no signal for the end of a turn, so it cannot run as an interactive worker",
-            agent.name()
-        ));
-    }
+) -> Vec<String> {
     let own = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
     let mut args = own(&[agent.name()]);
     match agent {
@@ -2233,7 +2400,11 @@ fn worker_command(
             args.extend(["--".into(), prompt]);
         }
         Agent::Vibe => {
-            args.extend(["-p".into(), prompt, "--output".into(), "text".into()]);
+            // The plugin's approve hook asks the Inbox before each call.
+            args.extend(own(&["--approval-policy", "auto-approve"]));
+            if !interactive {
+                args.extend(own(&["--output", "text"]));
+            }
             // Vibe fixes the model and thinking level when a session
             // starts and refuses them on a later run.
             let resumed = matches!(session, Session::Resume(_));
@@ -2246,9 +2417,14 @@ fn worker_command(
                 args.extend(tuning.args(agent));
             }
             args.extend(tuning.extra.iter().cloned());
+            // Last, where no option can take the prompt for its own value.
+            if !interactive {
+                args.push("-p".into());
+            }
+            args.push(prompt);
         }
     }
-    Ok(args)
+    args
 }
 
 fn run_worker(agent: Agent, opts: &HashMap<String, String>) -> Result<(), String> {
@@ -2277,7 +2453,7 @@ fn run_worker(agent: Agent, opts: &HashMap<String, String>) -> Result<(), String
         session,
         worker_prompt(&title, &brief),
         &cli,
-    )?;
+    );
     let mut env = Vec::new();
     if agent == Agent::Pi {
         let extension = write_beside_brief(&brief_path, "ryugu-pi-extension.ts", PI_EXTENSION)?;
@@ -2290,6 +2466,19 @@ fn run_worker(agent: Agent, opts: &HashMap<String, String>) -> Result<(), String
         env.push(("RYUGU_PI_APPROVALS", u8::from(approvals).to_string()));
     } else if opts.contains_key("no-inbox-approvals") {
         return Err("--no-inbox-approvals applies only to --agent pi".into());
+    }
+    if agent == Agent::Vibe {
+        let plugin =
+            vibe_plugin_dir().ok_or("HOME is not set, so Vibe's plugins cannot be found")?;
+        vibe_plugin_ready(&plugin)?;
+        // A trusted workspace's plugin of the same name replaces ours.
+        if Path::new(".vibe/plugins/ryugu").exists() {
+            return Err("this workspace has its own .vibe/plugins/ryugu, which would replace Ryugu's approve hook".into());
+        }
+        env.push(("VIBE_ENABLED_PLUGINS", vibe_enabled_plugins()));
+        env.push(("RYUGU_CLI", cli.clone()));
+        let hooks = if interactive { "start" } else { "mark" };
+        env.push(("RYUGU_VIBE_HOOKS", hooks.to_owned()));
     }
     if agent == Agent::Claude {
         let home = std::env::var("HOME").unwrap_or_default();
@@ -2310,6 +2499,55 @@ fn run_worker(agent: Agent, opts: &HashMap<String, String>) -> Result<(), String
 }
 
 const PI_EXTENSION: &str = include_str!("pi_extension.ts");
+
+/// The environment's list outranks the user's and the project's config,
+/// so a plugin switched off there still runs for a worker.
+fn vibe_enabled_plugins() -> String {
+    let mut names = std::env::var("VIBE_ENABLED_PLUGINS")
+        .ok()
+        .and_then(|list| serde_json::from_str::<Vec<String>>(&list).ok())
+        .unwrap_or_default();
+    if !names.iter().any(|name| name == "ryugu") {
+        names.push("ryugu".into());
+    }
+    json!(names).to_string()
+}
+
+/// Installed under Vibe's plugins by `install-skills --agent vibe`.
+const VIBE_PLUGIN: [(&str, &str); 2] = [
+    ("plugin.json", include_str!("vibe_plugin/plugin.json")),
+    (
+        "ai.mistral.vibe/hooks.toml",
+        include_str!("vibe_plugin/hooks.toml"),
+    ),
+];
+
+fn vibe_plugin_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("VIBE_HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+            Some(PathBuf::from(home).join(".vibe"))
+        })?;
+    Some(home.join("plugins/ryugu"))
+}
+
+/// Vibe runs a worker under auto-approve, which is safe only with this
+/// version's approve hook in place: without it nothing would ask.
+fn vibe_plugin_ready(dir: &Path) -> Result<(), String> {
+    for (file, text) in VIBE_PLUGIN {
+        let path = dir.join(file);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(text) {
+            return Err(format!(
+                "{} is missing or differs from this version; a Vibe worker needs it. \
+                 Run: ryugu-cli install-skills --agent vibe --force",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Writes a file the tool loads into the attempt's own directory,
 /// readable only by the user.
@@ -2334,7 +2572,7 @@ fn write_beside_brief(brief_path: &str, name: &str, text: &str) -> Result<String
 
 /// Where skills can be installed: each tool's own directory, and the
 /// one several tools read besides their own.
-const SKILL_TARGETS: [&str; 4] = ["claude", "codex", "pi", SHARED_SKILLS];
+const SKILL_TARGETS: [&str; 5] = ["claude", "codex", "pi", "vibe", SHARED_SKILLS];
 const SHARED_SKILLS: &str = "agents";
 
 /// `None` without a home directory: a relative path would make
@@ -2350,6 +2588,8 @@ fn skills_dir(target: &str) -> Option<PathBuf> {
         "claude" => own("CLAUDE_CONFIG_DIR", ".claude"),
         "codex" => own("CODEX_HOME", ".codex"),
         "pi" => own("PI_CODING_AGENT_DIR", ".pi/agent"),
+        // Vibe reads skills from its plugins, beside the plugin's hooks.
+        "vibe" => return vibe_plugin_dir().map(|dir| dir.join("skills")),
         SHARED_SKILLS => home.join(".agents"),
         _ => return None,
     };
@@ -2483,53 +2723,76 @@ fn manager_prompt(rules: &str, input: &str) -> String {
     }
 }
 
-/// Writes the built-in skills under `dir`. A file that already differs
-/// may be the user's edit, so it is kept unless `force`.
-fn write_skills(dir: &Path, force: bool) -> Result<Vec<PathBuf>, String> {
+/// What one install writes, by path under the directory it goes in.
+type Files = Vec<(PathBuf, &'static str)>;
+
+fn skill_files(under: &Path) -> Files {
+    skills::ALL
+        .iter()
+        .flat_map(|skill| {
+            skill
+                .files
+                .iter()
+                .map(move |(file, text)| (under.join(skill.name).join(file), *text))
+        })
+        .collect()
+}
+
+/// Where a target's files go, and which: Vibe takes skills only as part
+/// of a plugin, so its install is the whole plugin.
+fn install_set(target: &str) -> Option<(PathBuf, Files)> {
+    if target == "vibe" {
+        let mut files = skill_files(Path::new("skills"));
+        files.extend(VIBE_PLUGIN.map(|(file, text)| (PathBuf::from(file), text)));
+        return Some((vibe_plugin_dir()?, files));
+    }
+    Some((skills_dir(target)?, skill_files(Path::new(""))))
+}
+
+/// Writes `files` under `dir`. A file that already differs may be the
+/// user's edit, so it is kept unless `force`.
+fn write_files(dir: &Path, files: &Files, force: bool) -> Result<Vec<PathBuf>, String> {
     let mut kept = Vec::new();
-    for skill in skills::ALL {
-        let skill_dir = dir.join(skill.name);
-        std::fs::create_dir_all(&skill_dir)
-            .map_err(|e| format!("cannot create {}: {e}", skill_dir.display()))?;
-        for (file, text) in skill.files {
-            let path = skill_dir.join(file);
-            match std::fs::read_to_string(&path) {
-                Ok(old) if old == *text => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                // Unreadable counts as edited: it is not ours to lose.
-                _ if !force => {
-                    kept.push(path);
-                    continue;
-                }
-                _ => {}
+    for (file, text) in files {
+        let path = dir.join(file);
+        match std::fs::read_to_string(&path) {
+            Ok(old) if old == *text => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // Unreadable counts as edited: it is not ours to lose.
+            _ if !force => {
+                kept.push(path);
+                continue;
             }
-            // Renamed into place so a Chief turn never reads half a file.
-            let partial = skill_dir.join(format!(".{file}.partial"));
-            std::fs::write(&partial, text)
-                .and_then(|()| std::fs::rename(&partial, &path))
-                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            _ => {}
         }
+        let parent = path.parent().unwrap_or(dir);
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        // Renamed into place so a Chief turn never reads half a file.
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let partial = parent.join(format!(".{name}.partial"));
+        std::fs::write(&partial, text)
+            .and_then(|()| std::fs::rename(&partial, &path))
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
     Ok(kept)
 }
 
 /// Installed files under `dir` that differ from the built-in ones, or
-/// `None` when no Ryugu skill is installed there.
-fn changed_skills(dir: &Path) -> Option<Vec<PathBuf>> {
+/// `None` when none of them is installed there.
+fn changed_files(dir: &Path, files: &Files) -> Option<Vec<PathBuf>> {
     let mut installed = false;
     let mut changed = Vec::new();
-    for skill in skills::ALL {
-        for (file, text) in skill.files {
-            let path = dir.join(skill.name).join(file);
-            match std::fs::read_to_string(&path) {
-                Ok(old) => {
-                    installed = true;
-                    if old != *text {
-                        changed.push(path);
-                    }
+    for (file, text) in files {
+        let path = dir.join(file);
+        match std::fs::read_to_string(&path) {
+            Ok(old) => {
+                installed = true;
+                if old != *text {
+                    changed.push(path);
                 }
-                Err(_) => changed.push(path),
             }
+            Err(_) => changed.push(path),
         }
     }
     installed.then_some(changed)
@@ -2551,19 +2814,19 @@ fn install_skills(opts: &HashMap<String, String>) -> Result<(), String> {
                     SKILL_TARGETS.join(", ")
                 ));
             }
-            dirs.push(skills_dir(name).ok_or(no_home)?);
+            dirs.push(install_set(name).ok_or(no_home)?);
         }
     }
     if let Some(dir) = opts.get("dir") {
-        dirs.push(PathBuf::from(dir));
+        dirs.push((PathBuf::from(dir), skill_files(Path::new(""))));
     }
     if dirs.is_empty() {
         if opts.contains_key("force") {
             return Err("--force needs --agent or --dir".into());
         }
         for name in SKILL_TARGETS {
-            let dir = skills_dir(name).ok_or(no_home)?;
-            let state = match changed_skills(&dir) {
+            let (dir, files) = install_set(name).ok_or(no_home)?;
+            let state = match changed_files(&dir, &files) {
                 None => "not installed".to_owned(),
                 Some(changed) if changed.is_empty() => "up to date".to_owned(),
                 Some(changed) => format!("differs from this version: {}", listed(&changed)),
@@ -2576,12 +2839,19 @@ fn install_skills(opts: &HashMap<String, String>) -> Result<(), String> {
         );
         return Ok(());
     }
-    for dir in dirs {
-        let kept = write_skills(&dir, opts.contains_key("force"))?;
-        let names: Vec<&str> = skills::ALL.iter().map(|skill| skill.name).collect();
+    for (dir, files) in dirs {
+        let kept = write_files(&dir, &files, opts.contains_key("force"))?;
+        let mut names: Vec<&str> = skills::ALL.iter().map(|skill| skill.name).collect();
+        let plugin = files.len() > skill_files(Path::new("")).len();
+        if plugin {
+            names.push("the approve hooks");
+        }
         println!("installed {} in {}", names.join(", "), dir.display());
         if !kept.is_empty() {
             println!("kept (differs, --force replaces): {}", listed(&kept));
+            if plugin {
+                println!("a Vibe worker refuses to start until the plugin matches this version");
+            }
         }
     }
     Ok(())
@@ -2887,17 +3157,24 @@ mod tests {
     fn installed_skills_keep_the_users_edits_until_forced() {
         let dir = std::env::temp_dir().join(format!("ryugu-skills-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(changed_skills(&dir), None);
-        assert_eq!(write_skills(&dir, false).unwrap(), Vec::<PathBuf>::new());
-        assert_eq!(changed_skills(&dir), Some(vec![]));
+        let files = skill_files(Path::new(""));
+        assert_eq!(changed_files(&dir, &files), None);
+        assert_eq!(
+            write_files(&dir, &files, false).unwrap(),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(changed_files(&dir, &files), Some(vec![]));
 
         let prompt = dir.join(skills::CHIEF).join(skills::CHIEF_PROMPT_FILE);
         std::fs::write(&prompt, "mine").unwrap();
-        assert_eq!(write_skills(&dir, false).unwrap(), vec![prompt.clone()]);
+        assert_eq!(
+            write_files(&dir, &files, false).unwrap(),
+            vec![prompt.clone()]
+        );
         assert_eq!(std::fs::read_to_string(&prompt).unwrap(), "mine");
-        assert_eq!(changed_skills(&dir), Some(vec![prompt.clone()]));
-        write_skills(&dir, true).unwrap();
-        assert_eq!(changed_skills(&dir), Some(vec![]));
+        assert_eq!(changed_files(&dir, &files), Some(vec![prompt.clone()]));
+        write_files(&dir, &files, true).unwrap();
+        assert_eq!(changed_files(&dir, &files), Some(vec![]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2992,7 +3269,6 @@ mod tests {
                 "p".into(),
                 "/bin/ryugu-cli",
             )
-            .unwrap()
             .join(" ")
         };
         let new = || Session::New("s1".into());
@@ -3005,11 +3281,11 @@ mod tests {
         assert_eq!(run(Agent::Pi, false, new()), "pi -p --session-id s1 -- p");
         assert_eq!(
             run(Agent::Vibe, false, new()),
-            "vibe -p p --output text --session-id s1"
+            "vibe --approval-policy auto-approve --output text --session-id s1 -p p"
         );
         assert_eq!(
-            run(Agent::Vibe, false, resume()),
-            "vibe -p p --output text --resume s1"
+            run(Agent::Vibe, true, resume()),
+            "vibe --approval-policy auto-approve --resume s1 p"
         );
 
         let codex = run(Agent::Codex, false, resume());
@@ -3027,8 +3303,7 @@ mod tests {
             model: Some("m".into()),
             ..Tuning::default()
         };
-        let vibe =
-            |session| worker_command(Agent::Vibe, false, &tuned, session, "p".into(), "c").unwrap();
+        let vibe = |session| worker_command(Agent::Vibe, false, &tuned, session, "p".into(), "c");
         assert!(vibe(new()).contains(&"--model".to_owned()));
         assert!(!vibe(resume()).contains(&"--model".to_owned()));
 
@@ -3047,10 +3322,171 @@ mod tests {
             (Agent::Pi, "--model m --thinking high --x -- p"),
         ] {
             let args = worker_command(agent, false, &tuned, Session::None, "p".into(), "c");
-            assert!(args.unwrap().join(" ").ends_with(want), "{agent:?}");
+            assert!(args.join(" ").ends_with(want), "{agent:?}");
         }
-        let refused = worker_command(Agent::Vibe, true, &plain, Session::None, "p".into(), "c");
-        assert!(refused.is_err());
+    }
+
+    #[test]
+    fn tool_hooks_ask_for_everything_but_reading_and_writing_the_workspace() {
+        let verdict = |agent, cwd: &str, tool: &str, input: Value| {
+            tool_verdict(
+                agent,
+                &json!({"cwd": cwd, "tool_name": tool, "tool_input": input}),
+            )
+        };
+        let vibe = |tool: &str, input: Value| verdict(Agent::Vibe, "/w/t", tool, input);
+        for (tool, input, want) in [
+            (
+                "file_system.read_file",
+                json!({"file_path": "/etc/hosts"}),
+                Verdict::Pass,
+            ),
+            ("vibe.todo", json!({"action": "write"}), Verdict::Pass),
+            ("process.start", json!({"command": "ls"}), Verdict::Ask),
+            (
+                "file_system.write_file",
+                json!({"file_path": "a/b.txt"}),
+                Verdict::Pass,
+            ),
+            (
+                "file_system.edit",
+                json!({"file_path": "/w/t/c"}),
+                Verdict::Pass,
+            ),
+            (
+                "file_system.write_file",
+                json!({"file_path": "../u/x"}),
+                Verdict::Ask,
+            ),
+            (
+                "file_system.edit",
+                json!({"file_path": "/w/t/../t2/x"}),
+                Verdict::Ask,
+            ),
+            (
+                "file_system.write_file",
+                json!({"file_path": "~/x"}),
+                Verdict::Ask,
+            ),
+            (
+                "file_system.write_file",
+                json!({"file_path": ".vibe/hooks.toml"}),
+                Verdict::Ask,
+            ),
+            (
+                "file_system.edit",
+                json!({"file_path": ".git/hooks/pre-commit"}),
+                Verdict::Ask,
+            ),
+            (
+                "file_system.read_file",
+                json!({"file_path": "~root/x"}),
+                Verdict::Ask,
+            ),
+            (
+                "file_system.write_file",
+                json!({"file_path": " /etc/x"}),
+                Verdict::Ask,
+            ),
+            ("file_system.bash", json!({"command": "ls"}), Verdict::Ask),
+            ("mcp_x.read_file", json!({"path": "a"}), Verdict::Ask),
+            (
+                "file_system.read_file",
+                json!({"file_path": "~/.config/ryugu/c.json"}),
+                Verdict::Deny,
+            ),
+        ] {
+            assert_eq!(vibe(tool, input.clone()), want, "{tool} {input}");
+        }
+        let state = ryugu_client::state_dir();
+        let token = state.join("operator.token");
+        assert_eq!(
+            vibe("file_system.read_file", json!({"file_path": token})),
+            Verdict::Deny
+        );
+        let no_cwd =
+            json!({"tool_name": "file_system.read_file", "tool_input": {"file_path": "x"}});
+        assert_eq!(tool_verdict(Agent::Vibe, &no_cwd), Verdict::Ask);
+
+        // A local worker's workspace lies in Ryugu's state directory.
+        let own = state.join("worktrees/a");
+        let own = own.to_str().unwrap();
+        assert_eq!(
+            verdict(Agent::Pi, own, "read", json!({"path": "src/x.rs"})),
+            Verdict::Pass
+        );
+        assert_eq!(
+            verdict(Agent::Pi, own, "write", json!({"path": "x"})),
+            Verdict::Pass
+        );
+        assert_eq!(
+            verdict(Agent::Pi, own, "read", json!({"path": "../b/x"})),
+            Verdict::Deny
+        );
+        assert_eq!(verdict(Agent::Pi, own, "ls", json!({})), Verdict::Pass);
+        assert_eq!(
+            verdict(Agent::Pi, own, "bash", json!({"command": "ls"})),
+            Verdict::Ask
+        );
+        assert_eq!(
+            verdict(Agent::Vibe, own, "read", json!({"path": "x"})),
+            Verdict::Ask
+        );
+
+        // A link in the repository does not carry a write out of it.
+        let dir = std::env::temp_dir().join(format!("ryugu-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ws")).unwrap();
+        std::fs::create_dir_all(dir.join("outside")).unwrap();
+        std::os::unix::fs::symlink(dir.join("outside"), dir.join("ws/bin")).unwrap();
+        let ws = dir.join("ws");
+        let ws = ws.to_str().unwrap();
+        assert_eq!(
+            verdict(Agent::Pi, ws, "write", json!({"path": "bin/x"})),
+            Verdict::Ask
+        );
+        assert_eq!(
+            verdict(Agent::Pi, ws, "write", json!({"path": "new/x"})),
+            Verdict::Pass
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_tool_call_goes_ahead_only_on_a_pass_or_an_allow() {
+        let reply = |tool: &str, answer: Option<Value>| {
+            let data = json!({"cwd": "/w/t", "tool_name": tool, "tool_input": {"command": "x"}});
+            tool_reply(Agent::Vibe, &data, |_| answer)
+        };
+        let allow = json!({"decision": "allow"});
+        assert_eq!(reply("vibe.todo", None), allow);
+        assert_eq!(
+            reply("file_system.bash", Some(json!({"behavior": "allow"}))),
+            allow
+        );
+        assert_eq!(
+            reply(
+                "file_system.bash",
+                Some(json!({"behavior": "deny", "message": "no"}))
+            ),
+            json!({"decision": "deny", "reason": "no"})
+        );
+        for answer in [Some(json!({"behavior": "deny"})), None] {
+            assert_eq!(reply("file_system.bash", answer)["decision"], "deny");
+        }
+    }
+
+    #[test]
+    fn a_vibe_worker_needs_this_versions_plugin() {
+        let dir = std::env::temp_dir().join(format!("ryugu-vibe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(vibe_plugin_ready(&dir).is_err());
+        let (_, files) = install_set("vibe").unwrap();
+        write_files(&dir, &files, false).unwrap();
+        assert!(vibe_plugin_ready(&dir).is_ok());
+        std::fs::write(dir.join("ai.mistral.vibe/hooks.toml"), "").unwrap();
+        assert!(vibe_plugin_ready(&dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -3065,10 +3501,17 @@ mod tests {
         // An interactive session is noted by its hook, not before it exists.
         assert_eq!(session(Agent::Claude, true), new);
         assert_eq!(session(Agent::Claude, true), new);
-        for agent in [Agent::Claude, Agent::Vibe] {
-            assert_eq!(session(agent, false), new);
-            assert_eq!(session(agent, false), Session::Resume("s1".into()));
-        }
+        assert_eq!(session(Agent::Claude, false), new);
+        assert_eq!(session(Agent::Claude, false), Session::Resume("s1".into()));
+        // Vibe's hook notes the session; an empty note is not the hook's.
+        assert_eq!(session(Agent::Vibe, false), new);
+        assert_eq!(session(Agent::Vibe, false), new);
+        let marker = at(Agent::Vibe).unwrap().1;
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, "").unwrap();
+        assert_eq!(session(Agent::Vibe, false), new);
+        std::fs::write(&marker, "s1").unwrap();
+        assert_eq!(session(Agent::Vibe, false), Session::Resume("s1".into()));
         assert_eq!(session(Agent::Pi, false), new);
         assert_eq!(session(Agent::Pi, false), new);
 

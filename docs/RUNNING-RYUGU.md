@@ -65,7 +65,8 @@ than the tool's defaults:
     "codex-interactive": ["ryugu-cli", "worker", "--agent", "codex", "--interactive"],
     "pi": ["ryugu-cli", "worker", "--agent", "pi", "--model", "anthropic/claude-sonnet-5-5"],
     "pi-interactive": ["ryugu-cli", "worker", "--agent", "pi", "--interactive"],
-    "vibe": ["ryugu-cli", "worker", "--agent", "vibe"]
+    "vibe": ["ryugu-cli", "worker", "--agent", "vibe"],
+    "vibe-interactive": ["ryugu-cli", "worker", "--agent", "vibe", "--interactive"]
   }
 }
 ```
@@ -74,16 +75,16 @@ than the tool's defaults:
 use the names that tool accepts. `--arg X` (repeatable, `--arg=--flag`
 for a value starting with `--`) hands the tool any other argument.
 `claude-worker`, `claude-manager` and `codex-manager` remain as short
-forms. A command that names no known tool, or asks for `--interactive`
-from a tool that cannot do it, stops the daemon at startup. With the
+forms. A command that names no known tool, or asks Chief for
+`--interactive`, stops the daemon at startup. With the
 Rex backend every worker runs in a Rex session, whichever tool it is.
 
 | | Claude Code | Codex | pi | Mistral Vibe |
 |---|---|---|---|---|
 | Chief | no tools | read-only sandbox, without your config | no tools, extensions or MCP | approval policy `ask`: nothing that needs approval runs |
-| Worker approvals | Inbox | Inbox (writes inside the workspace need none) | Inbox for shell commands, writes outside the workspace and other tools | Vibe's own approval policy |
+| Worker approvals | Inbox | Inbox (writes inside the workspace need none) | Inbox for shell commands, writes outside the workspace and other tools | Inbox for shell commands, writes outside the workspace and other tools; needs the Ryugu plugin |
 | Follow-up in the same session | yes | yes | yes | yes (model and effort stay as first set) |
-| `--interactive` | yes | yes | yes | no |
+| `--interactive` | yes | yes | yes | yes |
 
 What each worker can do without asking:
 
@@ -102,15 +103,33 @@ What each worker can do without asking:
   folder-trust question in the terminal the first time an interactive
   worker runs in a directory; answer it there.
 - **pi** has no approval prompts of its own, so the worker loads a
-  small extension: shell commands, writes outside the workspace and
-  unknown tools ask the Inbox, and Ryugu's state and config directories
-  are closed to pi's file tools. If you already confine pi another way,
+  small extension that asks `ryugu-cli` about each tool call, as Vibe's
+  plugin does below. If you already confine pi another way,
   `--no-inbox-approvals` leaves the asking out.
-- **Vibe** follows its own approval policy, and nothing reaches the
-  Inbox. Under `ask` a worker cannot run `ryugu-cli` and so cannot
-  report; under `auto-approve` nothing is asked at all. If the first
-  run of a task fails before Vibe saves its session, later follow-ups
-  of that task fail to resume: start a new task instead.
+- **Vibe** asks through a plugin that Vibe loads in every session:
+  install it with `ryugu-cli install-skills --agent vibe`, which writes
+  `~/.vibe/plugins/ryugu` (`VIBE_HOME` is honored). Its hooks do nothing
+  in a Vibe that Ryugu did not start. A worker runs Vibe under the
+  `auto-approve` policy and the plugin's hook decides instead.
+  Without the plugin, or with one that differs from this version of
+  `ryugu-cli`, a Vibe worker refuses to start, since nothing would ask.
+  The worker turns the plugin on even where your config turns it off;
+  only an administrator's setting can keep it off, and a setting that
+  forbids `auto-approve` leaves the worker unable to run what the Inbox
+  allowed. In your own Vibe sessions the plugin's hooks do nothing, but
+  its skills are listed. Hooks from your `~/.vibe/hooks.toml` and from
+  other plugins run too, some after Ryugu's: one that rewrites a tool
+  call can make it differ from what the Inbox showed.
+
+  For pi and Vibe the hook lets reading, the tool's own bookkeeping
+  (Vibe's to-do list, its process output, its subagents, which run
+  under the same hook) and writes inside the workspace through. Shell
+  commands, writes elsewhere and every other tool ask the Inbox, and so
+  do writes to the workspace's `.git`, `.vibe`, `.pi`, `.agents`,
+  `.claude` and `.codex`, which run code later. Paths are judged after
+  following symbolic links. Ryugu's state and config directories, other
+  than the worker's own workspace in them, are closed to the file tools;
+  a shell command can still read them once you approve it.
 
 Report summaries and the usage meter are described for Claude Code
 below; summaries work on every tool, the usage meter only for Claude
@@ -134,8 +153,9 @@ ryugu-cli install-skills                               # show what is installed
 
 `claude` writes to `~/.claude/skills`, `codex` to `~/.codex/skills`, `pi`
 to `~/.pi/agent/skills` (`CLAUDE_CONFIG_DIR`, `CODEX_HOME` and
-`PI_CODING_AGENT_DIR` are honored) and `agents` to `~/.agents/skills`,
-which several tools read. Chief on Vibe reads only the last.
+`PI_CODING_AGENT_DIR` are honored), `vibe` to the Ryugu plugin in
+`~/.vibe/plugins/ryugu/skills`, together with the plugin's hooks, and
+`agents` to `~/.agents/skills`, which several tools read.
 
 - **Chief** reads `ryugu-chief` on every turn from its own tool's
   directory, then from `~/.agents/skills`, and uses the built-in prompt

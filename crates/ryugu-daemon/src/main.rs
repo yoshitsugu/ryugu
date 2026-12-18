@@ -2438,6 +2438,73 @@ fn handle_method(
                 .update_todo(&space, request_id, revision, &fields, "operator")
                 .map_err(store_err)
         }
+        "submit_todo_candidates" => {
+            require(role, &[Role::Operator, Role::Worker])?;
+            let candidates = params.get("candidates").cloned().unwrap_or(Value::Null);
+            let mut store = daemon.lock_store();
+            let space = if *role == Role::Worker {
+                store
+                    .collector_space(param_str(params, "attempt_id")?, worker_token)
+                    .map_err(store_err)?
+            } else {
+                drop(store);
+                let space = param_space(daemon, params)?;
+                store = daemon.lock_store();
+                space
+            };
+            let intake = store
+                .apply_todo_candidates(&space, &candidates)
+                .map_err(store_err)?;
+            // One chat line per run that found something, instead of a
+            // notification for every run.
+            if intake.added + intake.reopen > 0 {
+                let _ = store.add_reception_message(
+                    &space,
+                    "reception",
+                    &format!(
+                        "Collection: {} TODO(s) added, {} closed TODO(s) have new activity.",
+                        intake.added, intake.reopen
+                    ),
+                    None,
+                );
+            }
+            Ok(json!({
+                "added": intake.added,
+                "updated": intake.updated,
+                "reopen": intake.reopen,
+                "unchanged": intake.unchanged,
+            }))
+        }
+        "dismiss_reopen_candidate" => {
+            require(role, &[Role::Operator])?;
+            let revision = params
+                .get("expected_revision")
+                .and_then(serde_json::Value::as_i64)
+                .ok_or((
+                    "invalid_argument",
+                    "params.expected_revision required".into(),
+                ))?;
+            let space = param_space(daemon, params)?;
+            daemon
+                .lock_store()
+                .dismiss_reopen_candidate(&space, param_str(params, "request_id")?, revision)
+                .map(|()| json!({"ok": true}))
+                .map_err(store_err)
+        }
+        "set_schedule_collects" => {
+            // Operator only: this is what lets a schedule's tasks change
+            // existing TODOs, so Chief cannot grant it.
+            require(role, &[Role::Operator])?;
+            let collects = params
+                .get("collects")
+                .and_then(serde_json::Value::as_bool)
+                .ok_or(("invalid_argument", "params.collects required".into()))?;
+            daemon
+                .lock_store()
+                .set_schedule_collects(param_str(params, "schedule_id")?, collects)
+                .map(|()| json!({"ok": true}))
+                .map_err(store_err)
+        }
         "reopen_todo" => {
             require(role, &[Role::Operator])?;
             let revision = params

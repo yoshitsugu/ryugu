@@ -9,6 +9,7 @@
 //! - External side effects are recorded in `operations` before they
 //!   happen (outbox). Unknown outcomes are kept, never retried blindly.
 
+mod collection;
 mod workflow;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -866,6 +867,7 @@ impl Store {
             "ALTER TABLE worker_blocks ADD COLUMN last_event_at INTEGER",
             "ALTER TABLE manager_alerts ADD COLUMN alert_key TEXT",
             "ALTER TABLE schedules ADD COLUMN idempotency_key TEXT",
+            "ALTER TABLE schedules ADD COLUMN collects_todos INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE manager_turns ADD COLUMN placement_host TEXT NOT NULL DEFAULT 'local'",
             "ALTER TABLE attempts ADD COLUMN interactive INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE attempts ADD COLUMN session_started_at INTEGER",
@@ -2854,7 +2856,8 @@ impl Store {
         Self::require_free_external_ids(&tx, space, &payload, Some(request_id))?;
         let changed = tx.execute(
             "UPDATE inbox_items SET status='open', answer_json=NULL, answered_at=NULL,
-                    remind_at=NULL, revision=revision+1
+                    remind_at=NULL, revision=revision+1,
+                    payload_json=json_remove(payload_json, '$.reopen_candidate')
              WHERE request_id=?1 AND revision=?2 AND status='answered' AND kind='todo'",
             params![request_id, expected_revision],
         )?;
@@ -3080,6 +3083,14 @@ impl Store {
              WHERE attempt_id=?1 AND status='open'",
             [attempt_id],
         )?;
+        // A collection run that succeeded has nothing to review: what it
+        // found is already on the TODO list. Failures stay visible.
+        if Self::is_collection_task(&tx, &task_id)? {
+            tx.execute(
+                "UPDATE tasks SET archived=1, seen_revision=revision WHERE id=?1",
+                [&task_id],
+            )?;
+        }
         Self::event(
             &tx,
             "task_done",
@@ -4115,7 +4126,7 @@ impl Store {
 
     pub fn list_schedules(&self, space: &SpaceId) -> StoreResult<Value> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,title,brief,repo_path,priority,kind,interval_secs,daily_hhmm,next_run_at,enabled,last_task_id,last_fired_at
+            "SELECT id,title,brief,repo_path,priority,kind,interval_secs,daily_hhmm,next_run_at,enabled,last_task_id,last_fired_at,collects_todos
              FROM schedules WHERE space_id=?1 ORDER BY created_at ASC",
         )?;
         let rows = stmt
@@ -4133,6 +4144,7 @@ impl Store {
                     "enabled": r.get::<_, i64>(9)? != 0,
                     "last_task_id": r.get::<_, Option<String>>(10)?,
                     "last_fired_at": r.get::<_, Option<i64>>(11)?,
+                    "collects_todos": r.get::<_, bool>(12)?,
                 }))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -5455,6 +5467,7 @@ impl Store {
             "unknown_attempts": self.unknown_attempts()?,
             "reception_messages": self.reception_history(space, 100)?,
             "schedules": self.list_schedules(space)?,
+            "reopen_candidates": self.reopen_candidates(space)?,
             "archived_tasks": self.archived_tasks(space)?,
             "workers": self.list_workers(space)?,
             "attention": self.attention()?,

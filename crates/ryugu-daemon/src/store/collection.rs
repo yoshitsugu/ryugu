@@ -1,0 +1,494 @@
+//! Intake for TODO candidates found outside Ryugu (mail, chat, issue
+//! trackers). A collector reports everything it found; the daemon
+//! matches by external ID and decides what changes, so a collector
+//! never needs to read or rewrite existing TODOs.
+use super::{
+    OptionalExtension, SpaceId, Store, StoreResult, TransactionBehavior, Value, json, new_id,
+    now_secs, params, rejected,
+};
+
+const MAX_CANDIDATES: usize = 100;
+const CANDIDATE_FIELDS: [&str; 7] = [
+    "external_ids",
+    "title",
+    "body",
+    "priority",
+    "links",
+    "update",
+    "new_activity",
+];
+
+/// What one intake changed. A space is notified only when `added` or
+/// `reopen` is not zero.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct Intake {
+    pub added: usize,
+    pub updated: usize,
+    pub reopen: usize,
+    pub unchanged: usize,
+}
+
+impl Store {
+    pub fn set_schedule_collects(&mut self, schedule_id: &str, collects: bool) -> StoreResult<()> {
+        let changed = self.conn.execute(
+            "UPDATE schedules SET collects_todos=?2 WHERE id=?1",
+            params![schedule_id, i64::from(collects)],
+        )?;
+        if changed == 0 {
+            return rejected("not_found", "schedule not found");
+        }
+        Ok(())
+    }
+
+    /// The space a collector may write to: only a live attempt of a task
+    /// fired by a schedule the operator marked as collecting TODOs. Any
+    /// other worker can add TODOs but never touch existing ones.
+    pub fn collector_space(&self, attempt: &str, capability: &str) -> StoreResult<SpaceId> {
+        let task = self.verify_capability(attempt, capability)?;
+        if !Self::is_collection_task(&self.conn, &task)? {
+            return rejected(
+                "unauthorized",
+                "only a task started by a TODO collection schedule can submit candidates",
+            );
+        }
+        match self.task_space(&task)? {
+            Some(space) => Ok(space),
+            None => rejected("not_found", "worker task not found"),
+        }
+    }
+
+    pub(super) fn is_collection_task(
+        conn: &rusqlite::Connection,
+        task_id: &str,
+    ) -> StoreResult<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks t JOIN schedules s
+                 ON substr(t.idempotency_key, 1, length(s.id) + 10) = 'schedule:' || s.id || ':'
+             WHERE t.id=?1 AND s.collects_todos=1)",
+            [task_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Applies candidates as one transaction: a batch with an invalid
+    /// candidate changes nothing.
+    ///
+    /// - An open TODO with one of the external IDs gains the new links
+    ///   and the `update` text. Its title, priority and existing detail
+    ///   are the operator's and stay.
+    /// - A done or canceled TODO is never reopened here. With
+    ///   `new_activity` it is flagged for the operator to decide.
+    /// - Otherwise a TODO is created.
+    pub fn apply_todo_candidates(
+        &mut self,
+        space: &SpaceId,
+        candidates: &Value,
+    ) -> StoreResult<Intake> {
+        let Some(candidates) = candidates.as_array() else {
+            return rejected("invalid_argument", "candidates must be an array");
+        };
+        if candidates.len() > MAX_CANDIDATES {
+            return rejected(
+                "invalid_argument",
+                format!("at most {MAX_CANDIDATES} candidates per call"),
+            );
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::require_space(&tx, space)?;
+        let mut intake = Intake::default();
+        for candidate in candidates {
+            let Some(fields) = candidate.as_object() else {
+                return rejected("invalid_argument", "each candidate must be an object");
+            };
+            if let Some(key) = fields
+                .keys()
+                .find(|key| !CANDIDATE_FIELDS.contains(&key.as_str()))
+            {
+                return rejected("invalid_argument", format!("unknown field: {key}"));
+            }
+            let ids = &candidate["external_ids"];
+            if ids.as_array().is_none_or(Vec::is_empty) {
+                return rejected("invalid_argument", "a candidate needs external_ids");
+            }
+            let update = match &candidate["update"] {
+                Value::Null => "",
+                Value::String(text) => text.trim(),
+                _ => return rejected("invalid_argument", "update must be a string"),
+            };
+            let matched = tx
+                .query_row(
+                    "SELECT i.request_id, i.status, i.payload_json
+                     FROM inbox_items i, json_each(i.payload_json, '$.external_ids') e
+                     WHERE i.kind='todo' AND i.space_id=?1 AND i.status IN ('open','answered')
+                       AND e.value IN (SELECT value FROM json_each(?2))
+                     ORDER BY i.status='open' DESC, i.answered_at DESC LIMIT 1",
+                    params![space.as_str(), ids.to_string()],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((request_id, status, payload_json)) = matched else {
+                let title = candidate["title"].as_str().unwrap_or("").trim();
+                if title.is_empty() {
+                    return rejected("invalid_argument", "a new TODO needs a title");
+                }
+                let mut payload = json!({"summary": title, "external_ids": ids});
+                for key in ["body", "priority", "links"] {
+                    if !candidate[key].is_null() {
+                        payload[key] = candidate[key].clone();
+                    }
+                }
+                Self::validate_todo_payload(&payload)?;
+                let request_id = new_id("req");
+                tx.execute(
+                    "INSERT INTO inbox_items(request_id, kind, payload_json, created_at, space_id)
+                     VALUES (?1, 'todo', ?2, ?3, ?4)",
+                    params![request_id, payload.to_string(), now_secs(), space.as_str()],
+                )?;
+                Self::event(
+                    &tx,
+                    "inbox_opened",
+                    &json!({"request_id": request_id, "task_id": null, "kind": "todo",
+                            "title": title, "actor": "collection"}),
+                )?;
+                intake.added += 1;
+                continue;
+            };
+            let Ok(Value::Object(mut payload)) = serde_json::from_str::<Value>(&payload_json)
+            else {
+                return rejected("invalid_state", "corrupt payload");
+            };
+            if status != "open" {
+                let flagged = candidate["new_activity"] == true
+                    && payload.get("reopen_candidate").and_then(Value::as_str) != Some(update);
+                if flagged {
+                    payload.insert("reopen_candidate".into(), json!(update));
+                    tx.execute(
+                        "UPDATE inbox_items SET payload_json=?2, revision=revision+1
+                         WHERE request_id=?1",
+                        params![request_id, Value::Object(payload).to_string()],
+                    )?;
+                    intake.reopen += 1;
+                } else {
+                    intake.unchanged += 1;
+                }
+                continue;
+            }
+            let mut previous = serde_json::Map::new();
+            let mut links = payload
+                .get("links")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let known = links.len();
+            for link in candidate["links"].as_array().into_iter().flatten() {
+                if !links.contains(link) {
+                    links.push(link.clone());
+                }
+            }
+            if links.len() > known {
+                let old = payload.insert("links".into(), Value::Array(links));
+                previous.insert("links".into(), old.unwrap_or(Value::Null));
+            }
+            let body = payload.get("body").and_then(Value::as_str).unwrap_or("");
+            if !update.is_empty() && !body.contains(update) {
+                let appended = if body.is_empty() {
+                    update.to_owned()
+                } else {
+                    format!("{body}\n\n{update}")
+                };
+                let old = payload.insert("body".into(), json!(appended));
+                previous.insert("append_body".into(), old.unwrap_or(Value::Null));
+            }
+            if previous.is_empty() {
+                intake.unchanged += 1;
+                continue;
+            }
+            let payload = Value::Object(payload);
+            Self::validate_todo_payload(&payload)?;
+            let revision: i64 = tx.query_row(
+                "UPDATE inbox_items SET payload_json=?2, revision=revision+1
+                 WHERE request_id=?1 RETURNING revision",
+                params![request_id, payload.to_string()],
+                |r| r.get(0),
+            )?;
+            Self::event(
+                &tx,
+                "todo_updated",
+                &json!({
+                    "request_id": request_id,
+                    "actor": "collection",
+                    "title": payload["summary"],
+                    "from_revision": revision - 1,
+                    "to_revision": revision,
+                    "previous": previous,
+                }),
+            )?;
+            intake.updated += 1;
+        }
+        tx.commit()?;
+        Ok(intake)
+    }
+
+    /// Closed TODOs that collection flagged because the external item
+    /// moved again. Shaped like open inbox rows so Today can list them.
+    pub fn reopen_candidates(&self, space: &SpaceId) -> StoreResult<Vec<Value>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT request_id, payload_json, revision, created_at FROM inbox_items
+             WHERE kind='todo' AND status='answered' AND space_id=?1
+               AND json_extract(payload_json, '$.reopen_candidate') IS NOT NULL
+             ORDER BY answered_at DESC LIMIT 50",
+        )?;
+        let rows = stmt
+            .query_map([space.as_str()], |r| {
+                Ok(json!({
+                    "request_id": r.get::<_, String>(0)?,
+                    "kind": "todo",
+                    "closed": true,
+                    "payload": serde_json::from_str::<Value>(&r.get::<_, String>(1)?)
+                        .unwrap_or(Value::Null),
+                    "revision": r.get::<_, i64>(2)?,
+                    "created_at": r.get::<_, i64>(3)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The operator looked at a reopen candidate and left the TODO closed.
+    pub fn dismiss_reopen_candidate(
+        &mut self,
+        space: &SpaceId,
+        request_id: &str,
+        expected_revision: i64,
+    ) -> StoreResult<()> {
+        let changed = self.conn.execute(
+            "UPDATE inbox_items
+             SET payload_json=json_remove(payload_json, '$.reopen_candidate'), revision=revision+1
+             WHERE request_id=?1 AND kind='todo' AND status='answered' AND space_id=?2
+               AND revision=?3",
+            params![request_id, space.as_str(), expected_revision],
+        )?;
+        if changed != 1 {
+            return rejected("conflict", "TODO changed or is not a reopen candidate");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ryugu_core::{ScheduleSpec, UnvalidatedScheduleSpec};
+
+    fn home() -> SpaceId {
+        SpaceId::default_space()
+    }
+
+    fn open_todos(s: &Store) -> Vec<Value> {
+        s.snapshot(&home()).unwrap()["inbox"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["kind"] == "todo")
+            .cloned()
+            .collect()
+    }
+
+    fn collection_schedule(s: &mut Store) -> String {
+        let created = s
+            .create_schedule(
+                &home(),
+                &ScheduleSpec::parse(UnvalidatedScheduleSpec {
+                    title: "collect",
+                    brief: "b",
+                    kind: "interval",
+                    interval_secs: Some(3600),
+                    ..UnvalidatedScheduleSpec::default()
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        created["schedule_id"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn candidates_add_then_only_append_to_what_the_operator_owns() {
+        let mut s = Store::open_in_memory().unwrap();
+        let first = json!([{
+            "external_ids": ["slack:C1:100"], "title": "Reply to Ana", "priority": "B",
+            "body": "Asked about the invoice.", "links": ["https://example.com/a"],
+        }]);
+        let intake = s.apply_todo_candidates(&home(), &first).unwrap();
+        assert_eq!((intake.added, intake.updated), (1, 0));
+        // The same report again changes nothing, so a rerun is safe.
+        let again = s.apply_todo_candidates(&home(), &first).unwrap();
+        assert_eq!((again.added, again.updated, again.unchanged), (0, 0, 1));
+
+        let row = open_todos(&s).remove(0);
+        let id = row["request_id"].as_str().unwrap().to_owned();
+        s.update_todo(
+            &home(),
+            &id,
+            row["revision"].as_i64().unwrap(),
+            &json!({"title": "Mine", "priority": "A"}),
+            "operator",
+        )
+        .unwrap();
+
+        let later = json!([{
+            "external_ids": ["slack:C1:100"], "title": "Collector's title", "priority": "C",
+            "body": "Collector's body", "links": ["https://example.com/a", "https://example.com/b"],
+            "update": "Ana sent the PDF.",
+        }]);
+        let intake = s.apply_todo_candidates(&home(), &later).unwrap();
+        assert_eq!((intake.added, intake.updated), (0, 1));
+        let payload = &open_todos(&s)[0]["payload"];
+        assert_eq!(payload["summary"], "Mine");
+        assert_eq!(payload["priority"], "A");
+        assert_eq!(
+            payload["body"],
+            "Asked about the invoice.\n\nAna sent the PDF."
+        );
+        assert_eq!(
+            payload["links"],
+            json!(["https://example.com/a", "https://example.com/b"])
+        );
+        let again = s.apply_todo_candidates(&home(), &later).unwrap();
+        assert_eq!(again.unchanged, 1);
+    }
+
+    #[test]
+    fn a_closed_todo_is_flagged_once_and_never_reopened_by_collection() {
+        let mut s = Store::open_in_memory().unwrap();
+        let found = json!([{"external_ids": ["gh:o/r#1"], "title": "Review"}]);
+        s.apply_todo_candidates(&home(), &found).unwrap();
+        let row = open_todos(&s).remove(0);
+        let id = row["request_id"].as_str().unwrap().to_owned();
+        s.answer_inbox(&id, 1, &json!({"done": true}), "operator")
+            .unwrap();
+
+        // Still listed by the collector, nothing new: stays closed, no flag.
+        let quiet = s.apply_todo_candidates(&home(), &found).unwrap();
+        assert_eq!((quiet.added, quiet.reopen, quiet.unchanged), (0, 0, 1));
+        assert_eq!(s.reopen_candidates(&home()).unwrap().len(), 0);
+
+        let active = json!([{
+            "external_ids": ["gh:o/r#1"], "title": "Review",
+            "new_activity": true, "update": "Changes pushed after your review.",
+        }]);
+        let intake = s.apply_todo_candidates(&home(), &active).unwrap();
+        assert_eq!((intake.added, intake.reopen), (0, 1));
+        assert_eq!(open_todos(&s).len(), 0);
+        let flagged = s.reopen_candidates(&home()).unwrap();
+        assert_eq!(flagged[0]["request_id"], id.as_str());
+        // The same activity reported by the next run does not notify again.
+        let repeat = s.apply_todo_candidates(&home(), &active).unwrap();
+        assert_eq!((repeat.reopen, repeat.unchanged), (0, 1));
+
+        let revision = s.reopen_candidates(&home()).unwrap()[0]["revision"]
+            .as_i64()
+            .unwrap();
+        s.reopen_todo(&home(), &id, revision, "operator").unwrap();
+        assert_eq!(s.reopen_candidates(&home()).unwrap().len(), 0);
+        assert!(open_todos(&s)[0]["payload"]["reopen_candidate"].is_null());
+    }
+
+    #[test]
+    fn dismissing_a_reopen_candidate_leaves_the_todo_closed() {
+        let mut s = Store::open_in_memory().unwrap();
+        let found = json!([{"external_ids": ["x:1"], "title": "T", "new_activity": true}]);
+        s.apply_todo_candidates(&home(), &found).unwrap();
+        let id = open_todos(&s)[0]["request_id"].as_str().unwrap().to_owned();
+        s.answer_inbox(&id, 1, &json!({"outcome": "canceled"}), "operator")
+            .unwrap();
+        s.apply_todo_candidates(&home(), &found).unwrap();
+        let revision = s.reopen_candidates(&home()).unwrap()[0]["revision"]
+            .as_i64()
+            .unwrap();
+        assert!(
+            s.dismiss_reopen_candidate(&home(), &id, revision - 1)
+                .is_err()
+        );
+        s.dismiss_reopen_candidate(&home(), &id, revision).unwrap();
+        assert_eq!(s.reopen_candidates(&home()).unwrap().len(), 0);
+        assert_eq!(open_todos(&s).len(), 0);
+    }
+
+    #[test]
+    fn an_invalid_candidate_rejects_the_whole_batch() {
+        let mut s = Store::open_in_memory().unwrap();
+        for bad in [
+            json!([{"external_ids": ["a:1"], "title": "ok"}, {"title": "no id"}]),
+            json!([{"external_ids": ["a:1"], "title": "ok"}, {"external_ids": ["a:2"]}]),
+            json!([{"external_ids": ["a:1"], "title": "ok", "state": "waiting"}]),
+            json!({"external_ids": ["a:1"], "title": "not a list"}),
+        ] {
+            assert!(s.apply_todo_candidates(&home(), &bad).is_err(), "{bad}");
+            assert_eq!(open_todos(&s).len(), 0, "{bad}");
+        }
+    }
+
+    #[test]
+    fn two_candidates_for_one_item_make_one_todo() {
+        let mut s = Store::open_in_memory().unwrap();
+        let batch = json!([
+            {"external_ids": ["a:1"], "title": "From mail"},
+            {"external_ids": ["a:1", "b:9"], "title": "From chat", "update": "Also in chat."},
+        ]);
+        let intake = s.apply_todo_candidates(&home(), &batch).unwrap();
+        assert_eq!((intake.added, intake.updated), (1, 1));
+        let todos = open_todos(&s);
+        assert_eq!(todos.len(), 1);
+        assert_eq!(todos[0]["payload"]["summary"], "From mail");
+        assert_eq!(todos[0]["payload"]["body"], "Also in chat.");
+    }
+
+    #[test]
+    fn only_a_collection_schedule_task_may_submit_and_its_success_is_not_reported() {
+        let mut s = Store::open_in_memory().unwrap();
+        let schedule = collection_schedule(&mut s);
+        let fire = |s: &mut Store, after: i64| {
+            let fired = s.fire_due_schedules(now_secs() + after).unwrap();
+            assert_eq!(fired.len(), 1);
+            s.claim_next().unwrap().unwrap()
+        };
+
+        let plain = fire(&mut s, 3700);
+        assert!(
+            s.collector_space(&plain.attempt_id, &plain.capability)
+                .is_err()
+        );
+        s.report_result(
+            &plain.attempt_id,
+            &plain.capability,
+            &json!({"summary": "ok"}),
+        )
+        .unwrap();
+        let unseen = |s: &Store| s.attention().unwrap()["tasks"].as_array().unwrap().len();
+        assert_eq!(unseen(&s), 1);
+
+        s.set_schedule_collects(&schedule, true).unwrap();
+        let collector = fire(&mut s, 7400);
+        assert_eq!(
+            s.collector_space(&collector.attempt_id, &collector.capability)
+                .unwrap(),
+            home()
+        );
+        assert!(s.collector_space(&collector.attempt_id, "wrong").is_err());
+        s.report_result(
+            &collector.attempt_id,
+            &collector.capability,
+            &json!({"summary": "ok"}),
+        )
+        .unwrap();
+        assert_eq!(unseen(&s), 1);
+    }
+}

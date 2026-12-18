@@ -91,6 +91,7 @@ fn usage() {
          \x20         todo-update --request ID --revision N [--title TEXT] [--body TEXT | --append-body TEXT] [--priority A|B|C] [--state todo|waiting] [--link URL]... [--external-id ID]...\n\
          \x20                     [--clear-body] [--clear-priority] [--clear-state] [--clear-links] [--clear-external-ids] [--space NAME]\n\
          \x20         todo-done|todo-cancel|todo-reopen --request ID --revision N [--space NAME]\n\
+         \x20         todo-candidates --file PATH|- [--space NAME] | schedule-collect --schedule ID [--off]\n\
          \x20         answer --request ID --revision N (--decision allow|deny | --text TEXT)\n\
          \x20         cancel|hold|resume|retry|end-standby --task ID\n\
          \x20         priority --task ID --priority N\n\
@@ -723,6 +724,40 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             println!("updated (revision {})", updated["revision"]);
             Ok(())
         }
+        "todo-candidates" => {
+            let path = need(opts, "file")?;
+            let text = if path == "-" {
+                std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())?
+            } else {
+                std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?
+            };
+            let candidates: Value =
+                serde_json::from_str(&text).map_err(|e| format!("candidates are not JSON: {e}"))?;
+            let params = json!({"candidates": candidates});
+            let v = if std::env::var_os("RYUGU_ATTEMPT_ID").is_some()
+                || std::env::var_os("RYUGU_CAPABILITY").is_some()
+            {
+                if opts.contains_key("space") {
+                    return Err("a collection worker writes to its own space".into());
+                }
+                worker("submit_todo_candidates", params)?
+            } else {
+                op("submit_todo_candidates", &in_space(opts, params))?
+            };
+            println!(
+                "added {} updated {} reopen {} unchanged {}",
+                v["added"], v["updated"], v["reopen"], v["unchanged"]
+            );
+            Ok(())
+        }
+        "schedule-collect" => {
+            op(
+                "set_schedule_collects",
+                &json!({"schedule_id": need(opts, "schedule")?, "collects": !opts.contains_key("off")}),
+            )?;
+            println!("ok");
+            Ok(())
+        }
         "todo-reopen" => {
             let reopened = op(
                 "reopen_todo",
@@ -942,12 +977,17 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
                     format!("every {}s", sc["interval_secs"].as_i64().unwrap_or(0))
                 };
                 println!(
-                    "{} {} {} next={} {}",
+                    "{} {} {} next={} {}{}",
                     sc["schedule_id"].as_str().unwrap_or(""),
                     if sc["enabled"] == true { "on " } else { "off" },
                     when,
                     sc["next_run_at"].as_i64().unwrap_or(0),
-                    sc["title"].as_str().unwrap_or("")
+                    sc["title"].as_str().unwrap_or(""),
+                    if sc["collects_todos"] == true {
+                        " [collects TODOs]"
+                    } else {
+                        ""
+                    }
                 );
             }
             Ok(())

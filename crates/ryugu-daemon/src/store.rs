@@ -373,14 +373,7 @@ pub fn parse_local_minute(text: &str) -> Option<i64> {
     let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
     let (hour, minute) = time.split_once(':')?;
     let (hour, minute) = (hour.parse::<i32>().ok()?, minute.parse::<i32>().ok()?);
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || !(0..24).contains(&hour)
-        || !(0..60).contains(&minute)
-    {
-        return None;
-    }
-    unsafe {
+    let at = unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
         tm.tm_year = year - 1900;
         tm.tm_mon = month - 1;
@@ -388,9 +381,12 @@ pub fn parse_local_minute(text: &str) -> Option<i64> {
         tm.tm_hour = hour;
         tm.tm_min = minute;
         tm.tm_isdst = -1;
-        let at = libc::mktime(&raw mut tm) as i64;
-        (at != -1).then_some(at)
-    }
+        libc::mktime(&raw mut tm) as i64
+    };
+    // mktime normalizes what does not exist (February 31, an hour
+    // skipped by daylight saving) into another time. Formatting it back
+    // rejects those along with every out-of-range field.
+    (at > 0 && format_local_minute(at).as_deref() == Some(text)).then_some(at)
 }
 
 pub struct Store {
@@ -599,6 +595,7 @@ pub const SPACE_COLORS: &[&str] = &[
 
 const SPACE_INSTRUCTIONS_MAX_CHARS: usize = 4000;
 /// Optional TODO payload fields a caller may set or clear directly.
+const CHIEF_TODO_LINKS: usize = 4;
 const TODO_FIELDS: [&str; 5] = ["body", "priority", "state", "links", "external_ids"];
 
 /// Settings key of the alerts that wait for a space's next user message.
@@ -2724,6 +2721,8 @@ impl Store {
     /// the last day so a reopen request can name its target. Chief
     /// gets only the head of each body, which is why it may append to
     /// a body but never replace one.
+    /// The newest 100, each cut to a head, because the whole Chief input
+    /// travels as one command argument with a fixed size limit.
     pub fn chief_todos(&self, space: &SpaceId) -> StoreResult<Vec<Value>> {
         let mut stmt = self.conn.prepare(
             "SELECT request_id, revision, status, payload_json, answer_json,
@@ -2731,7 +2730,7 @@ impl Store {
              FROM inbox_items
              WHERE kind='todo' AND space_id=?1
                AND (status='open' OR (status='answered' AND answered_at>unixepoch()-86400))
-             ORDER BY status='open' DESC, created_at ASC, rowid ASC LIMIT 100",
+             ORDER BY status='open' DESC, created_at DESC, rowid DESC LIMIT 100",
         )?;
         let todos = stmt
             .query_map([space.as_str()], |r| {
@@ -2741,17 +2740,26 @@ impl Store {
                     .get::<_, Option<String>>(4)?
                     .and_then(|answer| serde_json::from_str::<Value>(&answer).ok())
                     .and_then(|answer| todo_outcome(&answer));
-                let body = payload["body"].as_str().unwrap_or("");
+                let head = |text: &Value, chars: usize| {
+                    let text = text.as_str().unwrap_or("");
+                    match text.char_indices().nth(chars) {
+                        Some((end, _)) => format!("{}…", &text[..end]),
+                        None => text.to_owned(),
+                    }
+                };
+                let status: String = r.get(2)?;
+                let links = payload["links"]
+                    .as_array()
+                    .map(|links| links.iter().take(CHIEF_TODO_LINKS).collect::<Vec<_>>());
                 Ok(json!({
                     "todo_id": r.get::<_, String>(0)?,
                     "revision": r.get::<_, i64>(1)?,
-                    "status": outcome.unwrap_or("open"),
-                    "title": payload["summary"],
+                    "status": if status == "open" { "open" } else { outcome.unwrap_or("closed") },
+                    "title": head(&payload["summary"], 200),
                     "priority": payload["priority"],
                     "state": payload["state"],
-                    "body_head": body.chars().take(240).collect::<String>(),
-                    "body_bytes": body.len(),
-                    "links": payload["links"],
+                    "body_head": head(&payload["body"], 240),
+                    "links": links,
                     "task_ids": payload["task_ids"],
                     "snoozed_until": r.get::<_, Option<i64>>(5)?.and_then(format_local_minute),
                 }))
@@ -2761,17 +2769,30 @@ impl Store {
     }
 
     pub fn require_todo(&self, space: &SpaceId, request_id: &str) -> StoreResult<()> {
-        let found: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM inbox_items
-                           WHERE request_id=?1 AND kind='todo' AND space_id=?2)",
-            params![request_id, space.as_str()],
-            |r| r.get(0),
-        )?;
-        if found {
-            Ok(())
-        } else {
-            rejected("not_found", "TODO not found in this space")
+        match self.todo_status(space, request_id)? {
+            Some(_) => Ok(()),
+            None => rejected("not_found", "TODO not found in this space"),
         }
+    }
+
+    pub fn require_open_todo(&self, space: &SpaceId, request_id: &str) -> StoreResult<()> {
+        match self.todo_status(space, request_id)?.as_deref() {
+            Some("open") => Ok(()),
+            Some(_) => rejected("conflict", "TODO is closed"),
+            None => rejected("not_found", "TODO not found in this space"),
+        }
+    }
+
+    fn todo_status(&self, space: &SpaceId, request_id: &str) -> StoreResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT status FROM inbox_items
+                 WHERE request_id=?1 AND kind='todo' AND space_id=?2",
+                params![request_id, space.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// Records that a task was requested for an open TODO. The revision
@@ -2792,7 +2813,7 @@ impl Store {
                  json_insert(COALESCE(json_extract(payload_json, '$.task_ids'), json_array()),
                              '$[#]', ?3))
              WHERE request_id=?1 AND kind='todo' AND space_id=?2 AND status='open'
-               AND json_array_length(COALESCE(json_extract(payload_json, '$.task_ids'), '[]'))<32
+               AND COALESCE(json_array_length(payload_json, '$.task_ids'), 0)<32
                AND NOT EXISTS(SELECT 1 FROM json_each(payload_json, '$.task_ids') WHERE value=?3)",
             params![request_id, space.as_str(), task_id],
         )?;
@@ -8478,13 +8499,14 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             seen,
-            [("Open", "open"), ("Done", "done"), ("Canceled", "canceled")]
+            [("Open", "open"), ("Canceled", "canceled"), ("Done", "done")]
         );
         assert_eq!(todos[0]["todo_id"], open.as_str());
         assert_eq!(todos[0]["revision"], 1);
         assert_eq!(todos[0]["priority"], "A");
-        assert_eq!(todos[0]["body_head"].as_str().unwrap().chars().count(), 240);
-        assert_eq!(todos[0]["body_bytes"], 900);
+        let head = todos[0]["body_head"].as_str().unwrap();
+        assert_eq!(head.chars().count(), 241);
+        assert!(head.ends_with('…'));
     }
 
     #[test]
@@ -8523,7 +8545,14 @@ mod tests {
     fn local_minutes_round_trip() {
         let at = parse_local_minute("2026-12-18T09:05").unwrap();
         assert_eq!(format_local_minute(at).unwrap(), "2026-12-18T09:05");
-        for bad in ["2026-12-18", "2026-13-01T00:00", "2026-12-18T24:00", "x"] {
+        for bad in [
+            "2026-12-18",
+            "2026-13-01T00:00",
+            "2026-12-18T24:00",
+            "2026-02-31T09:00",
+            "2026-12-18T9:05",
+            "x",
+        ] {
             assert!(parse_local_minute(bad).is_none());
         }
     }

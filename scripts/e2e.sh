@@ -104,7 +104,7 @@ must_have "$(act default "{\"type\":\"enqueue\",\"title\":\"x\",\"brief\":\"y\",
 must_have "$(act work "{\"type\":\"todo_op\",\"op\":\"update\",\"todo_id\":\"$TODO\",\"revision\":1,\"priority\":\"A\"}")" \
   "TODO updated"
 must_have "$(act work "{\"type\":\"todo_op\",\"op\":\"done\",\"todo_id\":\"$TODO\",\"revision\":1}")" \
-  "edited elsewhere"
+  "changed after Chief read it"
 must_have "$(act work "{\"type\":\"todo_op\",\"op\":\"done\",\"todo_id\":\"$TODO\",\"revision\":2}")" \
   "TODO done"
 # The same action works in the schedule's own space.

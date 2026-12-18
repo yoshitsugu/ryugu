@@ -148,15 +148,26 @@ fn preview(ui: &Rc<Ui>, row: &Value, base: &Value, id: &str) {
         p.append(&block);
     }
 
-    let tasks = items(&st.snapshot["tasks"])
-        .iter()
-        .filter(|task| items(&q["task_ids"]).contains(&task["task_id"]))
-        .collect::<Vec<_>>();
-    if !tasks.is_empty() {
+    // Tasks are archived a day after they finish, sooner than most
+    // TODOs close, so an archived one is still listed, without a jump.
+    let linked = items(&q["task_ids"]);
+    let of = |key: &str| {
+        items(&st.snapshot[key])
+            .iter()
+            .filter(|task| linked.contains(&task["task_id"]))
+            .collect::<Vec<_>>()
+    };
+    let (tasks, archived) = (of("tasks"), of("archived_tasks"));
+    if !tasks.is_empty() || !archived.is_empty() {
         label(p, tr!("依頼した作業", "Requested work"), "brief-note");
         for task in tasks {
             let title = format!("{}　{}", super::status(task), field(task, "title"));
             super::jump(ui, p, &title, 1, &task["task_id"]);
+        }
+        for task in archived {
+            let title = field(task, "title");
+            let title = tr_format!("アーカイブ済み　{title}", "Archived　{title}");
+            label(p, &title, "dim-label");
         }
     }
 

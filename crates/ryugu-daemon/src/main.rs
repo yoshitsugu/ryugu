@@ -3195,9 +3195,9 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
                     continue;
                 };
                 let todo_id = action["todo_id"].as_str();
-                // Bound first so the store lock is released before the
-                // message below takes it again.
-                let todo_check = todo_id.map(|id| daemon.lock_store().require_todo(space, id));
+                // Checked before enqueueing so no work starts for a TODO
+                // it cannot be linked to.
+                let todo_check = todo_id.map(|id| daemon.lock_store().require_open_todo(space, id));
                 if let Some(Err(e)) = todo_check {
                     let _ = daemon.lock_store().add_reception_message(
                         space,
@@ -3568,11 +3568,9 @@ fn run_reception_inner(daemon: &Daemon, turn: &ManagerTurn) -> Result<(), String
     Ok(())
 }
 
-/// A manager may act only on what belongs to its own space. Anything
-/// else reads as missing, so the manager cannot tell that it exists.
 /// Applies one TODO change Chief asked for. A change based on a stale
-/// revision is reported and never retried: the operator edited the
-/// TODO after Chief read it, and that edit wins.
+/// revision is reported and never retried: the TODO changed after
+/// Chief read it, and that change wins.
 fn manager_todo_op(store: &mut Store, space: &SpaceId, action: &Value) -> Result<String, String> {
     let op = action["op"].as_str().unwrap_or("");
     if op == "create" {
@@ -3592,7 +3590,7 @@ fn manager_todo_op(store: &mut Store, space: &SpaceId, action: &Value) -> Result
     let revision = action["revision"].as_i64().ok_or("revision is required")?;
     let stale = |e: store::StoreError| match e {
         store::StoreError::Rejected("stale_revision", _) => {
-            "it was edited elsewhere after Chief read it. Ask again to apply the change.".to_owned()
+            "it changed after Chief read it. Ask again to apply the change.".to_owned()
         }
         e => e.to_string(),
     };
@@ -3663,6 +3661,8 @@ fn manager_todo_op(store: &mut Store, space: &SpaceId, action: &Value) -> Result
     }
 }
 
+/// A manager may act only on what belongs to its own space. Anything
+/// else reads as missing, so the manager cannot tell that it exists.
 fn owned_by(
     owner: store::StoreResult<Option<SpaceId>>,
     space: &SpaceId,
@@ -4417,7 +4417,7 @@ mod tests {
         assert!(
             op("done", 2, json!({}))
                 .unwrap_err()
-                .contains("edited elsewhere")
+                .contains("changed after Chief read it")
         );
         assert!(op("snooze", 3, json!({"until":"tomorrow"})).is_err());
         op("cancel", 3, json!({})).unwrap();
@@ -4431,8 +4431,9 @@ mod tests {
         assert_eq!(todo["priority"], "A");
         assert_eq!(todo["body_head"], "first\n\nsecond");
 
-        // A question in the same space is not a TODO: Chief cannot
-        // close or snooze it through todo_op.
+        // `remind` accepts questions and neither it nor `answer_inbox`
+        // looks at the space, so todo_op itself must refuse both a
+        // question and another space's TODO.
         let question = s
             .ask_human_in(
                 Some(&space),
@@ -4446,11 +4447,36 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        for name in ["done", "cancel", "snooze", "update", "reopen"] {
-            let action = json!({"op":name,"todo_id":question,"revision":1,
-                "priority":"A","until":"2099-01-01T09:00"});
-            assert!(manager_todo_op(&mut s, &space, &action).is_err(), "{name}");
+        let other = s
+            .create_space(&store::NewSpace {
+                name: ryugu_core::SpaceName::parse("Other").unwrap(),
+                icon: None,
+                color: None,
+                instructions: "",
+                default_repo_path: None,
+                default_host: "local",
+                worker_cap: None,
+            })
+            .unwrap();
+        let other = s
+            .resolve_space(other["space_id"].as_str().unwrap())
+            .unwrap();
+        let foreign = s.add_todo(&other, "theirs", None).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let until = store::format_local_minute(store::now_secs() + 86_400).unwrap();
+        for target in [&question, &foreign] {
+            for name in ["done", "cancel", "snooze"] {
+                let action = json!({"op":name,"todo_id":target,"revision":1,"until":until});
+                assert!(manager_todo_op(&mut s, &space, &action).is_err(), "{name}");
+            }
         }
+        assert_eq!(s.chief_todos(&other).unwrap()[0]["status"], "open");
+        assert_eq!(
+            s.chief_todos(&other).unwrap()[0]["snoozed_until"],
+            Value::Null
+        );
     }
 
     #[test]

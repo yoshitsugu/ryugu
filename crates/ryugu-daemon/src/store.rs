@@ -3104,9 +3104,14 @@ impl Store {
              WHERE attempt_id=?1 AND status='open'",
             [attempt_id],
         )?;
-        // A collection run that succeeded has nothing to review: what it
-        // found is already on the TODO list. Failures stay visible.
-        if Self::is_collection_task(&tx, &task_id)? {
+        // A clean collection run has nothing to review: what it found is
+        // already on the TODO list. One that reports open issues (a
+        // source it could not read) stays visible like any result.
+        let clean = result
+            .get("open_issues")
+            .and_then(Value::as_str)
+            .is_none_or(|issues| issues.trim().is_empty());
+        if clean && Self::is_collection_task(&tx, &task_id)? {
             tx.execute(
                 "UPDATE tasks SET archived=1, seen_revision=revision WHERE id=?1",
                 [&task_id],
@@ -4261,6 +4266,16 @@ impl Store {
                 continue;
             }
             let key = format!("schedule:{id}:{slot}");
+            let collects: bool = self.conn.query_row(
+                "SELECT collects_todos FROM schedules WHERE id=?1",
+                [&id],
+                |r| r.get(0),
+            )?;
+            let brief = if collects {
+                format!("{brief}\n\n{}", collection::WORKER_BRIEF)
+            } else {
+                brief
+            };
             let req = EnqueueRequest::parse(UnvalidatedEnqueueRequest {
                 title: &title,
                 brief: &brief,

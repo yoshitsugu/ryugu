@@ -27,6 +27,7 @@ fn releases(r: &Value) -> usize {
 pub(super) fn ordered(s: &Value) -> Vec<&Value> {
     let mut rows = items(&s["inbox"])
         .iter()
+        .chain(items(&s["reopen_candidates"]))
         .chain(items(&s["tasks"]).iter().filter(|t| attention::stuck(t)))
         .collect::<Vec<_>>();
     rows.sort_by_cached_key(|r| {

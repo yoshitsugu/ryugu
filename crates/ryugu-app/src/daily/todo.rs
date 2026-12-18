@@ -131,6 +131,21 @@ fn preview(ui: &Rc<Ui>, row: &Value, base: &Value, id: &str) {
         meta.push(tr!("返事待ち", "Waiting for a reply").to_owned());
     }
     label(p, &meta.join("　·　"), "brief-note");
+    let closed = row["closed"] == true;
+    if closed {
+        let activity = match field(q, "reopen_candidate") {
+            "" => tr!(
+                "閉じたあとに、元の依頼に新しい動きがありました。",
+                "The original item moved again after this TODO was closed."
+            )
+            .to_owned(),
+            text => tr_format!(
+                "閉じたあとの新しい動き: {text}",
+                "New activity after this TODO was closed: {text}"
+            ),
+        };
+        label(p, &activity, "warning");
+    }
     if let Some(body) = q["body"].as_str() {
         let text = crate::markdown::label(body);
         text.add_css_class("todo-body");
@@ -172,6 +187,24 @@ fn preview(ui: &Rc<Ui>, row: &Value, base: &Value, id: &str) {
     }
 
     let slot = super::action_group(p);
+    if closed {
+        action_in(
+            ui,
+            &slot(),
+            tr!("再開する", "Reopen"),
+            "reopen_todo",
+            base.clone(),
+        );
+        action_in(
+            ui,
+            &slot(),
+            tr!("閉じたままにする", "Keep closed"),
+            "dismiss_reopen_candidate",
+            base.clone(),
+        )
+        .add_css_class("utility");
+        return;
+    }
     let mut done = base.clone();
     done["answer"] = json!({"done":true});
     action_in(

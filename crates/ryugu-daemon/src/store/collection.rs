@@ -18,6 +18,17 @@ const CANDIDATE_FIELDS: [&str; 7] = [
     "new_activity",
 ];
 
+/// Appended to the brief of every task a collection schedule fires, so
+/// the schedule's own brief only has to say where to look.
+pub(super) const WORKER_BRIEF: &str = r#"How to report what you found
+Report every item that needs the user's action as one JSON array, then pipe it once to `ryugu-cli todo-candidates --file -`. Do not read, edit or close existing TODOs: Ryugu matches each candidate by external_ids and decides what changes.
+Each candidate: {"external_ids":["slack:TEAM/CHANNEL/TS"],"title":"...","body":"Markdown detail","priority":"A|B|C","links":["https://..."],"update":"what is new since last time","new_activity":true}
+- external_ids (required): stable IDs of the source item, the same on every run, such as "github:owner/repo#12", "jira:SITE/ABC-123", "slack:TEAM/CHANNEL/TS", "gmail:THREAD_ID". List every ID when one action appears in several places.
+- title, body, priority: used only when the TODO is new. An existing TODO keeps what the user wrote.
+- update: a short dated note of what changed. It is appended to an existing TODO once.
+- new_activity: true only when someone else acted on the item after the previous run. A TODO the user already closed is then shown to them as a candidate to reopen; it is never reopened for them.
+Report only what is in the sources. Never put credentials, tokens or private session URLs in a candidate. Then finish with `ryugu-cli report-result`. If a source could not be read, name it in --open-issues: only a run without open issues is filed away unseen. Send nothing to anyone: this task only reads."#;
+
 /// What one intake changed. A space is notified only when `added` or
 /// `reopen` is not zero.
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -286,7 +297,8 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ryugu_core::{ScheduleSpec, UnvalidatedScheduleSpec};
+    use crate::WorkerLimitSetting;
+    use ryugu_core::{ScheduleSpec, UnvalidatedScheduleSpec, WorkerLimit};
 
     fn home() -> SpaceId {
         SpaceId::default_space()
@@ -454,6 +466,8 @@ mod tests {
     #[test]
     fn only_a_collection_schedule_task_may_submit_and_its_success_is_not_reported() {
         let mut s = Store::open_in_memory().unwrap();
+        s.set_worker_limit(WorkerLimitSetting::Manual(WorkerLimit::new(4).unwrap()))
+            .unwrap();
         let schedule = collection_schedule(&mut s);
         let fire = |s: &mut Store, after: i64| {
             let fired = s.fire_due_schedules(now_secs() + after).unwrap();
@@ -490,5 +504,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unseen(&s), 1);
+
+        let partial = fire(&mut s, 11_100);
+        assert!(partial.brief.contains("todo-candidates"));
+        s.report_result(
+            &partial.attempt_id,
+            &partial.capability,
+            &json!({"summary": "partial", "open_issues": "Slack could not be read"}),
+        )
+        .unwrap();
+        assert_eq!(unseen(&s), 2);
     }
 }

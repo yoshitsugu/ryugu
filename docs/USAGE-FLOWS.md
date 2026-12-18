@@ -225,6 +225,32 @@ Submit the same task definition as a normal worker on a schedule.
    the CLI (`ryugu-cli schedules`, `schedule-disable`, and
    `schedule-delete`) or through a real reception agent.
 
+### Collect TODOs on a schedule
+
+A schedule can gather what needs your action from mail, chat and issue
+trackers and keep the TODO list current.
+
+1. Create a schedule whose brief says where to look, then mark it:
+   `ryugu-cli schedule-collect --schedule ID` (`--off` to undo). Only the
+   operator can mark one; `ryugu-cli schedules` shows `[collects TODOs]`.
+2. Each run gets the reporting instructions appended to its brief and
+   submits candidates with `ryugu-cli todo-candidates --file -`. Tasks of
+   any other schedule are refused.
+3. Ryugu matches each candidate by `external_ids`:
+   - no TODO yet: a TODO is added;
+   - an open TODO: new links and the `update` note are appended. Its
+     title, priority and existing detail stay as you left them;
+   - a TODO you closed: nothing, unless the candidate reports
+     `new_activity`. Then it appears in Today tagged "Reopen?" with
+     **Reopen** and **Keep closed**. Collection never reopens it.
+4. A run without open issues is archived without asking for review. You
+   get one chat line only when TODOs were added or flagged. A run that
+   names a source it could not read stays in Review.
+
+The same intake imports an existing list: write the candidates as JSON
+and run `ryugu-cli todo-candidates --file list.json --space NAME` as the
+operator. External IDs make a rerun change nothing.
+
 ## Flow 9: Sidecars
 
 With the Rex backend, use `▦` at the upper right of the selected worker to

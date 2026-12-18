@@ -682,6 +682,7 @@ pub fn refresh(ui: &Rc<Ui>) {
         s["worker_limit"],
         (page == 1 && s["reserved_slots"].as_i64().unwrap_or(0) > 0).then(|| now_unix() / 60),
         s["inbox"],
+        s["reopen_candidates"],
         s["tasks"],
         s["workers"],
         s["workflow_supported"],
@@ -884,6 +885,9 @@ pub fn refresh(ui: &Rc<Ui>) {
                 }
                 if q["state"] == "waiting" {
                     tag = format!("{tag} · {}", tr!("返事待ち", "Waiting"));
+                }
+                if row["closed"] == true {
+                    tag = format!("{tag} · {}", tr!("再開候補", "Reopen?"));
                 }
                 tag
             }

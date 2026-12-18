@@ -107,6 +107,7 @@ fn usage() {
 }
 
 const BARE_FLAG: &str = "\0";
+const SEP_IN_VALUE: &str = "\0\x01";
 const MULTI_SEP: char = '\x1f';
 
 fn parse_opts(args: &[String]) -> HashMap<String, String> {
@@ -125,12 +126,16 @@ fn parse_opts(args: &[String]) -> HashMap<String, String> {
             match value {
                 Some(v) => {
                     if key == "link" {
-                        map.entry(key.to_string())
-                            .and_modify(|old: &mut String| {
-                                old.push(MULTI_SEP);
-                                old.push_str(&v);
-                            })
-                            .or_insert(v);
+                        if v.contains(MULTI_SEP) {
+                            map.insert(key.to_string(), SEP_IN_VALUE.to_string());
+                        } else {
+                            map.entry(key.to_string())
+                                .and_modify(|old: &mut String| {
+                                    old.push(MULTI_SEP);
+                                    old.push_str(&v);
+                                })
+                                .or_insert(v);
+                        }
                     } else {
                         map.insert(key.to_string(), v);
                     }
@@ -228,7 +233,11 @@ fn todo_fields(opts: &HashMap<String, String>) -> Result<serde_json::Map<String,
         ("priority", "priority"),
         ("state", "state"),
     ] {
-        if opts.contains_key(&format!("clear-{opt}")) {
+        let clear_key = format!("clear-{opt}");
+        if opts.contains_key(&clear_key) && opts.contains_key(opt) {
+            return Err(format!("--{clear_key} and --{opt} cannot be used together"));
+        }
+        if opts.contains_key(&clear_key) {
             fields.insert(field.into(), Value::Null);
         } else if let Some(v) = opts.get(opt) {
             if v == BARE_FLAG {
@@ -237,9 +246,15 @@ fn todo_fields(opts: &HashMap<String, String>) -> Result<serde_json::Map<String,
             fields.insert(field.into(), json!(v));
         }
     }
+    if opts.contains_key("clear-links") && opts.contains_key("link") {
+        return Err("--clear-links and --link cannot be used together".into());
+    }
     if opts.contains_key("clear-links") {
         fields.insert("links".into(), Value::Null);
     } else if let Some(links) = opts.get("link") {
+        if links == SEP_IN_VALUE {
+            return Err("--link value must not contain control characters".into());
+        }
         let urls: Vec<&str> = links.split(MULTI_SEP).collect();
         if urls.contains(&BARE_FLAG) {
             return Err("--link requires a value (use --link=URL)".into());
@@ -328,9 +343,11 @@ fn print_space(space: &Value) {
 }
 
 fn need<'a>(opts: &'a HashMap<String, String>, key: &str) -> Result<&'a str, String> {
-    opts.get(key)
-        .map(std::string::String::as_str)
-        .ok_or_else(|| format!("--{key} is required"))
+    match opts.get(key) {
+        Some(v) if v == BARE_FLAG => Err(format!("--{key} requires a value (use --{key}=TEXT)")),
+        Some(v) => Ok(v.as_str()),
+        None => Err(format!("--{key} is required")),
+    }
 }
 
 fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
@@ -1971,6 +1988,33 @@ mod tests {
         // valued first, then bare
         let opts = parse_opts(&args(&["--link=https://a.example", "--link"]));
         assert!(todo_fields(&opts).is_err());
+    }
+
+    #[test]
+    fn todo_fields_rejects_clear_set_conflict() {
+        let args = |items: &[&str]| items.iter().map(ToString::to_string).collect::<Vec<_>>();
+
+        let opts = parse_opts(&args(&["--clear-body", "--body=text"]));
+        assert!(todo_fields(&opts).is_err());
+
+        let opts = parse_opts(&args(&["--clear-links", "--link=https://a.example"]));
+        assert!(todo_fields(&opts).is_err());
+    }
+
+    #[test]
+    fn todo_fields_rejects_separator_in_link_value() {
+        let args = |items: &[&str]| items.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let opts = parse_opts(&args(&["--link=https://a.example\x1fhttps://b.example"]));
+        assert!(todo_fields(&opts).is_err());
+    }
+
+    #[test]
+    fn need_rejects_bare_flag() {
+        let opts = parse_opts(&["--title".to_string()]);
+        assert!(need(&opts, "title").is_err());
+
+        let opts = parse_opts(&["--title=hello".to_string()]);
+        assert_eq!(need(&opts, "title").unwrap(), "hello");
     }
 
     #[test]

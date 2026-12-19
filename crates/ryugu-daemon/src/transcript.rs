@@ -235,11 +235,11 @@ pub fn parse_remote(
 }
 
 /// Read a window, read it again at the largest size when it holds no
-/// complete line, then parse the lines. `read` reads one window of the given
-/// length. A line longer than the largest window is skipped one window per
-/// call: reading on returns that window's end with no entries, and the next
-/// `After` goes on from there; reading back stops at it and the next
-/// `Before` goes on from there.
+/// complete line, then parse the lines: at most two reads. `read` reads one
+/// window of the given length. A line longer than the largest window is
+/// skipped one window per call: reading on returns that window's end with no
+/// entries, and the next `After` goes on from there; reading back stops at
+/// it and the next `Before` goes on from there.
 ///
 /// Every read but one from the start of the file drops what comes before
 /// its first newline (see [`window`]), so `end` may safely point inside a
@@ -513,7 +513,7 @@ fn excerpt(text: &str) -> (String, usize, bool) {
 }
 
 /// The first `limit` characters, with an ellipsis when something was cut.
-fn clip(text: &str, limit: usize) -> String {
+pub fn clip(text: &str, limit: usize) -> String {
     match text.char_indices().nth(limit) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_owned(),

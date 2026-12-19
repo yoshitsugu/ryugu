@@ -1515,12 +1515,16 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
             });
         }
         if let Some(worker) = row["worker_id"].as_str().map(str::to_owned) {
+            let task = field(row, "task_id").to_owned();
             button(
                 ui,
                 p,
                 tr!("ワーカーの会話を開く", "Open conversation"),
                 false,
-                move |ui| super::conversation::open(ui, &worker),
+                move |ui| {
+                    select_task(ui, &task);
+                    super::conversation::open(ui, &worker);
+                },
             );
         }
         if row["decision_id"].is_string() {
@@ -1608,12 +1612,16 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
             );
         }
         if let Some(worker) = row["worker_id"].as_str().map(str::to_owned) {
+            let task = field(row, "task_id").to_owned();
             button(
                 ui,
                 p,
                 tr!("ワーカーの会話を開く", "Open conversation"),
                 false,
-                move |ui| super::conversation::open(ui, &worker),
+                move |ui| {
+                    select_task(ui, &task);
+                    super::conversation::open(ui, &worker);
+                },
             );
         }
         if row["outcome"] == "changes" {

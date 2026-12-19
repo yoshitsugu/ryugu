@@ -595,6 +595,8 @@ fn switch_space(ui: &Rc<Ui>, id: &str) {
         view
     };
     clear_space_view(ui);
+    // The conversation is of a worker in the space left.
+    super::conversation::close(ui);
     ui.chat_entry.set_text(&view.draft);
     let page = view
         .page

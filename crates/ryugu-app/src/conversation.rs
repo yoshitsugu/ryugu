@@ -11,9 +11,11 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-const LOCAL_POLL: Duration = Duration::from_secs(1);
+// A little under the 1 s refresh that drives the polls, so a tick that
+// comes a few milliseconds early is not skipped.
+const LOCAL_POLL: Duration = Duration::from_millis(900);
 // Each read of a remote transcript is an SSH round trip.
-const REMOTE_POLL: Duration = Duration::from_secs(3);
+const REMOTE_POLL: Duration = Duration::from_millis(2900);
 const TIMEOUT: Duration = Duration::from_secs(20);
 // A long follow drops the oldest lines; scrolling back reads them again.
 const KEEP: usize = 2000;
@@ -50,6 +52,7 @@ pub(super) struct View {
     hidden: Cell<usize>,
     drawn: Cell<usize>,
     want_earlier: Cell<bool>,
+    earlier_inflight: Cell<bool>,
 }
 
 #[derive(Default)]
@@ -58,6 +61,9 @@ struct Data {
     inflight: bool,
     // The connection a request went out on; a reconnect drops its reply.
     sent_on: u64,
+    // A failure that asking again will not fix, such as a daemon without
+    // the method; polling waits for the tab to be opened again.
+    stopped: bool,
     last_poll: Option<Instant>,
     history_key: String,
     available: Option<bool>,
@@ -117,9 +123,12 @@ impl Data {
         let available = value["available"] == true;
         changed |= self.available != Some(available);
         self.available = Some(available);
+        // A note on a skipped line comes once; the next reads say nothing.
         let note = value["note"].as_str().map(str::to_owned);
-        changed |= note != self.note;
-        self.note = note;
+        if note.is_some() || read != Read::After || value["reset"] == true {
+            changed |= note != self.note;
+            self.note = note;
+        }
         if !available {
             changed |= !self.entries.is_empty();
             self.entries.clear();
@@ -132,6 +141,7 @@ impl Data {
         match read {
             Read::Before if reset => {
                 // The file was replaced while scrolling back: read it anew.
+                // (The daemon does not flag this on a read back yet.)
                 let (title, host) = (
                     std::mem::take(&mut self.title),
                     std::mem::take(&mut self.host),
@@ -199,26 +209,50 @@ pub(super) fn open(ui: &Rc<Ui>, worker_id: &str) {
     if *view.worker.borrow() != worker_id {
         view.generation.set(view.generation.get() + 1);
         worker_id.clone_into(&mut view.worker.borrow_mut());
-        *view.data.borrow_mut() = Data::default();
+        {
+            // A read for the previous worker may still be under way. Its
+            // reply is dropped, but the next read waits for it, so quick
+            // clicks through workers do not pile up reads on the daemon.
+            let mut data = view.data.borrow_mut();
+            *data = Data {
+                inflight: data.inflight,
+                sent_on: data.sent_on,
+                ..Data::default()
+            };
+        }
         view.flipped.borrow_mut().clear();
         view.position.set(spaces::ChatAt::Bottom);
         view.anchor.set(None);
         view.want_earlier.set(false);
+        view.earlier_inflight.set(false);
         view.shown.set(PAGE);
         view.drawn.set(0);
         let title = worker_title(ui, worker_id);
         view.tab_label.set_text(&tab_text(&title));
         view.data.borrow_mut().title = title;
-        view.render(ui);
+        view.render(ui, false);
     }
+    view.data.borrow_mut().stopped = false;
     if let Some(pos) = ui.notebook.page_num(&view.page) {
         ui.notebook.set_current_page(Some(pos));
     }
     poll(ui);
 }
 
+/// Closes the tab, as its × does.
+pub(super) fn close(ui: &Ui) {
+    // Released before the page goes: removing it switches pages, which
+    // reads the tab again.
+    let view = ui.conversation.borrow_mut().take();
+    if let Some(view) = view
+        && let Some(pos) = ui.notebook.page_num(&view.page)
+    {
+        ui.notebook.remove_page(Some(pos));
+    }
+}
+
 /// The worker whose conversation is on screen, if the tab is showing.
-pub(super) fn shown_worker(ui: &Ui) -> Option<String> {
+fn shown_worker(ui: &Ui) -> Option<String> {
     let view = ui.conversation.borrow().clone()?;
     (ui.daily.tools_visible() && ui.notebook.current_page() == ui.notebook.page_num(&view.page))
         .then(|| view.worker.borrow().clone())
@@ -251,6 +285,13 @@ pub(super) fn poll(ui: &Rc<Ui>) {
     *view.follow_up_task.borrow_mut() = facts.follow_up;
     let connection = *ui.generation.borrow();
     let mut data = view.data.borrow_mut();
+    if data.stopped {
+        return;
+    }
+    if data.loaded && data.history_key != facts.history_key {
+        // A report drawn before may be for an earlier finish of the task.
+        view.reported.borrow_mut().clear();
+    }
     // The reply names the host; the snapshot is only a guess before it,
     // and lacks workers of other spaces.
     let remote = if data.loaded {
@@ -295,12 +336,25 @@ fn request(ui: &Rc<Ui>, view: &Rc<View>, params: Value, read: Read, history: Opt
     let view2 = Rc::clone(view);
     let ui2 = Rc::clone(ui);
     call_async(ui, "worker_transcript", params, TIMEOUT, move |result| {
-        if view2.generation.get() != generation {
+        view2.data.borrow_mut().inflight = false;
+        let open = ui2
+            .conversation
+            .borrow()
+            .as_ref()
+            .is_some_and(|view| Rc::ptr_eq(view, &view2));
+        if !open || view2.generation.get() != generation {
             return;
         }
-        view2.data.borrow_mut().inflight = false;
+        if read == Read::Before {
+            view2.earlier_inflight.set(false);
+        }
         match result {
             Ok(value) => {
+                if read == Read::Before {
+                    // Keep the reader's place, as laid out when the lines come.
+                    let adj = view2.scroll.vadjustment();
+                    view2.anchor.set(Some(adj.upper() - adj.value()));
+                }
                 let following = matches!(view2.position.get(), spaces::ChatAt::Bottom);
                 let changed = view2.data.borrow_mut().absorb(
                     &value,
@@ -313,20 +367,51 @@ fn request(ui: &Rc<Ui>, view: &Rc<View>, params: Value, read: Read, history: Opt
                     view2
                         .tab_label
                         .set_text(&tab_text(&view2.data.borrow().title));
-                    view2.render(&ui2);
+                    view2.render(&ui2, read == Read::Before);
                 } else {
                     view2.update_footer(&ui2);
                 }
                 if view2.want_earlier.take() {
-                    view2.earlier(&ui2);
+                    let weak = Rc::downgrade(&view2);
+                    let weak_ui = Rc::downgrade(&ui2);
+                    after_layout(&view2.list, move || {
+                        if let (Some(view), Some(ui)) = (weak.upgrade(), weak_ui.upgrade()) {
+                            view.earlier(&ui);
+                        }
+                    });
                 }
             }
             Err(error) => {
                 mark_request_error(&ui2, &error);
-                view2.data.borrow_mut().error = Some(error.to_string());
-                view2.update_footer(&ui2);
+                view2.want_earlier.set(false);
+                let loaded = {
+                    let mut data = view2.data.borrow_mut();
+                    data.error = Some(error.to_string());
+                    // Asking again cannot help a daemon without the method
+                    // or a worker that is gone.
+                    data.stopped = !error.is_transport() && !data.loaded;
+                    data.loaded
+                };
+                if loaded {
+                    view2.update_footer(&ui2);
+                } else {
+                    view2.render(&ui2, false);
+                }
             }
         }
+    });
+}
+
+/// Runs `f` once the widget's next frame is laid out.
+fn after_layout(widget: &impl IsA<gtk4::Widget>, f: impl FnOnce() + 'static) {
+    let f = RefCell::new(Some(f));
+    widget.add_tick_callback(move |_, _| {
+        if let Some(f) = f.take() {
+            // The frame lays out after its tick callbacks; an idle added
+            // now runs after that.
+            glib::idle_add_local_once(f);
+        }
+        glib::ControlFlow::Break
     });
 }
 
@@ -392,7 +477,7 @@ fn worker_title(ui: &Ui, worker_id: &str) -> String {
 
 fn tab_text(title: &str) -> String {
     let short: String = title.chars().take(18).collect();
-    format!("{} {short}", tr!("会話", "Conversation"))
+    format!("💬 {short}")
 }
 
 impl View {
@@ -476,6 +561,7 @@ impl View {
             hidden: Cell::new(0),
             drawn: Cell::new(0),
             want_earlier: Cell::new(false),
+            earlier_inflight: Cell::new(false),
         });
         view.connect(ui, &close);
         view
@@ -484,14 +570,8 @@ impl View {
     fn connect(self: &Rc<Self>, ui: &Rc<Ui>, close: &gtk4::Button) {
         let weak_ui = Rc::downgrade(ui);
         close.connect_clicked(move |_| {
-            let Some(ui) = weak_ui.upgrade() else { return };
-            // Released before the page goes: removing it switches pages,
-            // which reads the tab again.
-            let view = ui.conversation.borrow_mut().take();
-            if let Some(view) = view
-                && let Some(pos) = ui.notebook.page_num(&view.page)
-            {
-                ui.notebook.remove_page(Some(pos));
+            if let Some(ui) = weak_ui.upgrade() {
+                self::close(&ui);
             }
         });
         let weak = Rc::downgrade(self);
@@ -499,23 +579,24 @@ impl View {
         self.fold.connect_toggled(move |_| {
             if let (Some(view), Some(ui)) = (weak.upgrade(), weak_ui.upgrade()) {
                 view.flipped.borrow_mut().clear();
-                view.render(&ui);
+                view.render(&ui, false);
             }
         });
         let weak = Rc::downgrade(self);
         let weak_ui = Rc::downgrade(ui);
         self.thinking.connect_toggled(move |_| {
             if let (Some(view), Some(ui)) = (weak.upgrade(), weak_ui.upgrade()) {
-                view.render(&ui);
+                view.render(&ui, false);
             }
         });
         let weak = Rc::downgrade(self);
         let weak_ui = Rc::downgrade(ui);
+        // Runs inside the language switch, so render must not bind again.
         language::bind(&self.page, move |_| {
             if let (Some(view), Some(ui)) = (weak.upgrade(), weak_ui.upgrade()) {
                 view.tab_label
                     .set_text(&tab_text(&view.data.borrow().title));
-                view.render(&ui);
+                view.render(&ui, false);
             }
         });
         let weak = Rc::downgrade(self);
@@ -536,14 +617,12 @@ impl View {
             let weak = weak.clone();
             let adj = adj.clone();
             glib::idle_add_local_once(move || {
-                let Some(view) = weak.upgrade() else { return };
-                if let Some(from_bottom) = view.anchor.take() {
-                    adj.set_value(adj.upper() - from_bottom);
-                    view.position.set(spaces::ChatAt::read(&adj));
-                } else {
+                // A redraw puts the position back itself once laid out.
+                if let Some(view) = weak.upgrade()
+                    && !view.rendering.get()
+                {
                     view.position.get().apply(&adj);
                 }
-                view.rendering.set(false);
             });
         });
         let weak = Rc::downgrade(self);
@@ -557,11 +636,14 @@ impl View {
     }
 
     fn earlier(self: &Rc<Self>, ui: &Rc<Ui>) {
-        let adj = self.scroll.vadjustment();
+        if self.earlier_inflight.get() {
+            return;
+        }
         if self.hidden.get() > 0 {
+            let adj = self.scroll.vadjustment();
             self.shown.set(self.shown.get() + PAGE);
             self.anchor.set(Some(adj.upper() - adj.value()));
-            self.render(ui);
+            self.render(ui, false);
             return;
         }
         let data = self.data.borrow();
@@ -569,7 +651,7 @@ impl View {
             return;
         }
         if data.inflight && data.sent_on == *ui.generation.borrow() {
-            // Asked again once the read under way comes back.
+            // Asked once the read under way comes back.
             self.want_earlier.set(true);
             return;
         }
@@ -579,8 +661,7 @@ impl View {
             "history": false,
         });
         drop(data);
-        self.shown.set(self.shown.get() + PAGE);
-        self.anchor.set(Some(adj.upper() - adj.value()));
+        self.earlier_inflight.set(true);
         request(ui, self, params, Read::Before, None);
     }
 
@@ -615,14 +696,22 @@ impl View {
         self.footer.set_text(text.trim());
     }
 
-    fn render(self: &Rc<Self>, ui: &Rc<Ui>) {
+    /// Draws the list again. `before` says earlier lines were just read.
+    fn render(self: &Rc<Self>, ui: &Rc<Ui>, before: bool) {
         self.rendering.set(true);
-        // A redraw that leaves the height as it was brings no "changed".
+        // As in the chat, the range is known only after layout; this runs
+        // then whether or not the height changed.
         let weak = Rc::downgrade(self);
-        glib::timeout_add_local_once(Duration::from_millis(500), move || {
-            if let Some(view) = weak.upgrade() {
-                view.rendering.set(false);
+        after_layout(&self.list, move || {
+            let Some(view) = weak.upgrade() else { return };
+            let adj = view.scroll.vadjustment();
+            if let Some(from_bottom) = view.anchor.take() {
+                adj.set_value(adj.upper() - from_bottom);
+                view.position.set(spaces::ChatAt::read(&adj));
+            } else {
+                view.position.get().apply(&adj);
             }
+            view.rendering.set(false);
         });
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
@@ -634,11 +723,17 @@ impl View {
             header.push(d.host.clone());
         }
         if !d.tasks.is_empty() {
-            header.push(tr_format!("タスク {} 件", "{} tasks", d.tasks.len()));
+            header.push(tr_format!("タスク {} 件", "Tasks: {}", d.tasks.len()));
         }
         self.header.set_text(&header.join(" · "));
         if !d.loaded {
-            self.note(tr!("会話記録を読み込み中…", "Loading conversation…"));
+            match &d.error {
+                Some(error) => self.note(&tr_format!(
+                    "会話記録を読めませんでした: {error}",
+                    "Could not read the conversation: {error}"
+                )),
+                None => self.note(tr!("会話記録を読み込み中…", "Loading conversation…")),
+            }
         } else if d.available == Some(false) {
             self.note(d.note.as_deref().unwrap_or(tr!(
                 "会話記録が見つかりません。作業を始める前か、Codex・デモ・取り込んだセッションのワーカーです。Ryugu の記録だけを出します。",
@@ -647,14 +742,20 @@ impl View {
         } else if let Some(note) = &d.note {
             self.note(note);
         }
-        let items = timeline(&d.entries, &d.tasks, &d.requests, d.start > 0);
-        // Up in the history, new lines must not push what is read off the top.
-        if !matches!(self.position.get(), spaces::ChatAt::Bottom) && self.drawn.get() > 0 {
-            let added = items.len().saturating_sub(self.drawn.get());
-            self.shown.set(self.shown.get() + added);
+        let mut items = timeline(&d.entries, &d.tasks, &d.requests, d.start > 0);
+        if !self.thinking.is_active() {
+            items.retain(|item| !matches!(item, Item::Entry(e) if e["kind"] == "thinking"));
         }
+        let following = matches!(self.position.get(), spaces::ChatAt::Bottom);
+        let (shown, hidden) = paging(
+            items.len(),
+            self.drawn.get(),
+            self.shown.get(),
+            following,
+            before,
+        );
+        self.shown.set(shown);
         self.drawn.set(items.len());
-        let hidden = items.len().saturating_sub(self.shown.get());
         self.hidden.set(hidden);
         if hidden > 0 || (d.start > 0 && d.available == Some(true)) {
             let more = gtk4::Button::with_label(tr!("↑ さらに前を読む", "↑ Read earlier"));
@@ -698,7 +799,18 @@ impl View {
                 if !at.is_empty() {
                     parts.push(at);
                 }
-                parts.push(daily::status(task).to_owned());
+                // The snapshot also knows whether a running task waits.
+                let status = {
+                    let state = ui.state.borrow();
+                    state.snapshot["tasks"]
+                        .as_array()
+                        .and_then(|tasks| tasks.iter().find(|t| t["task_id"] == task["task_id"]))
+                        .map_or_else(
+                            || daily::status(task).to_owned(),
+                            |t| daily::status(t).to_owned(),
+                        )
+                };
+                parts.push(status);
                 let label = text_label(&format!("── {} ──", parts.join(" · ")));
                 label.set_xalign(0.5);
                 label.add_css_class("hint");
@@ -716,12 +828,12 @@ impl View {
                 );
             }
             Item::Request(request) => self.request_row(ui, request),
-            Item::Tool(tool, result) => self.tool(ui, tool, *result),
-            Item::Entry(entry) => self.entry(ui, entry),
+            Item::Tool(tool, result) => self.tool(tool, *result),
+            Item::Entry(entry) => self.entry(entry),
         }
     }
 
-    fn entry(self: &Rc<Self>, ui: &Rc<Ui>, entry: &Value) {
+    fn entry(self: &Rc<Self>, entry: &Value) {
         let at = time_of(entry).and_then(|t| clock(t, "%H:%M"));
         let with_time = |who: &str| match &at {
             Some(at) => format!("{who} · {at}"),
@@ -746,7 +858,7 @@ impl View {
                 text,
                 Some("hint"),
             ),
-            Some("tool_result") => self.tool(ui, entry, None),
+            Some("tool_result") => self.tool(entry, None),
             _ => self.block(
                 tr!("読めなかった行", "Unreadable line"),
                 text,
@@ -770,7 +882,7 @@ impl View {
     }
 
     /// One line per tool call; the result opens under it.
-    fn tool(self: &Rc<Self>, ui: &Rc<Ui>, tool: &Value, result: Option<&Value>) {
+    fn tool(self: &Rc<Self>, tool: &Value, result: Option<&Value>) {
         let (head, result, key) = if tool["kind"] == "tool_use" {
             let name = tool["tool"].as_str().unwrap_or("?");
             let summary = tool["summary"].as_str().unwrap_or_default();
@@ -787,14 +899,14 @@ impl View {
             .as_str()
             .map_or_else(|| format!("@{}", tool["offset"]), str::to_owned);
         let failed = result.is_some_and(|r| r["is_error"] == true);
-        let open = self.fold.is_active() == self.flipped.borrow().contains(&key);
-        let mark = if open { "▾" } else { "▸" };
-        let mut text = format!("{mark} {head}");
+        let mut head = head;
         if failed {
-            text.push_str(tr!("  · 失敗", "  · failed"));
+            head.push_str(tr!("  · 失敗", "  · failed"));
+        } else if result.is_none() {
+            head.push_str(tr!("  · 実行中", "  · running"));
         }
         let button = gtk4::Button::new();
-        let label = gtk4::Label::new(Some(&text));
+        let label = gtk4::Label::new(None);
         label.set_xalign(0.);
         label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         label.add_css_class("command-text");
@@ -804,25 +916,35 @@ impl View {
         if failed {
             button.add_css_class("failed");
         }
-        let weak = Rc::downgrade(self);
-        let weak_ui = Rc::downgrade(ui);
-        button.connect_clicked(move |_| {
-            let (Some(view), Some(ui)) = (weak.upgrade(), weak_ui.upgrade()) else {
-                return;
-            };
-            {
-                let mut flipped = view.flipped.borrow_mut();
-                if !flipped.remove(&key) {
-                    flipped.insert(key.clone());
-                }
-            }
-            view.render(&ui);
-        });
         let row = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         row.append(&button);
-        if open && let Some(result) = result {
-            row.append(&result_label(result));
-        }
+        // Opening a row changes only that row, so focus and any selection
+        // elsewhere stay.
+        let show = {
+            let row = row.downgrade();
+            let result = result.cloned();
+            move |open: bool| {
+                let mark = if open { "▾" } else { "▸" };
+                label.set_text(&plain(&format!("{mark} {head}")));
+                let Some(row) = row.upgrade() else { return };
+                if let Some(shown) = row.first_child().and_then(|b| b.next_sibling()) {
+                    row.remove(&shown);
+                }
+                if open && let Some(result) = &result {
+                    row.append(&result_label(result));
+                }
+            }
+        };
+        show(self.fold.is_active() == self.flipped.borrow().contains(&key));
+        let weak = Rc::downgrade(self);
+        button.connect_clicked(move |_| {
+            let Some(view) = weak.upgrade() else { return };
+            let mut flipped = view.flipped.borrow_mut();
+            if !flipped.remove(&key) {
+                flipped.insert(key.clone());
+            }
+            show(view.fold.is_active() == flipped.contains(&key));
+        });
         self.list.append(&row);
     }
 
@@ -833,11 +955,14 @@ impl View {
             Some("permission") => tr!("権限の確認", "Permission"),
             Some("question") => tr!("質問", "Question"),
             Some("todo") => "TODO",
-            _ => tr!("確認", "Request"),
+            _ => tr!("確認", "Inbox item"),
         };
+        let todo = request["kind"] == "todo";
         let state = match request["status"].as_str() {
+            Some("answered") if todo => tr!("完了", "done"),
             Some("answered") => tr!("回答済み", "answered"),
             Some("expired") => tr!("期限切れ", "expired"),
+            _ if todo => tr!("未完了", "open"),
             _ => tr!("回答待ち", "waiting"),
         };
         let mut head = format!("{kind} · {state}");
@@ -856,7 +981,7 @@ impl View {
             && request["kind"] != "todo"
             && let Some(id) = request["request_id"].as_str()
         {
-            let go = gtk4::Button::with_label(tr!("今日で答える →", "Answer on Today →"));
+            let go = gtk4::Button::with_label(tr!("「今日」で答える →", "Answer on Today →"));
             daily::compact_action(&go);
             let weak = Rc::downgrade(ui);
             let id = id.to_owned();
@@ -871,8 +996,17 @@ impl View {
     }
 }
 
+/// Transcript text can hold NUL, which GTK's C strings cannot.
+fn plain(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\0') {
+        text.replace('\0', "\u{FFFD}").into()
+    } else {
+        text.into()
+    }
+}
+
 fn text_label(text: &str) -> gtk4::Label {
-    let label = gtk4::Label::new(Some(text));
+    let label = gtk4::Label::new(Some(&plain(text)));
     label.set_xalign(0.);
     label.set_wrap(true);
     label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
@@ -884,8 +1018,8 @@ fn result_label(result: &Value) -> gtk4::Label {
     if result["truncated"] == true {
         let lines = result["lines"].as_u64().unwrap_or(0);
         text.push_str(&tr_format!(
-            "\n（全 {lines} 行のうち先頭と末尾だけ）",
-            "\n(first and last lines of {lines})"
+            "\n（{lines} 行の出力を一部省略）",
+            "\n(part of {lines} lines left out)"
         ));
     }
     let label = text_label(&text);
@@ -923,6 +1057,23 @@ fn request_body(text: &str) -> Option<&str> {
     } else {
         body
     })
+}
+
+/// How many rows to draw and how many of them stay hidden above.
+/// Following the bottom draws one page; up in the history, new lines
+/// raise the count so nothing read is pushed out; lines just read back
+/// add one page.
+fn paging(len: usize, drawn: usize, shown: usize, following: bool, before: bool) -> (usize, usize) {
+    let shown = if before {
+        shown + PAGE
+    } else if following {
+        PAGE
+    } else if drawn > 0 {
+        shown + len.saturating_sub(drawn)
+    } else {
+        shown
+    };
+    (shown, len.saturating_sub(shown))
 }
 
 enum Item<'a> {
@@ -987,8 +1138,14 @@ fn timeline<'a>(
             None => loose.push(i),
         }
     }
+    // Tasks in the order they started, never-started ones last.
+    let mut order: Vec<usize> = (0..tasks.len()).collect();
+    order.sort_by_key(|&i| (starts[i], i));
     let first = if partial {
-        by_task.iter().position(|e| !e.is_empty()).unwrap_or(0)
+        order
+            .iter()
+            .position(|&i| !by_task[i].is_empty())
+            .unwrap_or(0)
     } else {
         0
     };
@@ -1005,7 +1162,8 @@ fn timeline<'a>(
         }
     };
     let mut out: Vec<Item<'a>> = loose.into_iter().map(item).collect();
-    for (index, task) in tasks.iter().enumerate().skip(first) {
+    for &index in order.iter().skip(first) {
+        let task = &tasks[index];
         out.push(Item::Task(index, task));
         let mut asks: Vec<&Value> = requests
             .iter()
@@ -1160,11 +1318,12 @@ mod tests {
         let key = facts_w.history_key;
         assert!(facts_w.remote);
         assert_eq!(facts_w.follow_up.as_deref(), Some("b"));
+        // An answered request leaves the inbox.
         let mut changed = snap.clone();
-        changed["inbox"][0]["status"] = json!("answered");
+        changed["inbox"].as_array_mut().unwrap().remove(0);
         assert_ne!(facts(&changed, "w").history_key, key);
         let mut elsewhere = snap.clone();
-        elsewhere["inbox"][1]["status"] = json!("answered");
+        elsewhere["inbox"].as_array_mut().unwrap().remove(1);
         assert_eq!(facts(&elsewhere, "w").history_key, key);
         let mut finished = snap.clone();
         finished["tasks"][0]["status"] = json!("failed");
@@ -1287,5 +1446,50 @@ mod tests {
         let first = d.entries[0]["offset"].as_u64().unwrap();
         assert_eq!(d.start, first);
         assert_eq!(d.entries.iter().filter(|e| e["offset"] == first).count(), 2);
+    }
+
+    #[test]
+    fn tasks_show_in_the_order_they_started() {
+        let entries = vec![
+            json!({"offset":0,"ts":at(10),"kind":"assistant","text":"first"}),
+            json!({"offset":1,"ts":at(60),"kind":"assistant","text":"second"}),
+        ];
+        // Queue order differs from start order, and a held task sits
+        // between two that ran.
+        let tasks = vec![
+            json!({"task_id":"late","created_at":T0,"started_at":T0+50,"status":"done"}),
+            json!({"task_id":"held","created_at":T0+1,"status":"held"}),
+            json!({"task_id":"early","created_at":T0+2,"started_at":T0+5,"status":"done"}),
+        ];
+        assert_eq!(
+            kinds(&timeline(&entries, &tasks, &[], false)),
+            ["task3", "first", "task1", "second", "task2"]
+        );
+    }
+
+    #[test]
+    fn paging_keeps_what_is_read_in_place() {
+        // Following: one page.
+        assert_eq!(paging(500, 400, 900, true, false), (PAGE, 200));
+        // Up in the history: new lines add to what is drawn.
+        assert_eq!(paging(505, 500, 300, false, false), (305, 200));
+        // Lines read back: one more page, not the whole window.
+        assert_eq!(paging(1200, 500, 300, false, true), (600, 600));
+        // Before anything was drawn.
+        assert_eq!(paging(10, 0, PAGE, false, false), (PAGE, 0));
+    }
+
+    #[test]
+    fn a_note_stays_until_a_read_says_otherwise() {
+        let mut d = Data::default();
+        d.absorb(&reply(&[(0, "a")], 0, 5, false), Read::Tail, None, true, 1);
+        let mut noted = reply(&[], 5, 9, false);
+        noted["note"] = json!("skipped a long line");
+        assert!(d.absorb(&noted, Read::After, None, true, 2));
+        assert!(!d.absorb(&reply(&[], 9, 9, false), Read::After, None, true, 3));
+        assert_eq!(d.note.as_deref(), Some("skipped a long line"));
+        // A read of the tail starts the notes over.
+        assert!(d.absorb(&reply(&[(0, "a")], 0, 9, false), Read::Tail, None, true, 4));
+        assert_eq!(d.note, None);
     }
 }

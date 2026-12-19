@@ -3105,6 +3105,9 @@ fn mark_selected_seen(ui: &Rc<Ui>) {
     if !ui.daily.tools_visible() {
         return;
     }
+    if !ui.window.is_active() || !can_mutate(ui) {
+        return;
+    }
     // The detail pane is page 0; a terminal or diff tab hides it. The
     // conversation shows the result once its report is drawn.
     let shown = ui.notebook.current_page() == Some(0)
@@ -3114,7 +3117,7 @@ fn mark_selected_seen(ui: &Rc<Ui>) {
             .selected_task
             .as_deref()
             .is_some_and(|task| conversation::shows_result(ui, task));
-    if !ui.window.is_active() || !shown || !can_mutate(ui) {
+    if !shown {
         return;
     }
     let key = {

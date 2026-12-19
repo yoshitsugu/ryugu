@@ -569,7 +569,8 @@ def main() -> int:
             "worker transcript",
             view["available"] and kinds == ["user", "assistant", "tool_use", "tool_result"]
             and view["entries"][2]["summary"] == "ryugu-result.txt"
-            and view["tasks"][0]["task_id"] == first["task_id"],
+            and view["tasks"][0]["task_id"] == first["task_id"]
+            and "brief" not in view["tasks"][0],
             view,
         )
         more = h.ipc("worker_transcript", {"worker_id": first["worker_id"], "after": view["end"]})

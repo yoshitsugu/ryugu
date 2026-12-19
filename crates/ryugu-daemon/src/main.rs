@@ -796,7 +796,7 @@ fn worker_transcript(
         transcript::load(request, window, |request, len| {
             let script = transcript::remote_script(&session, request, len);
             let out = run_ssh_bytes(host, &format!("sh -c {}", shell_quote(&script)), None)?;
-            transcript::parse_remote(&out)
+            transcript::parse_remote(&out, request, len)
         })
         .map_err(|e| ("internal", e))?
     };
@@ -2118,6 +2118,8 @@ fn handle_method(
         // with neither, the end of the transcript is read. A response holds
         // `entries` from `start` to `end`, `reset` when the file was replaced
         // and `history` (tasks and requests) unless `history` is false.
+        // A replaced file is noticed only when it is shorter than `after`;
+        // one that has already grown past it is read on from that offset.
         "worker_transcript" => {
             require(role, &[Role::Operator])?;
             let offset = |key: &str| match params.get(key) {

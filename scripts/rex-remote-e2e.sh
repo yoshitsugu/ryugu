@@ -5,6 +5,9 @@ cd "$(dirname "$0")/.."
 BIN="$PWD/target/debug"
 STATE="$(mktemp -d /tmp/ryugu-rex-remote.XXXXXX)"
 export HOME="$STATE/home"
+# The transcript reader looks under $CLAUDE_CONFIG_DIR when it is set; the
+# fixture below is planted under $HOME/.claude.
+unset CLAUDE_CONFIG_DIR
 export RYUGU_STATE_DIR="$STATE" RYUGU_SOCKET="$STATE/ryugu.sock"
 export FAKE_REX_STATE="$STATE/fake-rex" FAKE_REX_LOG="$STATE/fake-rex.log"
 mkdir -p "$HOME/.config/ryugu" "$STATE/bin" "$STATE/remote-state" "$STATE/remote-work" "$STATE/remote-src"

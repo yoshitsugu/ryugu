@@ -368,7 +368,32 @@ if prompt.startswith("You are the user's Chief of Staff") and "Input JSON:\n" in
         print(json.dumps(action, ensure_ascii=False))
     raise SystemExit(0)
 
+def transcript(*entries):
+    """Append to the Claude Code transcript of this session, as Claude Code does."""
+    flag = next((a for a in ("--session-id", "--resume") if a in args), None)
+    if flag is None:
+        return
+    session = args[args.index(flag) + 1]
+    project = "".join(c if c.isalnum() else "-" for c in os.getcwd())
+    path = Path(os.environ["HOME"]) / ".claude" / "projects" / project / f"{session}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as f:
+        for kind, content in entries:
+            f.write(json.dumps({
+                "type": kind,
+                "timestamp": "2026-12-19T10:00:00.000Z",
+                "message": {"role": kind, "content": content},
+            }) + "\n")
+
 if "You are a Ryugu worker" in prompt:
+    transcript(
+        ("user", prompt),
+        ("assistant", [
+            {"type": "text", "text": "mock worker starts"},
+            {"type": "tool_use", "id": "t1", "name": "Write", "input": {"file_path": "ryugu-result.txt"}},
+        ]),
+        ("user", [{"type": "tool_result", "tool_use_id": "t1", "content": "written"}]),
+    )
     if "Create Fib.hs and report the result." in prompt:
         subprocess.run(["ryugu-cli","todo-add","--title","Worker reminder"],check=True)
     subprocess.run(["ryugu-cli", "progress", "--state", "busy"], check=True)
@@ -536,6 +561,18 @@ def main() -> int:
             "note" in h.ipc("attempt_log_tail", {"attempt_id": attempt_id}),
         )
 
+        view = json.loads(h.cli("transcript", "--worker", first["worker_id"], "--json"))
+        kinds = [e["kind"] for e in view["entries"]]
+        check(
+            "worker transcript",
+            view["available"] and kinds == ["user", "assistant", "tool_use", "tool_result"]
+            and view["entries"][2]["summary"] == "ryugu-result.txt"
+            and view["tasks"][0]["task_id"] == first["task_id"],
+            view,
+        )
+        more = h.ipc("worker_transcript", {"worker_id": first["worker_id"], "after": view["end"]})
+        check("worker transcript has nothing new", more["entries"] == [] and more["end"] == view["end"], more)
+
         h.cli("chat", "--text", "Show the previous code")
         snap = h.snapshot()
         check("continuation creates task", len(snap["tasks"]) == 2, snap["tasks"])
@@ -548,6 +585,13 @@ def main() -> int:
         h.complete_mock_worker(second["task_id"])
         h.wait_for("continuation exits", lambda: h.snapshot()["reserved_slots"] == 0)
         check("final continuation ends standby", not h.snapshot()["workers"][0]["standby"])
+        more = h.ipc("worker_transcript", {"worker_id": first["worker_id"], "after": view["end"]})
+        check(
+            "resumed worker appends to its transcript",
+            [e["kind"] for e in more["entries"]] == ["user", "assistant", "tool_use", "tool_result"]
+            and len(more["tasks"]) == 2,
+            more,
+        )
 
         h.cli("chat", "--text", "DETAIL custom")
         check(

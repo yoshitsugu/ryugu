@@ -12,6 +12,7 @@ mod digest;
 mod pr_review;
 mod rex_events;
 mod store;
+mod transcript;
 mod workflow;
 
 use rex_adapter::{BlockSpec, ProcessBackend, RexBackend, SpawnSpec, WorkerBackend};
@@ -521,6 +522,11 @@ fn run_command_timeout(
 
 /// Run a POSIX shell script on a configured remote host over SSH.
 fn run_ssh(host: &RexHost, script: &str, stdin: Option<&str>) -> Result<String, String> {
+    run_ssh_bytes(host, script, stdin).map(|out| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// `run_ssh` without the UTF-8 conversion, for output read by byte offset.
+fn run_ssh_bytes(host: &RexHost, script: &str, stdin: Option<&str>) -> Result<Vec<u8>, String> {
     let ssh = host
         .ssh
         .as_deref()
@@ -542,7 +548,7 @@ fn run_ssh(host: &RexHost, script: &str, stdin: Option<&str>) -> Result<String, 
     )
     .map_err(|e| format!("ssh {}: {e}", host.name))?;
     if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(out.stdout)
     } else {
         Err(format!(
             "ssh {} failed: {}",
@@ -746,6 +752,57 @@ fn attempt_log_tail(
         "log": log,
         "note": note,
     }))
+}
+
+/// The worker's Claude Code conversation for the operator's view. The
+/// window is read where the worker runs; the Ryugu side of its history comes
+/// from the store. `available` is false when no transcript exists, as for
+/// simulated, Codex and adopted workers.
+fn worker_transcript(
+    daemon: &Daemon,
+    worker_id: &str,
+    request: transcript::Request,
+    max_bytes: u64,
+) -> Result<Value, (&'static str, String)> {
+    let mut context = daemon
+        .lock_store()
+        .worker_transcript_context(worker_id)
+        .map_err(store_err)?;
+    let session = context["session_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let host_name = context["host"].as_str().unwrap_or("local").to_owned();
+    let loaded = if !transcript::valid_session_id(&session) {
+        None
+    } else if host_name == "local" {
+        match transcript::find_local(&session) {
+            Some(path) => transcript::load(request, max_bytes, |request, len| {
+                transcript::read_local(&path, request, len).map(Some)
+            })
+            .map_err(|e| ("internal", e))?,
+            None => None,
+        }
+    } else {
+        let host = rex_host(daemon, &host_name)
+            .ok_or(("invalid_argument", format!("unknown host {host_name}")))?;
+        transcript::load(request, max_bytes, |request, len| {
+            let out = run_ssh_bytes(
+                host,
+                &transcript::remote_script(&session, request, len),
+                None,
+            )?;
+            transcript::parse_remote(&out)
+        })
+        .map_err(|e| ("internal", e))?
+    };
+    context["available"] = json!(loaded.is_some());
+    if let Some(Value::Object(window)) = loaded {
+        for (key, value) in window {
+            context[key] = value;
+        }
+    }
+    Ok(context)
 }
 
 fn handoff_info(daemon: &Daemon, worker_id: &str) -> Result<Value, (&'static str, String)> {
@@ -2052,6 +2109,20 @@ fn handle_method(
                 .lock_store()
                 .archive_finished(keep)
                 .map_err(store_err)
+        }
+        "worker_transcript" => {
+            require(role, &[Role::Operator])?;
+            let offset = |key: &str| params.get(key).and_then(Value::as_u64);
+            let request = match (offset("after"), offset("before")) {
+                (Some(_), Some(_)) => {
+                    return Err(("invalid_argument", "give after or before, not both".into()));
+                }
+                (Some(n), None) => transcript::Request::After(n),
+                (None, Some(n)) => transcript::Request::Before(n),
+                (None, None) => transcript::Request::Tail,
+            };
+            let max_bytes = offset("max_bytes").unwrap_or(transcript::DEFAULT_WINDOW);
+            worker_transcript(daemon, param_str(params, "worker_id")?, request, max_bytes)
         }
         "worker_diff" => {
             require(role, &[Role::Operator])?;

@@ -48,6 +48,24 @@ best-effort step skips inputs over 16 KiB and may be dropped on restart or
 overload. The original report remains available even if summarization fails.
 Summaries cannot approve work or enqueue tasks.
 
+## Worker conversations
+
+Ryugu reads a Claude Code worker's conversation from the transcript that
+Claude Code keeps for the worker's session on the host where the worker
+runs: `$CLAUDE_CONFIG_DIR/projects/*/<session-id>.jsonl`, or under
+`~/.claude` without that variable. Remote transcripts are read over SSH.
+Print and interactive workers both have one; simulated, Codex and adopted
+workers do not. Claude Code deletes transcripts after 30 days by default
+(`cleanupPeriodDays`), and its transcript format can change between
+releases, so entries Ryugu does not recognize are skipped.
+
+```bash
+ryugu-cli transcript --worker WORKER_ID [--follow] [--json]
+```
+
+Tool output in a transcript can contain secrets. Only the operator reads it,
+and it is not sent to Chief.
+
 ## Interactive terminals
 
 To make every Claude Code worker interactive, set `"backend": "rex"` and

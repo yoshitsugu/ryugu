@@ -4127,6 +4127,86 @@ impl Store {
         }))
     }
 
+    /// What the conversation view needs besides the transcript itself:
+    /// where the worker runs, its Claude Code session and the Ryugu side
+    /// of its history (tasks and the questions and permissions they
+    /// raised). Oldest first, the order the conversation is read in.
+    pub fn worker_transcript_context(&self, worker_id: &str) -> StoreResult<Value> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT title, host, claude_session_id, adopted FROM workers WHERE id=?1",
+                [worker_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, bool>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((title, host, session_id, adopted)) = row else {
+            return rejected("not_found", "worker not found");
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, t.title, t.brief, t.status, t.created_at, t.result_json,
+                    (SELECT MIN(a.started_at) FROM attempts a WHERE a.task_id=t.id)
+             FROM tasks t WHERE t.worker_id=?1 ORDER BY t.created_at, t.rowid",
+        )?;
+        let tasks = stmt
+            .query_map([worker_id], |r| {
+                let result: Option<String> = r.get(5)?;
+                let summary = result
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|v| v["summary"].as_str().map(str::to_owned));
+                Ok(json!({
+                    "task_id": r.get::<_, String>(0)?,
+                    "title": r.get::<_, String>(1)?,
+                    "brief": r.get::<_, String>(2)?,
+                    "status": r.get::<_, String>(3)?,
+                    "created_at": r.get::<_, i64>(4)?,
+                    "result_summary": summary,
+                    "started_at": r.get::<_, Option<i64>>(6)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut stmt = self.conn.prepare(
+            "SELECT i.request_id, i.task_id, i.kind, i.payload_json, i.status,
+                    i.created_at, i.answered_at
+             FROM inbox_items i JOIN tasks t ON t.id=i.task_id
+             WHERE t.worker_id=?1 ORDER BY i.created_at, i.rowid",
+        )?;
+        let requests = stmt
+            .query_map([worker_id], |r| {
+                let payload: String = r.get(3)?;
+                let summary = serde_json::from_str::<Value>(&payload)
+                    .ok()
+                    .and_then(|v| v["summary"].as_str().map(str::to_owned));
+                Ok(json!({
+                    "request_id": r.get::<_, String>(0)?,
+                    "task_id": r.get::<_, Option<String>>(1)?,
+                    "kind": r.get::<_, String>(2)?,
+                    "summary": summary,
+                    "status": r.get::<_, String>(4)?,
+                    "created_at": r.get::<_, i64>(5)?,
+                    "answered_at": r.get::<_, Option<i64>>(6)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!({
+            "worker_id": worker_id,
+            "title": title,
+            "host": host,
+            "session_id": session_id,
+            "adopted": adopted,
+            "tasks": tasks,
+            "requests": requests,
+        }))
+    }
+
     pub fn worker_context(&self, worker_id: &str) -> StoreResult<Value> {
         let row = self
             .conn

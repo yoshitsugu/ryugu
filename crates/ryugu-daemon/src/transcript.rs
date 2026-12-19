@@ -1,0 +1,605 @@
+//! A worker's Claude Code conversation, read from the transcript Claude Code
+//! keeps at `<config>/projects/<project>/<session-id>.jsonl` on the host the
+//! worker runs on. Ryugu starts every Claude Code worker with its own session
+//! ID (`--session-id`, then `--resume`, which keeps the ID), so the file is
+//! found by that name alone.
+//!
+//! The entry format is internal to Claude Code and changes between releases:
+//! unknown entries are skipped and a line that is not JSON is shown raw.
+//! Reads go by byte offset, so a long transcript is read a window at a time
+//! and an open view only reads what was appended since.
+//!
+//! Tool output can hold secrets. The transcript is read only for the
+//! operator who opens it and is never put into the snapshot or a manager
+//! prompt.
+use serde_json::{Value, json};
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::path::{Path, PathBuf};
+
+/// Default window when the caller gives none.
+pub const DEFAULT_WINDOW: u64 = 512 * 1024;
+/// A window that holds no complete line grows up to this size, so one long
+/// tool result does not stop the view. `run_ssh` keeps 8 MiB of output.
+const MAX_WINDOW: u64 = 6 * 1024 * 1024;
+const TEXT_LIMIT: usize = 20_000;
+const THINKING_LIMIT: usize = 4_000;
+const SUMMARY_LIMIT: usize = 200;
+const RESULT_HEAD_LINES: usize = 10;
+const RESULT_TAIL_LINES: usize = 30;
+const RESULT_LINE_LIMIT: usize = 400;
+
+/// Which part of the file to read. Offsets are bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request {
+    /// The end of the file: what a newly opened view shows first.
+    Tail,
+    /// What was appended at or after this offset, a line boundary that an
+    /// earlier read returned as `end`.
+    After(u64),
+    /// What comes before this offset, an earlier read's `start`.
+    Before(u64),
+}
+
+/// Bytes of the file from `start`, and the file's size when read.
+#[derive(Debug)]
+pub struct Chunk {
+    pub size: u64,
+    pub start: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// A session ID safe to put in a file name and a shell word.
+pub fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The window `[start, end)` for a request on a file of `size` bytes, and
+/// whether an `After` offset past the end made it fall back to the tail
+/// (the file was replaced or truncated).
+pub fn window(request: Request, size: u64, len: u64) -> (u64, u64, bool) {
+    match request {
+        Request::After(n) if n <= size => (n, size.min(n.saturating_add(len)), false),
+        Request::Before(n) => {
+            let n = n.min(size);
+            (n.saturating_sub(len), n, false)
+        }
+        Request::Tail | Request::After(_) => (
+            size.saturating_sub(len),
+            size,
+            matches!(request, Request::After(_)),
+        ),
+    }
+}
+
+/// The complete lines of a chunk: `(first line's offset, end offset, bytes)`.
+/// A chunk that starts mid-line drops the partial first line; the last line
+/// counts only once its newline is written, since Claude Code may still be
+/// writing it.
+pub fn complete_lines(chunk: &Chunk, aligned: bool) -> (u64, u64, &[u8]) {
+    let mut from = 0;
+    if !aligned && chunk.start > 0 {
+        match chunk.bytes.iter().position(|&b| b == b'\n') {
+            Some(i) => from = i + 1,
+            None => return (chunk.start, chunk.start, &[]),
+        }
+    }
+    let to = chunk.bytes[from..]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(from, |i| from + i + 1);
+    let start = chunk.start + from as u64;
+    (start, chunk.start + to as u64, &chunk.bytes[from..to])
+}
+
+/// The transcript file of a session on this machine, if Claude Code has
+/// written one.
+pub fn find_local(session_id: &str) -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        roots.push(PathBuf::from(dir));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|d| !d.is_empty()) {
+        roots.push(Path::new(&home).join(".claude"));
+    }
+    let name = format!("{session_id}.jsonl");
+    roots.iter().find_map(|root| {
+        std::fs::read_dir(root.join("projects"))
+            .ok()?
+            .flatten()
+            .map(|project| project.path().join(&name))
+            .find(|path| path.is_file())
+    })
+}
+
+pub fn read_local(path: &Path, request: Request, len: u64) -> Result<(Chunk, bool), String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("open transcript: {e}"))?;
+    let size = file
+        .metadata()
+        .map_err(|e| format!("stat transcript: {e}"))?
+        .len();
+    let (start, end, reset) = window(request, size, len);
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| format!("seek transcript: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(end - start)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read transcript: {e}"))?;
+    Ok((Chunk { size, start, bytes }, reset))
+}
+
+/// A shell script that prints `<size> <start> <reset>` on its first line
+/// and then the window's bytes, or `MISSING` when the host has no
+/// transcript for the session. The session ID must pass
+/// [`valid_session_id`]; it is the only value taken from outside.
+pub fn remote_script(session_id: &str, request: Request, len: u64) -> String {
+    let (mode, n) = match request {
+        Request::Tail => ("tail", 0),
+        Request::After(n) => ("after", n),
+        Request::Before(n) => ("before", n),
+    };
+    format!(
+        r#"f=; for c in "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"/projects/*/{session_id}.jsonl "$HOME"/.claude/projects/*/{session_id}.jsonl; do if [ -f "$c" ]; then f=$c; break; fi; done
+if [ -z "$f" ]; then printf 'MISSING\n'; exit 0; fi
+size=$(wc -c < "$f" | tr -d ' '); mode={mode}; n={n}; len={len}; reset=0
+if [ "$mode" = after ] && [ "$n" -gt "$size" ]; then mode=tail; reset=1; fi
+case $mode in
+  after) start=$n; end=$((n + len)); [ "$end" -gt "$size" ] && end=$size ;;
+  before) [ "$n" -gt "$size" ] && n=$size; end=$n; start=$((n > len ? n - len : 0)) ;;
+  *) end=$size; start=$((size > len ? size - len : 0)) ;;
+esac
+printf '%s %s %s\n' "$size" "$start" "$reset"
+tail -c +$((start + 1)) "$f" | head -c $((end - start))"#
+    )
+}
+
+/// Parse [`remote_script`]'s output. `None` when the host has no transcript.
+pub fn parse_remote(output: &[u8]) -> Result<Option<(Chunk, bool)>, String> {
+    if output.starts_with(b"MISSING") {
+        return Ok(None);
+    }
+    let newline = output
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or("transcript read printed no header")?;
+    let header = String::from_utf8_lossy(&output[..newline]);
+    let mut fields = header.split_whitespace().map(str::parse::<u64>);
+    let (Some(Ok(size)), Some(Ok(start)), Some(Ok(reset))) =
+        (fields.next(), fields.next(), fields.next())
+    else {
+        return Err(format!("unexpected transcript header {header:?}"));
+    };
+    Ok(Some((
+        Chunk {
+            size,
+            start,
+            bytes: output[newline + 1..].to_vec(),
+        },
+        reset == 1,
+    )))
+}
+
+/// Read a window, growing it while it holds no complete line, then parse
+/// the lines. `read` reads one window of the given length.
+pub fn load(
+    request: Request,
+    len: u64,
+    mut read: impl FnMut(Request, u64) -> Result<Option<(Chunk, bool)>, String>,
+) -> Result<Option<Value>, String> {
+    let mut len = len.clamp(1024, MAX_WINDOW);
+    loop {
+        let Some((chunk, reset)) = read(request, len)? else {
+            return Ok(None);
+        };
+        let aligned = matches!(request, Request::After(_)) && !reset;
+        let (start, end, lines) = complete_lines(&chunk, aligned);
+        let full = chunk.bytes.len() as u64 >= len;
+        if lines.is_empty() && full && len < MAX_WINDOW {
+            len = (len * 4).min(MAX_WINDOW);
+            continue;
+        }
+        let note = (lines.is_empty() && full)
+            .then_some("A transcript line is larger than the read limit and is not shown.");
+        return Ok(Some(json!({
+            "size": chunk.size,
+            "start": start,
+            "end": end,
+            "reset": reset,
+            "entries": parse(lines, start),
+            "note": note,
+        })));
+    }
+}
+
+/// Normalize transcript lines into what the conversation view shows.
+/// `base` is the file offset of the first byte, so each entry carries the
+/// offset of its line.
+pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut offset = base;
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        let here = offset;
+        offset += line.len() as u64;
+        let text = String::from_utf8_lossy(line);
+        let text = text.trim_end();
+        if text.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(text) else {
+            out.push(json!({"offset": here, "kind": "raw", "text": clip(text, SUMMARY_LIMIT * 5)}));
+            continue;
+        };
+        // Meta lines are what Claude Code injects, not what anyone said;
+        // sidechain lines belong to subagents and would interleave.
+        if entry["isMeta"] == true || entry["isSidechain"] == true {
+            continue;
+        }
+        let ts = entry["timestamp"].as_str().and_then(unix_time);
+        let role = entry["type"].as_str().unwrap_or_default();
+        if role != "user" && role != "assistant" {
+            continue;
+        }
+        let content = &entry["message"]["content"];
+        if let Some(text) = content.as_str() {
+            push_text(&mut out, here, ts, role, text);
+            continue;
+        }
+        for block in content.as_array().into_iter().flatten() {
+            match block["type"].as_str().unwrap_or_default() {
+                "text" => push_text(
+                    &mut out,
+                    here,
+                    ts,
+                    role,
+                    block["text"].as_str().unwrap_or(""),
+                ),
+                "thinking" => {
+                    let thinking = block["thinking"].as_str().unwrap_or("").trim();
+                    if !thinking.is_empty() {
+                        out.push(json!({
+                            "offset": here, "ts": ts, "kind": "thinking",
+                            "text": clip(thinking, THINKING_LIMIT),
+                        }));
+                    }
+                }
+                "tool_use" => out.push(json!({
+                    "offset": here, "ts": ts, "kind": "tool_use",
+                    "id": block["id"],
+                    "tool": block["name"].as_str().unwrap_or("tool"),
+                    "summary": tool_summary(&block["input"]),
+                })),
+                "tool_result" => {
+                    let raw = result_text(&block["content"]);
+                    let (text, lines, truncated) = excerpt(&raw);
+                    out.push(json!({
+                        "offset": here, "ts": ts, "kind": "tool_result",
+                        "tool_use_id": block["tool_use_id"],
+                        "is_error": block["is_error"] == true,
+                        "text": text, "lines": lines, "truncated": truncated,
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn push_text(out: &mut Vec<Value>, offset: u64, ts: Option<i64>, role: &str, text: &str) {
+    let text = text.trim();
+    if !text.is_empty() {
+        out.push(json!({"offset": offset, "ts": ts, "kind": role, "text": clip(text, TEXT_LIMIT)}));
+    }
+}
+
+/// One line saying what a tool call does: the command, the path or the
+/// query, whichever the input has first.
+fn tool_summary(input: &Value) -> String {
+    let picked = [
+        "command",
+        "file_path",
+        "path",
+        "pattern",
+        "url",
+        "query",
+        "description",
+        "prompt",
+    ]
+    .iter()
+    .find_map(|key| input[*key].as_str().filter(|v| !v.trim().is_empty()));
+    let line = picked.map_or_else(|| input.to_string(), str::to_owned);
+    clip(
+        &line.split_whitespace().collect::<Vec<_>>().join(" "),
+        SUMMARY_LIMIT,
+    )
+}
+
+fn result_text(content: &Value) -> String {
+    if let Some(text) = content.as_str() {
+        return text.to_owned();
+    }
+    content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The first and last lines of a tool result, with the total line count.
+fn excerpt(text: &str) -> (String, usize, bool) {
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let short = |line: &&str| clip(line, RESULT_LINE_LIMIT);
+    if total <= RESULT_HEAD_LINES + RESULT_TAIL_LINES {
+        let clipped = lines.iter().any(|l| l.len() > RESULT_LINE_LIMIT);
+        return (
+            lines.iter().map(short).collect::<Vec<_>>().join("\n"),
+            total,
+            clipped,
+        );
+    }
+    let mut kept: Vec<String> = lines[..RESULT_HEAD_LINES].iter().map(short).collect();
+    kept.push(format!(
+        "… {} lines omitted …",
+        total - RESULT_HEAD_LINES - RESULT_TAIL_LINES
+    ));
+    kept.extend(lines[total - RESULT_TAIL_LINES..].iter().map(short));
+    (kept.join("\n"), total, true)
+}
+
+fn clip(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+/// Seconds since the epoch for an RFC 3339 UTC time such as
+/// `2026-12-19T10:28:24.213Z`, the form Claude Code writes.
+pub fn unix_time(ts: &str) -> Option<i64> {
+    let b = ts.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || !ts.ends_with('Z') {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| ts.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (hh, mm, ss) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    // Days from civil, Howard Hinnant's algorithm.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3_600 + mm * 60 + ss)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(v: &Value) -> String {
+        format!("{v}\n")
+    }
+
+    #[test]
+    fn parses_text_tools_and_results_and_skips_meta() {
+        let text = [
+            line(
+                &json!({"type":"user","timestamp":"2026-12-19T10:00:00.000Z",
+                "message":{"role":"user","content":"Add tests"}}),
+            ),
+            line(&json!({"type":"user","isMeta":true,"message":{"content":"caveat"}})),
+            line(
+                &json!({"type":"assistant","timestamp":"2026-12-19T10:00:05Z",
+                "message":{"content":[
+                    {"type":"thinking","thinking":"plan"},
+                    {"type":"text","text":"Reading the tests."},
+                    {"type":"tool_use","id":"t1","name":"Bash",
+                     "input":{"command":"cargo  test\n -p auth","description":"run"}}]}}),
+            ),
+            line(&json!({"type":"user","timestamp":"2026-12-19T10:00:09Z",
+                "message":{"content":[{"type":"tool_result","tool_use_id":"t1",
+                    "is_error":true,"content":[{"type":"text","text":"FAILED"}]}]}})),
+            line(&json!({"type":"file-history-snapshot"})),
+            line(&json!({"type":"assistant","isSidechain":true,
+                "message":{"content":[{"type":"text","text":"subagent"}]}})),
+            "not json\n".to_owned(),
+        ]
+        .concat();
+        let entries = parse(text.as_bytes(), 100);
+        let kinds: Vec<&str> = entries
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "user",
+                "thinking",
+                "assistant",
+                "tool_use",
+                "tool_result",
+                "raw"
+            ]
+        );
+        assert_eq!(entries[0]["offset"], 100);
+        assert_eq!(entries[0]["ts"], unix_time("2026-12-19T10:00:00Z").unwrap());
+        assert_eq!(entries[3]["summary"], "cargo test -p auth");
+        assert_eq!(entries[4]["is_error"], true);
+        assert_eq!(entries[4]["text"], "FAILED");
+        let last_offset = usize::try_from(entries[5]["offset"].as_u64().unwrap() - 100).unwrap();
+        assert_eq!(&text[last_offset..], "not json\n");
+    }
+
+    #[test]
+    fn long_results_keep_both_ends() {
+        let body = (1..=100)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (text, lines, truncated) = excerpt(&body);
+        assert_eq!(lines, 100);
+        assert!(truncated);
+        assert!(text.starts_with("line 1\n"));
+        assert!(text.contains("60 lines omitted"));
+        assert!(text.ends_with("line 100"));
+    }
+
+    #[test]
+    fn windows_follow_the_request() {
+        assert_eq!(window(Request::Tail, 1000, 300), (700, 1000, false));
+        assert_eq!(window(Request::Tail, 100, 300), (0, 100, false));
+        assert_eq!(window(Request::After(900), 1000, 300), (900, 1000, false));
+        assert_eq!(window(Request::After(100), 1000, 300), (100, 400, false));
+        // A file that shrank was replaced: read its end again.
+        assert_eq!(window(Request::After(2000), 1000, 300), (700, 1000, true));
+        assert_eq!(window(Request::Before(500), 1000, 300), (200, 500, false));
+        assert_eq!(window(Request::Before(5000), 1000, 300), (700, 1000, false));
+        assert_eq!(window(Request::Before(0), 1000, 300), (0, 0, false));
+    }
+
+    #[test]
+    fn only_complete_lines_are_returned() {
+        let chunk = Chunk {
+            size: 100,
+            start: 10,
+            bytes: b"tial\nfull 1\nfull 2\nwriting".to_vec(),
+        };
+        let (start, end, bytes) = complete_lines(&chunk, false);
+        assert_eq!((start, end), (15, 29));
+        assert_eq!(bytes, b"full 1\nfull 2\n");
+        // A read that starts on a known boundary keeps its first line.
+        let (start, _, bytes) = complete_lines(&chunk, true);
+        assert_eq!(start, 10);
+        assert!(bytes.starts_with(b"tial\n"));
+        let none = Chunk {
+            size: 100,
+            start: 10,
+            bytes: b"no newline".to_vec(),
+        };
+        assert_eq!(complete_lines(&none, true).2, b"");
+    }
+
+    /// A reader over bytes in memory that records the window lengths asked for.
+    fn reader<'a>(
+        data: &'a [u8],
+        lens: &'a mut Vec<u64>,
+    ) -> impl FnMut(Request, u64) -> Result<Option<(Chunk, bool)>, String> + 'a {
+        move |request, len| {
+            lens.push(len);
+            let size = data.len() as u64;
+            let (start, end, reset) = window(request, size, len);
+            let at = |n: u64| usize::try_from(n).unwrap();
+            let bytes = data[at(start)..at(end)].to_vec();
+            Ok(Some((Chunk { size, start, bytes }, reset)))
+        }
+    }
+
+    #[test]
+    fn a_window_without_a_whole_line_grows() {
+        let long = format!("{}\n", "x".repeat(5000));
+        let data = format!(
+            "{long}{}\n",
+            json!({"type":"user","message":{"content":"hi"}})
+        );
+        let mut lens = Vec::new();
+        // An `After` read starts on the boundary the caller was given.
+        let tail_of_long = long.len() as u64 - 10;
+        let result = load(
+            Request::After(tail_of_long),
+            1024,
+            reader(data.as_bytes(), &mut lens),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(result["end"], data.len());
+        assert_eq!(lens, [1024]);
+        let mut lens = Vec::new();
+        let result = load(Request::After(0), 1024, reader(data.as_bytes(), &mut lens))
+            .unwrap()
+            .unwrap();
+        assert_eq!(lens, [1024, 4096, 16384]);
+        assert_eq!(result["entries"][0]["kind"], "raw");
+        assert_eq!(result["entries"][1]["kind"], "user");
+    }
+
+    #[test]
+    fn remote_output_parses_and_session_ids_are_checked() {
+        let (chunk, reset) = parse_remote(b"120 20 1\n{}\n").unwrap().unwrap();
+        assert_eq!((chunk.size, chunk.start, reset), (120, 20, true));
+        assert_eq!(chunk.bytes, b"{}\n");
+        assert!(parse_remote(b"MISSING\n").unwrap().is_none());
+        assert!(parse_remote(b"oops\n").is_err());
+        assert!(valid_session_id("3f2a9c1e-5b7d-4e8a-9c21-7d4e5f6a8b90"));
+        assert!(!valid_session_id("a b"));
+        assert!(!valid_session_id("x;rm"));
+        assert!(!valid_session_id(""));
+        assert!(remote_script("abc", Request::After(5), 10).contains("mode=after; n=5; len=10"));
+    }
+
+    #[test]
+    fn remote_script_reads_the_same_windows_as_local() {
+        let home = std::env::temp_dir().join(format!("ryugu-transcript-{}", std::process::id()));
+        let project = home.join(".claude/projects/-src-app");
+        std::fs::create_dir_all(&project).unwrap();
+        let data = b"first line\nsecond line\nthird";
+        let path = project.join("sess-1.jsonl");
+        std::fs::write(&path, data).unwrap();
+        let run = |request| {
+            let out = std::process::Command::new("sh")
+                .args(["-c", &remote_script("sess-1", request, 12)])
+                .env("HOME", &home)
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .output()
+                .unwrap();
+            parse_remote(&out.stdout).unwrap()
+        };
+        for request in [
+            Request::Tail,
+            Request::After(11),
+            Request::After(500),
+            Request::Before(23),
+        ] {
+            let (remote, remote_reset) = run(request).unwrap();
+            let (local, local_reset) = read_local(&path, request, 12).unwrap();
+            assert_eq!(
+                (remote.size, remote.start, remote.bytes, remote_reset),
+                (local.size, local.start, local.bytes, local_reset),
+                "{request:?}"
+            );
+        }
+        assert!(
+            std::process::Command::new("sh")
+                .args(["-c", &remote_script("missing", Request::Tail, 12)])
+                .env("HOME", &home)
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .output()
+                .unwrap()
+                .stdout
+                .starts_with(b"MISSING")
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn times_are_utc_seconds() {
+        assert_eq!(unix_time("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix_time("2026-12-19T10:28:24.213Z"), Some(1_797_676_104));
+        assert_eq!(unix_time("2026-12-19T10:28:24+09:00"), None);
+        assert_eq!(unix_time("garbage"), None);
+    }
+}

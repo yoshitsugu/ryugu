@@ -10,6 +10,7 @@ mod language;
 mod multiline;
 use language::Language;
 mod attention;
+mod conversation;
 mod daily;
 mod provider;
 mod spaces;
@@ -167,6 +168,7 @@ struct Ui {
     schedules_pane: gtk4::Box,
     notebook: gtk4::Notebook,
     terminal_tabs: RefCell<Vec<TerminalTab>>,
+    conversation: RefCell<Option<Rc<conversation::View>>>,
     queue_list: gtk4::ListBox,
     wq_notebook: gtk4::Notebook,
     workers_page: gtk4::Box,
@@ -450,6 +452,15 @@ button.pane-title-button:disabled { color: @ryugu_muted; background-color: trans
 .error-text { color: @ryugu_red; font-family: sans-serif; font-size: 13px; }
 .text-area { border: 1px solid @ryugu_border; border-radius: 4px; }
 .text-area textview, .text-area text { background-color: @ryugu_control; color: @ryugu_text; }
+.daily button.flat.conversation-tool {
+    background-color: transparent; border-color: transparent; box-shadow: none;
+    padding: 1px 6px; min-height: 22px;
+}
+.daily button.flat.conversation-tool:hover { background-color: alpha(@ryugu_accent, 0.08); }
+.daily button.flat.conversation-tool.failed label { color: @ryugu_red; }
+.daily button.flat.conversation-toggle:checked {
+    background-color: alpha(@ryugu_accent, 0.14); color: @ryugu_accent;
+}
 ";
 
 const MIN_LINE_HEIGHT: f64 = 1.1;
@@ -807,6 +818,7 @@ fn is_mutation(method: &str) -> bool {
             | "capture_block"
             | "capture_worker"
             | "attempt_log_tail"
+            | "worker_transcript"
             | "inbox_answer_status"
             | "operation_status"
             | "events_since"
@@ -952,6 +964,7 @@ fn clear_connection_view(ui: &Rc<Ui>) {
     ui.placement_dropdown.set_selected(0);
     ui.answer_entry.set_text("");
     ui.terminal_tabs.borrow_mut().clear();
+    *ui.conversation.borrow_mut() = None;
     while ui.notebook.n_pages() > 1 {
         ui.notebook.remove_page(Some(1));
     }
@@ -1477,6 +1490,7 @@ fn build_ui(app: &adw::Application) {
         schedules_pane: schedules_pane.clone(),
         notebook: notebook.clone(),
         terminal_tabs: RefCell::new(Vec::new()),
+        conversation: RefCell::new(None),
         queue_list,
         wq_notebook,
         workers_page,
@@ -1526,7 +1540,6 @@ fn build_ui(app: &adw::Application) {
             let id = row.map(|r| r.widget_name().to_string());
             if id.is_some() {
                 ui2.daily.show_tools();
-                ui2.notebook.set_current_page(Some(0));
                 // A selected inbox item would keep the detail pane, so the
                 // clicked worker would neither show nor become seen.
                 ui2.inbox_list.unselect_all();
@@ -1545,10 +1558,14 @@ fn build_ui(app: &adw::Application) {
             });
             {
                 let mut st = ui2.state.borrow_mut();
-                st.selected_worker = id;
+                st.selected_worker.clone_from(&id);
                 st.selected_task = latest;
             }
             update_detail(&ui2);
+            // A worker opens on its conversation; the details stay a tab away.
+            if let Some(id) = id {
+                conversation::open(&ui2, &id);
+            }
             mark_selected_seen(&ui2);
         });
     }
@@ -3088,8 +3105,19 @@ fn mark_selected_seen(ui: &Rc<Ui>) {
     if !ui.daily.tools_visible() {
         return;
     }
-    // The detail pane is page 0; a terminal or diff tab hides it.
-    if !ui.window.is_active() || ui.notebook.current_page() != Some(0) || !can_mutate(ui) {
+    if !ui.window.is_active() || !can_mutate(ui) {
+        return;
+    }
+    // The detail pane is page 0; a terminal or diff tab hides it. The
+    // conversation shows the result once its report is drawn.
+    let shown = ui.notebook.current_page() == Some(0)
+        || ui
+            .state
+            .borrow()
+            .selected_task
+            .as_deref()
+            .is_some_and(|task| conversation::shows_result(ui, task));
+    if !shown {
         return;
     }
     let key = {
@@ -4107,6 +4135,18 @@ fn show_worker_menu(
             });
         });
     }
+    // Also reopens the conversation after its tab was closed: clicking the
+    // row that is still selected does not.
+    let chat = add_item(tr!("💬 会話", "💬 Conversation"), true);
+    {
+        let ui2 = Rc::clone(ui);
+        let popover2 = popover.clone();
+        let worker_id = worker_id.to_string();
+        chat.connect_clicked(move |_| {
+            popover2.popdown();
+            conversation::open(&ui2, &worker_id);
+        });
+    }
     let diff = add_item(tr!("± 差分", "± Diff"), true);
     {
         let ui2 = Rc::clone(ui);
@@ -4643,6 +4683,7 @@ fn update_terminal_tabs(ui: &Rc<Ui>) {
     if !ui.daily.tools_visible() {
         return;
     }
+    conversation::poll(ui);
     // Only capture the visible tab. Hidden tabs do not need a one-second
     // stream of daemon/Rex work, especially over SSH.
     let Some(current) = ui.notebook.current_page() else {

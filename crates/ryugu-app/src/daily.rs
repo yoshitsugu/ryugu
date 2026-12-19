@@ -616,7 +616,7 @@ fn receipt(a: &Value) -> String {
     }
     .into()
 }
-fn status(v: &Value) -> &str {
+pub(super) fn status(v: &Value) -> &str {
     match field(v, "status") {
         "queued" => tr!("順番待ち", "Queued"),
         "active" => match field(&v["attempt"], "agent_state") {
@@ -633,7 +633,7 @@ fn status(v: &Value) -> &str {
         other => other,
     }
 }
-fn time(v: &Value) -> String {
+pub(super) fn time(v: &Value) -> String {
     v.as_i64()
         .and_then(|n| glib::DateTime::from_unix_local(n).ok())
         .and_then(|d| d.format("%m/%d %H:%M").ok())
@@ -1287,7 +1287,7 @@ fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
 }
 
 /// Shows a request on Today, where it is answered.
-pub(super) fn open_request(ui: &Rc<Ui>, id: &str) {
+pub(super) fn answer_on_today(ui: &Rc<Ui>, id: &str) {
     ui.daily.overview();
     ui.daily.page.set(0);
     ui.daily.selected().replace(id.to_owned());

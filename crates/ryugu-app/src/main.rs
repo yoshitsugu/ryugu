@@ -3106,11 +3106,14 @@ fn mark_selected_seen(ui: &Rc<Ui>) {
         return;
     }
     // The detail pane is page 0; a terminal or diff tab hides it. The
-    // conversation of the selected worker shows its result too.
+    // conversation shows the result once its report is drawn.
     let shown = ui.notebook.current_page() == Some(0)
-        || conversation::shown_worker(ui).is_some_and(|worker| {
-            ui.state.borrow().selected_worker.as_deref() == Some(worker.as_str())
-        });
+        || ui
+            .state
+            .borrow()
+            .selected_task
+            .as_deref()
+            .is_some_and(|task| conversation::shows_result(ui, task));
     if !ui.window.is_active() || !shown || !can_mutate(ui) {
         return;
     }
@@ -4129,6 +4132,8 @@ fn show_worker_menu(
             });
         });
     }
+    // Also reopens the conversation after its tab was closed: clicking the
+    // row that is still selected does not.
     let chat = add_item(tr!("💬 会話", "💬 Conversation"), true);
     {
         let ui2 = Rc::clone(ui);

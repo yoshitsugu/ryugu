@@ -31,6 +31,7 @@ const RESULT_TAIL_LINES: usize = 30;
 const RESULT_LINE_LIMIT: usize = 400;
 const COMPACT_LIMIT: usize = 400;
 const SKIPPED: &str = "A transcript line is longer than 6 MiB and is not shown.";
+const TOO_LARGE: &str = "A transcript line is too large to show; it was skipped.";
 /// Entries in one response stay under this, below the 8 MiB a client takes.
 const RESPONSE_BUDGET: usize = 4 * 1024 * 1024;
 const MARKER: &[u8] = b"RYUGU-TRANSCRIPT ";
@@ -42,6 +43,8 @@ pub enum Request {
     Tail,
     /// What was appended at or after this offset, normally an earlier
     /// read's `end`. An offset inside a line skips the rest of that line.
+    /// An offset past the end of the file means the file was replaced by a
+    /// shorter one, and its end is read instead.
     After(u64),
     /// What comes before this offset, an earlier read's `start`.
     Before(u64),
@@ -66,9 +69,16 @@ pub fn valid_session_id(id: &str) -> bool {
 /// The window `[start, end)` for a request on a file of `size` bytes, and
 /// whether an `After` offset past the end made it fall back to the tail
 /// (the file was replaced or truncated).
+///
+/// `After(n)` starts one byte before `n`, so whether `n` starts a line is
+/// seen in the data: [`complete_lines`] drops a newline there alone, and the
+/// rest of a line that `n` is inside. That byte counts toward `len`.
 pub fn window(request: Request, size: u64, len: u64) -> (u64, u64, bool) {
     match request {
-        Request::After(n) if n <= size => (n, size.min(n.saturating_add(len)), false),
+        Request::After(n) if n <= size => {
+            let start = n.saturating_sub(1);
+            (start, size.min(start.saturating_add(len)), false)
+        }
         Request::Before(n) => {
             let n = n.min(size);
             (n.saturating_sub(len), n, false)
@@ -163,7 +173,7 @@ if [ -z "$f" ]; then printf 'RYUGU-TRANSCRIPT MISSING\n'; exit 0; fi
 size=$(wc -c < "$f" | tr -d ' '); mode={mode}; n={n}; len={len}; reset=0
 if [ "$mode" = after ] && [ "$n" -gt "$size" ]; then mode=tail; reset=1; fi
 case $mode in
-  after) start=$n; end=$((n + len < size ? n + len : size)) ;;
+  after) start=$((n > 0 ? n - 1 : 0)); end=$((start + len < size ? start + len : size)) ;;
   before) [ "$n" -gt "$size" ] && n=$size; end=$n; start=$((n > len ? n - len : 0)) ;;
   *) end=$size; start=$((size > len ? size - len : 0)) ;;
 esac
@@ -172,8 +182,15 @@ if [ "$end" -gt "$start" ]; then tail -c +$((start + 1)) "$f" | head -c $((end -
     )
 }
 
-/// Parse [`remote_script`]'s output. `None` when the host has no transcript.
-pub fn parse_remote(output: &[u8]) -> Result<Option<(Chunk, bool)>, String> {
+/// Parse the output of [`remote_script`] run with the same `request` and
+/// `len`. `None` when the host has no transcript. The window is worked out
+/// again from the size the host reported, and a read that stopped early, as
+/// when the file went away mid-read, is an error rather than a short page.
+pub fn parse_remote(
+    output: &[u8],
+    request: Request,
+    len: u64,
+) -> Result<Option<(Chunk, bool)>, String> {
     let at = output
         .windows(MARKER.len())
         .enumerate()
@@ -196,71 +213,64 @@ pub fn parse_remote(output: &[u8]) -> Result<Option<(Chunk, bool)>, String> {
     else {
         return Err(bad());
     };
-    if start > size {
+    let (expected, end, reset) = window(request, size, len);
+    if start != expected || (flag == 1) != reset {
         return Err(bad());
+    }
+    let body = &after_marker[newline + 1..];
+    let want = usize::try_from(end - start).map_err(|_| bad())?;
+    if body.len() < want {
+        return Err(format!(
+            "transcript read stopped after {} of {want} bytes",
+            body.len()
+        ));
     }
     Ok(Some((
         Chunk {
             start,
-            bytes: after_marker[newline + 1..].to_vec(),
+            bytes: body[..want].to_vec(),
         },
-        flag == 1,
+        reset,
     )))
 }
 
 /// Read a window, read it again at the largest size when it holds no
 /// complete line, then parse the lines. `read` reads one window of the given
-/// length. A line longer than the largest window is skipped: reading on goes
-/// past it, reading back stops at it and the next `Before` goes on from
-/// there.
+/// length. A line longer than the largest window is skipped one window per
+/// call: reading on returns that window's end with no entries, and the next
+/// `After` goes on from there; reading back stops at it and the next
+/// `Before` goes on from there.
 ///
-/// `After(n)` reads from one byte before `n`, so whether `n` starts a line
-/// is seen in the data: a newline there is dropped alone, and an offset
-/// inside a line drops the rest of it. Every read therefore drops what comes
-/// before its first newline, and `end` may safely point inside a line.
+/// Every read but one from the start of the file drops what comes before
+/// its first newline (see [`window`]), so `end` may safely point inside a
+/// line.
 pub fn load(
-    mut request: Request,
+    request: Request,
     len: u64,
     mut read: impl FnMut(Request, u64) -> Result<Option<(Chunk, bool)>, String>,
 ) -> Result<Option<Value>, String> {
     let mut len = len.clamp(1024, MAX_WINDOW);
-    let mut reset = false;
-    let mut note = None;
     loop {
-        let (asked, extra) = match request {
-            Request::After(n) if n > 0 => (Request::After(n - 1), 1),
-            other => (other, 0),
-        };
-        let Some((chunk, replaced)) = read(asked, len + extra)? else {
+        let Some((chunk, reset)) = read(request, len)? else {
             return Ok(None);
         };
-        reset |= replaced;
         let (start, end, lines) = complete_lines(&chunk);
-        let full = chunk.bytes.len() as u64 >= len + extra;
+        let full = chunk.bytes.len() as u64 >= len;
         if lines.is_empty() && full {
             if len < MAX_WINDOW {
                 len = MAX_WINDOW;
                 continue;
             }
-            note = Some(SKIPPED);
-            let window_end = chunk.start + len + extra;
-            match request {
-                Request::After(_) => {
-                    request = Request::After(window_end);
-                    continue;
-                }
-                Request::Tail | Request::Before(_) => {
-                    return Ok(Some(json!({
-                        "start": chunk.start,
-                        "end": window_end,
-                        "reset": reset,
-                        "entries": [],
-                        "note": note,
-                    })));
-                }
-            }
+            return Ok(Some(json!({
+                "start": chunk.start,
+                "end": chunk.start + len,
+                "reset": reset,
+                "entries": [],
+                "note": SKIPPED,
+            })));
         }
-        let (start, end, entries) = fit(parse(lines, start), start, end, request);
+        let (start, end, entries, note) =
+            fit(parse(lines, start), start, end, request, RESPONSE_BUDGET);
         return Ok(Some(json!({
             "start": start,
             "end": end,
@@ -271,13 +281,20 @@ pub fn load(
     }
 }
 
-/// Keep a response within [`RESPONSE_BUDGET`] by whole lines: the oldest
-/// lines when reading on, the newest when reading back, with `start` or
-/// `end` moved to where the kept lines stop.
-fn fit(entries: Vec<Value>, start: u64, end: u64, request: Request) -> (u64, u64, Vec<Value>) {
+/// Keep a response within `budget` bytes by whole lines: the oldest lines
+/// when reading on, the newest when reading back, with `start` or `end`
+/// moved to where the kept lines stop. A line too large to keep at all is
+/// passed over with a note, so the next read goes on past it.
+fn fit(
+    entries: Vec<Value>,
+    start: u64,
+    end: u64,
+    request: Request,
+    budget: usize,
+) -> (u64, u64, Vec<Value>, Option<&'static str>) {
     let size = |e: &Value| e.to_string().len();
-    if entries.iter().map(size).sum::<usize>() <= RESPONSE_BUDGET {
-        return (start, end, entries);
+    if entries.iter().map(size).sum::<usize>() <= budget {
+        return (start, end, entries, None);
     }
     let line_of = |e: &Value| e["offset"].as_u64().unwrap_or(start);
     let mut used = 0;
@@ -286,25 +303,41 @@ fn fit(entries: Vec<Value>, start: u64, end: u64, request: Request) -> (u64, u64
             .iter()
             .find(|e| {
                 used += size(e);
-                used > RESPONSE_BUDGET
+                used > budget
             })
             .map_or(end, line_of);
+        let first = entries.first().map_or(start, line_of);
+        if cut <= first {
+            // The first line alone is over the budget: end after it.
+            let next = entries
+                .iter()
+                .map(line_of)
+                .find(|&offset| offset > first)
+                .unwrap_or(end);
+            return (start, next, Vec::new(), Some(TOO_LARGE));
+        }
         let kept = entries.into_iter().filter(|e| line_of(e) < cut).collect();
-        (start, cut, kept)
+        (start, cut, kept, None)
     } else {
         let cut = entries
             .iter()
             .rev()
             .find(|e| {
                 used += size(e);
-                used > RESPONSE_BUDGET
+                used > budget
             })
             .map_or(start, line_of);
         // The line that overflowed is dropped whole; the next line starts
         // where its entries' offset says, found among the kept entries.
+        let last = entries.last().map_or(end, line_of);
+        if cut >= last {
+            // The last line alone is over the budget: start at it, so the
+            // next `Before` reads what comes before it.
+            return (last, end, Vec::new(), Some(TOO_LARGE));
+        }
         let kept: Vec<Value> = entries.into_iter().filter(|e| line_of(e) > cut).collect();
         let first = kept.first().map_or(end, line_of);
-        (first, end, kept)
+        (first, end, kept, None)
     }
 }
 
@@ -567,12 +600,16 @@ mod tests {
     fn windows_follow_the_request() {
         assert_eq!(window(Request::Tail, 1000, 300), (700, 1000, false));
         assert_eq!(window(Request::Tail, 100, 300), (0, 100, false));
-        assert_eq!(window(Request::After(900), 1000, 300), (900, 1000, false));
+        // Reading on starts one byte early, within the length.
+        assert_eq!(window(Request::After(900), 1000, 300), (899, 1000, false));
+        assert_eq!(window(Request::After(0), 1000, 300), (0, 300, false));
         // Polling with nothing appended is not a reset.
-        assert_eq!(window(Request::After(1000), 1000, 300), (1000, 1000, false));
-        assert_eq!(window(Request::After(100), 1000, 300), (100, 400, false));
-        // A file that shrank was replaced: read its end again.
+        assert_eq!(window(Request::After(1000), 1000, 300), (999, 1000, false));
+        assert_eq!(window(Request::After(100), 1000, 300), (99, 399, false));
+        // A file that shrank was replaced: read its end again, even when it
+        // is only one byte shorter than the offset.
         assert_eq!(window(Request::After(2000), 1000, 300), (700, 1000, true));
+        assert_eq!(window(Request::After(1001), 1000, 300), (700, 1000, true));
         assert_eq!(window(Request::Before(500), 1000, 300), (200, 500, false));
         assert_eq!(window(Request::Before(5000), 1000, 300), (700, 1000, false));
         assert_eq!(window(Request::Before(0), 1000, 300), (0, 0, false));
@@ -634,7 +671,7 @@ mod tests {
         .unwrap();
         assert_eq!(result["end"], data.len());
         assert_eq!(result["entries"].as_array().unwrap().len(), 1);
-        assert_eq!(lens, [1025]);
+        assert_eq!(lens, [1024]);
         // From a boundary the first line is kept whole.
         let mut lens = Vec::new();
         let result = load(
@@ -676,16 +713,32 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(texts(&first), ["before"]);
-        let next = load(
+        // One call reads at most one largest window of the long line.
+        let skipping = load(
             Request::After(first["end"].as_u64().unwrap()),
             1024,
             reader(bytes, &mut lens),
         )
         .unwrap()
         .unwrap();
+        assert_eq!(texts(&skipping), Vec::<String>::new());
+        assert_eq!(skipping["note"], SKIPPED);
+        assert_eq!(
+            skipping["end"],
+            first["end"].as_u64().unwrap() - 1 + MAX_WINDOW
+        );
+        let mut lens = Vec::new();
+        let next = load(
+            Request::After(skipping["end"].as_u64().unwrap()),
+            1024,
+            reader(bytes, &mut lens),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(lens, [1024, MAX_WINDOW]);
         assert_eq!(texts(&next), ["after"]);
         assert_eq!(next["end"], data.len());
-        assert_eq!(next["note"], SKIPPED);
+        assert!(next["note"].is_null());
         let tail = load(Request::Tail, 1024, reader(bytes, &mut lens))
             .unwrap()
             .unwrap();
@@ -730,6 +783,33 @@ mod tests {
         .unwrap();
         assert_eq!(v["reset"], true);
         assert_eq!(v["end"], data.len());
+        assert_eq!(v["note"], SKIPPED);
+    }
+
+    #[test]
+    fn a_file_replaced_by_one_a_byte_shorter_is_noticed() {
+        let data = format!("{}\n{}\n", "a".repeat(49), "b".repeat(49));
+        assert_eq!(data.len(), 100);
+        let mut lens = Vec::new();
+        let v = load(
+            Request::After(101),
+            1024,
+            reader(data.as_bytes(), &mut lens),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(v["reset"], true);
+        let texts: Vec<&str> = v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts, ["a".repeat(49), "b".repeat(49)]);
+        assert_eq!(
+            (v["start"].as_u64(), v["end"].as_u64()),
+            (Some(0), Some(100))
+        );
     }
 
     #[test]
@@ -777,32 +857,126 @@ mod tests {
         let entries: Vec<Value> = (0..60u64)
             .map(|i| json!({"offset": i * 1000, "kind": "user", "text": text}))
             .collect();
-        let (start, end, kept) = fit(entries.clone(), 0, 60_000, Request::After(0));
+        let (start, end, kept, note) = fit(
+            entries.clone(),
+            0,
+            60_000,
+            Request::After(0),
+            RESPONSE_BUDGET,
+        );
         assert_eq!(start, 0);
         assert_eq!(end, kept.len() as u64 * 1000);
         assert!(kept.len() < 60 && kept.len() > 30);
-        let (start, end, kept) = fit(entries, 0, 60_000, Request::Tail);
+        assert!(note.is_none());
+        let (start, end, kept, note) = fit(entries, 0, 60_000, Request::Tail, RESPONSE_BUDGET);
         assert_eq!(end, 60_000);
         assert_eq!(start, 60_000 - kept.len() as u64 * 1000);
         assert_eq!(kept.last().unwrap()["offset"], 59_000);
+        assert!(note.is_none());
+    }
+
+    #[test]
+    fn a_line_over_the_budget_alone_is_passed_over() {
+        let text = "z".repeat(100);
+        // Two lines: the one at 0 has two entries, the one at 300 has one.
+        let entries = vec![
+            json!({"offset": 0, "kind": "assistant", "text": text}),
+            json!({"offset": 0, "kind": "thinking", "text": text}),
+            json!({"offset": 300, "kind": "user", "text": text}),
+        ];
+        // Reading on ends after the first line, so the next read goes on.
+        let (start, end, kept, note) = fit(entries.clone(), 0, 600, Request::After(0), 150);
+        assert_eq!((start, end, kept.len(), note), (0, 300, 0, Some(TOO_LARGE)));
+        let (_, end, kept, note) = fit(entries[..2].to_vec(), 0, 300, Request::After(0), 150);
+        assert_eq!((end, kept.len(), note), (300, 0, Some(TOO_LARGE)));
+        // Reading back starts at the last line, so the next `Before` reads
+        // what comes before it. Here the line at 300 has the two entries.
+        let entries = vec![
+            json!({"offset": 0, "kind": "user", "text": text}),
+            json!({"offset": 300, "kind": "assistant", "text": text}),
+            json!({"offset": 300, "kind": "thinking", "text": text}),
+        ];
+        for request in [Request::Tail, Request::Before(600)] {
+            let (start, end, kept, note) = fit(entries.clone(), 0, 600, request, 150);
+            assert_eq!(
+                (start, end, kept.len(), note),
+                (300, 600, 0, Some(TOO_LARGE))
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_with_too_many_entries_does_not_stall_paging() {
+        let small = |text: &str| format!("{}\n", json!({"type":"user","message":{"content":text}}));
+        // Under the largest window as a line, over the budget as entries.
+        let blocks: Vec<Value> = (0..220)
+            .map(|_| json!({"type": "text", "text": "w".repeat(TEXT_LIMIT)}))
+            .collect();
+        let big = line(&json!({"type": "assistant", "message": {"content": blocks}}));
+        assert!((big.len() as u64) < MAX_WINDOW && big.len() > RESPONSE_BUDGET);
+        let texts = |v: &Value| -> Vec<String> {
+            v["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["text"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let data = format!("{big}{}", small("after"));
+        let mut lens = Vec::new();
+        let v = load(Request::After(0), 1024, reader(data.as_bytes(), &mut lens))
+            .unwrap()
+            .unwrap();
+        assert_eq!((texts(&v), &v["note"]), (vec![], &json!(TOO_LARGE)));
+        assert_eq!(v["end"], big.len());
+        let v = load(
+            Request::After(v["end"].as_u64().unwrap()),
+            1024,
+            reader(data.as_bytes(), &mut lens),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(texts(&v), ["after"]);
+
+        let data = format!("{}{big}", small("before"));
+        let v = load(Request::Tail, 1024, reader(data.as_bytes(), &mut lens))
+            .unwrap()
+            .unwrap();
+        assert_eq!((texts(&v), &v["note"]), (vec![], &json!(TOO_LARGE)));
+        assert_eq!(v["start"], data.len() - big.len());
+        let v = load(
+            Request::Before(v["start"].as_u64().unwrap()),
+            1024,
+            reader(data.as_bytes(), &mut lens),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(texts(&v), ["before"]);
     }
 
     #[test]
     fn remote_output_parses_and_session_ids_are_checked() {
         // Output from shell startup files may come before the marker.
-        let (chunk, reset) = parse_remote(b"motd\nRYUGU-TRANSCRIPT 120 20 1\n{}\n")
+        let past = Request::After(500);
+        let (chunk, reset) = parse_remote(b"motd\nRYUGU-TRANSCRIPT 10 7 1\n{}\n", past, 3)
             .unwrap()
             .unwrap();
-        assert_eq!((chunk.start, reset), (20, true));
+        assert_eq!((chunk.start, reset), (7, true));
         assert_eq!(chunk.bytes, b"{}\n");
-        assert!(parse_remote(b"RYUGU-TRANSCRIPT 10 20 0\n").is_err());
-        assert!(parse_remote(b"RYUGU-TRANSCRIPT 10 2 2\n").is_err());
+        // A read cut short, as when the file goes away mid-read.
+        assert!(parse_remote(b"RYUGU-TRANSCRIPT 10 7 1\n{}", past, 3).is_err());
+        assert!(parse_remote(b"RYUGU-TRANSCRIPT 10 7 1\n", past, 3).is_err());
+        // A header that does not match the request.
+        assert!(parse_remote(b"RYUGU-TRANSCRIPT 10 6 1\nx{}\n", past, 3).is_err());
+        assert!(parse_remote(b"RYUGU-TRANSCRIPT 10 7 0\n{}\n", past, 3).is_err());
+        assert!(parse_remote(b"RYUGU-TRANSCRIPT 10 20 0\n", Request::Tail, 3).is_err());
+        assert!(parse_remote(b"RYUGU-TRANSCRIPT 10 2 2\n", Request::Tail, 3).is_err());
         assert!(
-            parse_remote(b"RYUGU-TRANSCRIPT MISSING\n")
+            parse_remote(b"RYUGU-TRANSCRIPT MISSING\n", Request::Tail, 3)
                 .unwrap()
                 .is_none()
         );
-        assert!(parse_remote(b"oops\n").is_err());
+        assert!(parse_remote(b"oops\n", Request::Tail, 3).is_err());
         assert!(valid_session_id("3f2a9c1e-5b7d-4e8a-9c21-7d4e5f6a8b90"));
         assert!(!valid_session_id("a b"));
         assert!(!valid_session_id("x;rm"));
@@ -824,12 +998,16 @@ mod tests {
                 .env_remove("CLAUDE_CONFIG_DIR")
                 .output()
                 .unwrap();
-            parse_remote(&out.stdout).unwrap()
+            parse_remote(&out.stdout, request, 12).unwrap()
         };
         for request in [
             Request::Tail,
+            Request::After(0),
+            Request::After(1),
             Request::After(11),
+            Request::After(27),
             Request::After(28),
+            Request::After(29),
             Request::After(500),
             Request::After(u64::MAX),
             Request::Before(23),

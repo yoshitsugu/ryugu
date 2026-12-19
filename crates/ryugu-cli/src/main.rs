@@ -180,12 +180,12 @@ fn operator_connection() -> Result<Endpoint, String> {
 fn op(method: &str, params: &Value) -> Result<Value, String> {
     let endpoint = operator_connection()?;
     let timeout = match method {
-        "worker_diff" | "worker_transcript" | "list_rex_sessions" | "start_sidecar" => {
-            Duration::from_secs(20)
+        "worker_diff" | "list_rex_sessions" | "start_sidecar" => Duration::from_secs(20),
+        // A remote repo_path is resolved, and a remote transcript read, over
+        // SSH (up to 30s) before the daemon answers.
+        "enqueue" | "create_space" | "update_space" | "worker_transcript" => {
+            Duration::from_secs(40)
         }
-        // A remote repo_path is resolved over SSH (up to 30s) before the
-        // daemon answers.
-        "enqueue" | "create_space" | "update_space" => Duration::from_secs(40),
         "adopt_rex_session" => Duration::from_secs(60),
         _ => Duration::from_secs(10),
     };
@@ -502,14 +502,17 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
                 &json!({"worker_id": worker, "history": json_out}),
             )?;
             let mut first = true;
+            // `available` as last printed, so a follow reports a change.
+            let mut printed_available = Value::Null;
             // Whether the last read was of the end of the file, not a follow-on.
             let mut from_tail = true;
             let mut said = String::new();
             loop {
                 let entries = v["entries"].as_array().cloned().unwrap_or_default();
                 if json_out {
-                    if first || !entries.is_empty() || v["reset"] == true || !v["note"].is_null() {
+                    if first || json_follow_has_news(&v, &printed_available) {
                         println!("{v}");
+                        printed_available = v["available"].clone();
                     }
                 } else {
                     // A follow prints a notice once, not on every poll.
@@ -1680,9 +1683,21 @@ fn hook_decision(answer: &Value) -> Option<Value> {
     }
 }
 
-/// One transcript entry as plain text for `ryugu-cli transcript`.
+/// Whether a followed transcript read in JSON says anything new: entries, a
+/// reset, a note, or a change in whether the transcript can be read.
+fn json_follow_has_news(v: &Value, printed_available: &Value) -> bool {
+    v["entries"].as_array().is_some_and(|e| !e.is_empty())
+        || v["reset"] == true
+        || !v["note"].is_null()
+        || v["available"] != *printed_available
+}
+
+/// One transcript entry as plain text for `ryugu-cli transcript`. Control
+/// characters other than newline and tab show as U+FFFD, so transcript
+/// text cannot drive the terminal.
 fn transcript_line(entry: &Value) -> String {
-    let text = entry["text"].as_str().unwrap_or_default();
+    let text = terminal_safe(entry["text"].as_str().unwrap_or_default());
+    let text = text.as_str();
     let indented = || {
         text.lines()
             .map(|l| format!("    {l}"))
@@ -1696,8 +1711,8 @@ fn transcript_line(entry: &Value) -> String {
         "compact" => format!("summary of earlier conversation: {text}"),
         "tool_use" => format!(
             "> {} {}",
-            entry["tool"].as_str().unwrap_or("tool"),
-            entry["summary"].as_str().unwrap_or_default()
+            terminal_safe(entry["tool"].as_str().unwrap_or("tool")),
+            terminal_safe(entry["summary"].as_str().unwrap_or_default())
         ),
         "tool_result" => format!(
             "< {}{} lines\n{}",
@@ -1711,6 +1726,18 @@ fn transcript_line(entry: &Value) -> String {
         ),
         _ => format!("? {text}"),
     }
+}
+
+fn terminal_safe(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                '\u{FFFD}'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 fn exec_claude(args: &[String]) -> Result<(), String> {
@@ -1950,6 +1977,45 @@ fn manager_prompt(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_json_follow_prints_only_news() {
+        let quiet = json!({"available": true, "entries": [], "reset": false, "note": null});
+        assert!(!json_follow_has_news(&quiet, &json!(true)));
+        assert!(json_follow_has_news(&quiet, &json!(false)));
+        let gone = json!({"available": false, "entries": [], "reset": false, "note": null});
+        assert!(json_follow_has_news(&gone, &json!(true)));
+        assert!(!json_follow_has_news(&gone, &json!(false)));
+        let mut news = quiet.clone();
+        news["entries"] = json!([{"kind": "user"}]);
+        assert!(json_follow_has_news(&news, &json!(true)));
+        let mut news = quiet.clone();
+        news["reset"] = json!(true);
+        assert!(json_follow_has_news(&news, &json!(true)));
+        let mut news = quiet;
+        news["note"] = json!("n");
+        assert!(json_follow_has_news(&news, &json!(true)));
+    }
+
+    #[test]
+    fn transcript_text_cannot_drive_the_terminal() {
+        let entry = json!({"kind": "assistant", "text": "a\u{1b}[2Jb\u{7}c\u{7f}d\u{9b}e\rf\n\tg"});
+        assert_eq!(
+            transcript_line(&entry),
+            "worker: a\u{FFFD}[2Jb\u{FFFD}c\u{FFFD}d\u{FFFD}e\u{FFFD}f\n\tg"
+        );
+        let tool =
+            json!({"kind": "tool_use", "tool": "Ba\u{1b}sh", "summary": "ls\u{1b}]0;x\u{7}"});
+        assert_eq!(
+            transcript_line(&tool),
+            "> Ba\u{FFFD}sh ls\u{FFFD}]0;x\u{FFFD}"
+        );
+        let result = json!({"kind": "tool_result", "lines": 2, "text": "ok\n\u{1b}[31mred"});
+        assert_eq!(
+            transcript_line(&result),
+            "< 2 lines\n    ok\n    \u{FFFD}[31mred"
+        );
+    }
 
     #[test]
     fn interactive_settings_keep_the_deny_rules_and_add_lifecycle_hooks() {

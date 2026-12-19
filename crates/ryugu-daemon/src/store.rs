@@ -4161,24 +4161,25 @@ impl Store {
             return Ok(context);
         }
         let mut stmt = self.conn.prepare(
-            "SELECT t.id, t.title, t.brief, t.status, t.created_at, t.result_json,
+            "SELECT t.id, t.title, t.status, t.created_at, t.result_json,
                     (SELECT MIN(a.started_at) FROM attempts a WHERE a.task_id=t.id)
              FROM tasks t WHERE t.worker_id=?1 ORDER BY t.enqueue_seq",
         )?;
+        // No brief: the request is in the transcript, and briefs are not
+        // bounded in size.
         let tasks = stmt
             .query_map([worker_id], |r| {
-                let result: Option<String> = r.get(5)?;
+                let result: Option<String> = r.get(4)?;
                 let summary = result
                     .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
                     .and_then(|v| v["summary"].as_str().map(str::to_owned));
                 Ok(json!({
                     "task_id": r.get::<_, String>(0)?,
                     "title": r.get::<_, String>(1)?,
-                    "brief": r.get::<_, String>(2)?,
-                    "status": r.get::<_, String>(3)?,
-                    "created_at": r.get::<_, i64>(4)?,
+                    "status": r.get::<_, String>(2)?,
+                    "created_at": r.get::<_, i64>(3)?,
                     "result_summary": summary,
-                    "started_at": r.get::<_, Option<i64>>(6)?,
+                    "started_at": r.get::<_, Option<i64>>(5)?,
                 }))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -5467,6 +5468,8 @@ mod tests {
         assert_eq!(v["tasks"].as_array().unwrap().len(), 1);
         assert_eq!(v["tasks"][0]["task_id"], mine.task_id);
         assert!(v["tasks"][0]["started_at"].is_number());
+        assert_eq!(v["tasks"][0]["status"], "active");
+        assert!(v["tasks"][0].get("brief").is_none());
         let kinds: Vec<&str> = v["requests"]
             .as_array()
             .unwrap()

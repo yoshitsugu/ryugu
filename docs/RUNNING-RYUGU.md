@@ -66,6 +66,11 @@ releases, so entries Ryugu does not recognize are skipped.
 ryugu-cli transcript --worker WORKER_ID [--follow] [--json]
 ```
 
+A view that follows a transcript, such as `--follow`, notices that the file
+was replaced only when the new file is shorter than what was already read;
+the view then shows the new file's end. A replacement that has already grown past that
+point is read on from the same byte offset.
+
 Tool output in a transcript can contain secrets. Only the operator reads it,
 and it is not sent to Chief.
 

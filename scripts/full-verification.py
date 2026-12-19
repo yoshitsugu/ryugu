@@ -574,6 +574,13 @@ def main() -> int:
         )
         more = h.ipc("worker_transcript", {"worker_id": first["worker_id"], "after": view["end"]})
         check("worker transcript has nothing new", more["entries"] == [] and more["end"] == view["end"], more)
+        for bad in ({"after": -1}, {"after": "1"}, {"after": 1, "before": 1}, {"history": "no"}):
+            try:
+                h.ipc("worker_transcript", {"worker_id": first["worker_id"], **bad})
+            except AssertionError as e:
+                check(f"worker transcript rejects {bad}", "invalid_argument" in str(e))
+            else:
+                raise AssertionError(f"worker_transcript accepted {bad}")
 
         h.cli("chat", "--text", "Show the previous code")
         snap = h.snapshot()

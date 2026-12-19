@@ -496,13 +496,19 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
         "transcript" => {
             let worker = need(opts, "worker")?;
             let json_out = opts.contains_key("json");
-            let mut v = op("worker_transcript", &json!({"worker_id": worker}))?;
+            // The text view shows no task history, so it does not ask for it.
+            let mut v = op(
+                "worker_transcript",
+                &json!({"worker_id": worker, "history": json_out}),
+            )?;
             let mut first = true;
+            // Whether the last read was of the end of the file, not a follow-on.
+            let mut from_tail = true;
             let mut said = String::new();
             loop {
                 let entries = v["entries"].as_array().cloned().unwrap_or_default();
                 if json_out {
-                    if first || !entries.is_empty() || v["reset"] == true {
+                    if first || !entries.is_empty() || v["reset"] == true || !v["note"].is_null() {
                         println!("{v}");
                     }
                 } else {
@@ -510,7 +516,7 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
                     let notice = [
                         (v["available"] != true)
                             .then_some("(no Claude Code transcript for this worker)"),
-                        (first && v["start"].as_u64().is_some_and(|s| s > 0))
+                        (from_tail && v["start"].as_u64().is_some_and(|s| s > 0))
                             .then_some("(earlier entries omitted)"),
                         (v["reset"] == true).then_some("(transcript replaced; showing its end)"),
                         v["note"].as_str(),
@@ -533,10 +539,23 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
                 first = false;
                 std::thread::sleep(Duration::from_secs(1));
                 let mut params = json!({"worker_id": worker, "history": false});
+                from_tail = v["end"].as_u64().is_none();
                 if let Some(end) = v["end"].as_u64() {
                     params["after"] = json!(end);
                 }
-                v = op("worker_transcript", &params)?;
+                // A follow outlives a failed read, such as a slow SSH host.
+                v = match op("worker_transcript", &params) {
+                    Ok(next) => next,
+                    Err(e) => {
+                        eprintln!("transcript read failed: {e}");
+                        let mut same = v.clone();
+                        same["entries"] = json!([]);
+                        same["reset"] = json!(false);
+                        same["note"] = Value::Null;
+                        from_tail = false;
+                        same
+                    }
+                };
             }
         }
         "capture" => {
@@ -1674,6 +1693,7 @@ fn transcript_line(entry: &Value) -> String {
         "user" => format!("user: {text}"),
         "assistant" => format!("worker: {text}"),
         "thinking" => format!("thinking: {text}"),
+        "compact" => format!("summary of earlier conversation: {text}"),
         "tool_use" => format!(
             "> {} {}",
             entry["tool"].as_str().unwrap_or("tool"),

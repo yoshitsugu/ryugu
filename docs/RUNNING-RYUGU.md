@@ -55,6 +55,8 @@ Claude Code keeps for the worker's session on the host where the worker
 runs: `$CLAUDE_CONFIG_DIR/projects/*/<session-id>.jsonl`, or under
 `~/.claude` without that variable, as set for the daemon on this machine and
 for the SSH login on a remote host. Remote transcripts are read over SSH.
+A local Rex worker runs in the Rex server's environment, so give the Rex
+server and the daemon the same `HOME` and `CLAUDE_CONFIG_DIR`.
 Print and interactive workers both have one; simulated, Codex and adopted
 workers do not. Claude Code deletes transcripts after 30 days by default
 (`cleanupPeriodDays`), and its transcript format can change between

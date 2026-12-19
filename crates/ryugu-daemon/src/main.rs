@@ -780,19 +780,19 @@ fn worker_transcript(
     } else if host_name == "local" {
         match transcript::find_local(&session) {
             Some(path) => transcript::load(request, window, |request, len| {
-                transcript::read_local(&path, request, len).map(Some)
+                transcript::read_local(&path, request, len)
             })
             .map_err(|e| ("internal", e))?,
             None => None,
         }
     } else {
-        let host = rex_host(daemon, &host_name)
-            .ok_or(("invalid_argument", format!("unknown host {host_name}")))?;
-        if host.ssh.is_none() {
+        let Some(host) = rex_host(daemon, &host_name).filter(|h| h.ssh.is_some()) else {
             context["available"] = json!(false);
-            context["note"] = json!("Remote host has no ssh target to read transcripts with.");
+            context["note"] = json!(format!(
+                "Host {host_name} is not configured with an ssh target to read transcripts with."
+            ));
             return Ok(context);
-        }
+        };
         transcript::load(request, window, |request, len| {
             let script = transcript::remote_script(&session, request, len);
             let out = run_ssh_bytes(host, &format!("sh -c {}", shell_quote(&script)), None)?;
@@ -2114,6 +2114,10 @@ fn handle_method(
                 .archive_finished(keep)
                 .map_err(store_err)
         }
+        // `after` is an earlier response's `end` and `before` its `start`;
+        // with neither, the end of the transcript is read. A response holds
+        // `entries` from `start` to `end`, `reset` when the file was replaced
+        // and `history` (tasks and requests) unless `history` is false.
         "worker_transcript" => {
             require(role, &[Role::Operator])?;
             let offset = |key: &str| match params.get(key) {

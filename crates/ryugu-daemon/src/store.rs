@@ -4127,6 +4127,90 @@ impl Store {
         }))
     }
 
+    /// What the conversation view needs besides the transcript itself:
+    /// where the worker runs and its Claude Code session, and with
+    /// `history` the Ryugu side of its history (tasks and the questions and
+    /// permissions they raised), oldest first as the conversation is read.
+    pub fn worker_transcript_context(&self, worker_id: &str, history: bool) -> StoreResult<Value> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT title, host, claude_session_id, adopted FROM workers WHERE id=?1",
+                [worker_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, bool>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((title, host, session_id, adopted)) = row else {
+            return rejected("not_found", "worker not found");
+        };
+        let mut context = json!({
+            "worker_id": worker_id,
+            "title": title,
+            "host": host,
+            "session_id": session_id,
+            "adopted": adopted,
+        });
+        if !history {
+            return Ok(context);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, t.title, t.brief, t.status, t.created_at, t.result_json,
+                    (SELECT MIN(a.started_at) FROM attempts a WHERE a.task_id=t.id)
+             FROM tasks t WHERE t.worker_id=?1 ORDER BY t.enqueue_seq",
+        )?;
+        let tasks = stmt
+            .query_map([worker_id], |r| {
+                let result: Option<String> = r.get(5)?;
+                let summary = result
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|v| v["summary"].as_str().map(str::to_owned));
+                Ok(json!({
+                    "task_id": r.get::<_, String>(0)?,
+                    "title": r.get::<_, String>(1)?,
+                    "brief": r.get::<_, String>(2)?,
+                    "status": r.get::<_, String>(3)?,
+                    "created_at": r.get::<_, i64>(4)?,
+                    "result_summary": summary,
+                    "started_at": r.get::<_, Option<i64>>(6)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut stmt = self.conn.prepare(
+            "SELECT i.request_id, i.task_id, i.kind, i.payload_json, i.status,
+                    i.created_at, i.answered_at
+             FROM inbox_items i JOIN tasks t ON t.id=i.task_id
+             WHERE t.worker_id=?1 ORDER BY i.created_at, i.rowid",
+        )?;
+        let requests = stmt
+            .query_map([worker_id], |r| {
+                let payload: String = r.get(3)?;
+                let summary = serde_json::from_str::<Value>(&payload)
+                    .ok()
+                    .and_then(|v| v["summary"].as_str().map(str::to_owned));
+                Ok(json!({
+                    "request_id": r.get::<_, String>(0)?,
+                    "task_id": r.get::<_, Option<String>>(1)?,
+                    "kind": r.get::<_, String>(2)?,
+                    "summary": summary,
+                    "status": r.get::<_, String>(4)?,
+                    "created_at": r.get::<_, i64>(5)?,
+                    "answered_at": r.get::<_, Option<i64>>(6)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        context["tasks"] = json!(tasks);
+        context["requests"] = json!(requests);
+        Ok(context)
+    }
+
     pub fn worker_context(&self, worker_id: &str) -> StoreResult<Value> {
         let row = self
             .conn
@@ -5347,6 +5431,60 @@ mod tests {
         enqueue(&mut s, "t");
         s.set_paused(true).unwrap();
         assert!(s.claim_next().unwrap().is_none());
+    }
+
+    #[test]
+    fn transcript_context_lists_only_this_workers_history_oldest_first() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.set_worker_limit(WorkerLimitSetting::Manual(WorkerLimit::new(4).unwrap()))
+            .unwrap();
+        let card = json!({"summary":"may I","decision_needed":"d","background":"b","impact":"i","recommendation":"r"});
+        let mut claims = vec![];
+        for title in ["mine", "other"] {
+            enqueue(&mut s, title);
+            let c = s.claim_next().unwrap().unwrap();
+            s.ask_human(
+                Some(&c.attempt_id),
+                Some(&c.capability),
+                "permission",
+                &card,
+                None,
+            )
+            .unwrap();
+            claims.push(c);
+        }
+        let (mine, other) = (&claims[0], &claims[1]);
+        s.ask_human(
+            Some(&mine.attempt_id),
+            Some(&mine.capability),
+            "question",
+            &card,
+            None,
+        )
+        .unwrap();
+        let v = s.worker_transcript_context(&mine.worker_id, true).unwrap();
+        assert_eq!(v["session_id"], mine.claude_session_id);
+        assert_eq!(v["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(v["tasks"][0]["task_id"], mine.task_id);
+        assert!(v["tasks"][0]["started_at"].is_number());
+        let kinds: Vec<&str> = v["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["permission", "question"]);
+        assert!(
+            v["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["task_id"] == mine.task_id && r["summary"] == "may I")
+        );
+        assert_ne!(mine.worker_id, other.worker_id);
+        let bare = s.worker_transcript_context(&mine.worker_id, false).unwrap();
+        assert!(bare["tasks"].is_null() && bare["requests"].is_null());
+        assert!(s.worker_transcript_context("worker_missing", true).is_err());
     }
 
     #[test]

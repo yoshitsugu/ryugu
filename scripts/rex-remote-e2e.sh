@@ -50,6 +50,12 @@ ls "$STATE/remote-state"/rex-attempt_*.env >/dev/null
 WORKER="$($CLI status | sed -n 's/^worker \(worker_[0-9a-f]*\).*/\1/p' | head -1)"
 $CLI sidecar --worker "$WORKER" --name tests --command "echo remote-sidecar" >/dev/null
 $CLI status | grep -q 'sidecar:tests'
+# the remote worker's Claude Code transcript is read over ssh
+SESSION="$(python3 -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT claude_session_id FROM workers WHERE id=?", (sys.argv[2],)).fetchone()[0])' "$STATE/ryugu.db" "$WORKER")"
+mkdir -p "$HOME/.claude/projects/-remote-work"
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"remote hello"}]}}' \
+  > "$HOME/.claude/projects/-remote-work/$SESSION.jsonl"
+$CLI transcript --worker "$WORKER" | grep -q '^worker: remote hello$'
 # remote repo_path: checked on the host against its allowed_roots
 git init -q "$STATE/remote-src/app"
 if $CLI enqueue --title "outside root" --brief "x" --host build --repo "$STATE/remote-work" >/dev/null 2>&1; then

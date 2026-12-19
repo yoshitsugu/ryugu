@@ -792,8 +792,12 @@ impl View {
         drop(d);
         self.update_footer(ui);
         // A result report may be on screen now; the operator can leave the
-        // tab before the next snapshot would notice.
-        super::mark_selected_seen(ui);
+        // tab before the next snapshot would notice. Only while the tab
+        // shows: `open` draws before it switches to the tab, and the page
+        // shown then is not this one.
+        if shown_worker(ui).is_some() {
+            super::mark_selected_seen(ui);
+        }
     }
 
     fn note(&self, text: &str) {

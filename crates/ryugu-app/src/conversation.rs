@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 const LOCAL_POLL: Duration = Duration::from_millis(900);
 // Each read of a remote transcript is an SSH round trip.
 const REMOTE_POLL: Duration = Duration::from_millis(2900);
-const TIMEOUT: Duration = Duration::from_secs(20);
+// Longer than the 30 s the daemon allows one SSH read, as in the CLI.
+const TIMEOUT: Duration = Duration::from_secs(40);
 // A long follow drops the oldest lines; scrolling back reads them again.
 const KEEP: usize = 2000;
 // Rows drawn at once; each redraw builds them all again.

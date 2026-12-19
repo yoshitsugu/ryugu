@@ -179,17 +179,22 @@ fn operator_connection() -> Result<Endpoint, String> {
 
 fn op(method: &str, params: &Value) -> Result<Value, String> {
     let endpoint = operator_connection()?;
-    let timeout = match method {
+    call_endpoint(&endpoint, "operator", method, params, op_timeout(method))
+        .map_err(|e| e.to_string())
+}
+
+/// How long the CLI waits for the daemon's answer to an operator method.
+fn op_timeout(method: &str) -> Duration {
+    match method {
         "worker_diff" | "list_rex_sessions" | "start_sidecar" => Duration::from_secs(20),
-        // A remote repo_path is resolved, and a remote transcript read, over
-        // SSH (up to 30s) before the daemon answers.
-        "enqueue" | "create_space" | "update_space" | "worker_transcript" => {
-            Duration::from_secs(40)
-        }
+        // A remote repo_path is resolved over SSH (up to 30s) before the
+        // daemon answers.
+        "enqueue" | "create_space" | "update_space" => Duration::from_secs(40),
+        // Up to two SSH reads of up to 30s each for a remote transcript.
+        "worker_transcript" => Duration::from_secs(70),
         "adopt_rex_session" => Duration::from_secs(60),
         _ => Duration::from_secs(10),
-    };
-    call_endpoint(&endpoint, "operator", method, params, timeout).map_err(|e| e.to_string())
+    }
 }
 
 fn worker(method: &str, mut params: Value) -> Result<Value, String> {
@@ -1977,6 +1982,13 @@ fn manager_prompt(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transcript_call_outlasts_two_ssh_reads() {
+        // The daemon gives each SSH read up to 30s, and a call makes at
+        // most two.
+        assert!(op_timeout("worker_transcript").as_secs() > 2 * 30);
+    }
 
     #[test]
     fn a_json_follow_prints_only_news() {

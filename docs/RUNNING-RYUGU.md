@@ -71,6 +71,10 @@ was replaced only when the new file is shorter than what was already read;
 the view then shows the new file's end. A replacement that has already grown past that
 point is read on from the same byte offset.
 
+With `--json`, the worker's history lists its newest 200 tasks and 500
+requests, with summaries cut at 1,000 characters; `tasks_omitted` and
+`requests_omitted` count any older ones left out.
+
 Tool output in a transcript can contain secrets. Only the operator reads it,
 and it is not sent to Chief.
 

@@ -50,6 +50,8 @@ class Harness:
         self.env.update(
             {
                 "HOME": str(self.home),
+                # The fake claude writes transcripts under HOME/.claude.
+                "CLAUDE_CONFIG_DIR": "",
                 "RYUGU_STATE_DIR": str(self.state),
                 "RYUGU_SOCKET": str(self.socket),
                 "FAKE_REX_STATE": str(self.state / "fake-rex"),

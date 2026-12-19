@@ -18,18 +18,22 @@ use std::path::{Path, PathBuf};
 
 /// Default window when the caller gives none.
 pub const DEFAULT_WINDOW: u64 = 512 * 1024;
-/// A window that holds no complete line grows up to this size, so one long
-/// tool result does not stop the view. `run_ssh` keeps 8 MiB of output.
+/// A window that holds no complete line is read again at this size, so one
+/// long tool result does not stop the view. It stays below the 8 MiB that
+/// `run_ssh` keeps and that a client accepts in one response.
 const MAX_WINDOW: u64 = 6 * 1024 * 1024;
+// Limits are in characters.
 const TEXT_LIMIT: usize = 20_000;
 const THINKING_LIMIT: usize = 4_000;
 const SUMMARY_LIMIT: usize = 200;
 const RESULT_HEAD_LINES: usize = 10;
 const RESULT_TAIL_LINES: usize = 30;
 const RESULT_LINE_LIMIT: usize = 400;
+const COMPACT_LIMIT: usize = 400;
+const SKIPPED: &str = "A transcript line is longer than 6 MiB and is not shown.";
 
 /// Which part of the file to read. Offsets are bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub enum Request {
     /// The end of the file: what a newly opened view shows first.
     Tail,
@@ -40,10 +44,9 @@ pub enum Request {
     Before(u64),
 }
 
-/// Bytes of the file from `start`, and the file's size when read.
+/// Bytes of the file from `start`.
 #[derive(Debug)]
 pub struct Chunk {
-    pub size: u64,
     pub start: u64,
     pub bytes: Vec<u8>,
 }
@@ -98,21 +101,16 @@ pub fn complete_lines(chunk: &Chunk, aligned: bool) -> (u64, u64, &[u8]) {
 /// The transcript file of a session on this machine, if Claude Code has
 /// written one.
 pub fn find_local(session_id: &str) -> Option<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
-        roots.push(PathBuf::from(dir));
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|d| !d.is_empty()) {
-        roots.push(Path::new(&home).join(".claude"));
-    }
+    let root = match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => Path::new(&std::env::var_os("HOME")?).join(".claude"),
+    };
     let name = format!("{session_id}.jsonl");
-    roots.iter().find_map(|root| {
-        std::fs::read_dir(root.join("projects"))
-            .ok()?
-            .flatten()
-            .map(|project| project.path().join(&name))
-            .find(|path| path.is_file())
-    })
+    std::fs::read_dir(root.join("projects"))
+        .ok()?
+        .flatten()
+        .map(|project| project.path().join(&name))
+        .find(|path| path.is_file())
 }
 
 pub fn read_local(path: &Path, request: Request, len: u64) -> Result<(Chunk, bool), String> {
@@ -128,12 +126,13 @@ pub fn read_local(path: &Path, request: Request, len: u64) -> Result<(Chunk, boo
     file.take(end - start)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("read transcript: {e}"))?;
-    Ok((Chunk { size, start, bytes }, reset))
+    Ok((Chunk { start, bytes }, reset))
 }
 
-/// A shell script that prints `<size> <start> <reset>` on its first line
-/// and then the window's bytes, or `MISSING` when the host has no
-/// transcript for the session. The session ID must pass
+/// A POSIX shell script that prints `<size> <start> <reset>` on its first
+/// line and then the window's bytes, or `MISSING` when the host has no
+/// transcript for the session. Run it with `sh -c`: a login shell such as
+/// zsh fails on a glob that matches nothing. The session ID must pass
 /// [`valid_session_id`]; it is the only value taken from outside.
 pub fn remote_script(session_id: &str, request: Request, len: u64) -> String {
     let (mode, n) = match request {
@@ -141,13 +140,16 @@ pub fn remote_script(session_id: &str, request: Request, len: u64) -> String {
         Request::After(n) => ("after", n),
         Request::Before(n) => ("before", n),
     };
+    // Shell arithmetic is signed 64-bit; any larger offset is past the end
+    // of every file anyway.
+    let n = n.min(u64::MAX >> 1);
     format!(
-        r#"f=; for c in "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"/projects/*/{session_id}.jsonl "$HOME"/.claude/projects/*/{session_id}.jsonl; do if [ -f "$c" ]; then f=$c; break; fi; done
+        r#"f=; for c in "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"/projects/*/{session_id}.jsonl; do if [ -f "$c" ]; then f=$c; break; fi; done
 if [ -z "$f" ]; then printf 'MISSING\n'; exit 0; fi
 size=$(wc -c < "$f" | tr -d ' '); mode={mode}; n={n}; len={len}; reset=0
 if [ "$mode" = after ] && [ "$n" -gt "$size" ]; then mode=tail; reset=1; fi
 case $mode in
-  after) start=$n; end=$((n + len)); [ "$end" -gt "$size" ] && end=$size ;;
+  after) start=$n; end=$((n + len)) ;;
   before) [ "$n" -gt "$size" ] && n=$size; end=$n; start=$((n > len ? n - len : 0)) ;;
   *) end=$size; start=$((size > len ? size - len : 0)) ;;
 esac
@@ -172,9 +174,11 @@ pub fn parse_remote(output: &[u8]) -> Result<Option<(Chunk, bool)>, String> {
     else {
         return Err(format!("unexpected transcript header {header:?}"));
     };
+    if start > size {
+        return Err(format!("unexpected transcript header {header:?}"));
+    }
     Ok(Some((
         Chunk {
-            size,
             start,
             bytes: output[newline + 1..].to_vec(),
         },
@@ -182,29 +186,50 @@ pub fn parse_remote(output: &[u8]) -> Result<Option<(Chunk, bool)>, String> {
     )))
 }
 
-/// Read a window, growing it while it holds no complete line, then parse
-/// the lines. `read` reads one window of the given length.
+/// Read a window, read it again at the largest size when it holds no
+/// complete line, then parse the lines. `read` reads one window of the given
+/// length. A line longer than the largest window is skipped: reading on goes
+/// past it, reading back stops at it and the next `Before` goes on from
+/// there.
 pub fn load(
-    request: Request,
+    mut request: Request,
     len: u64,
     mut read: impl FnMut(Request, u64) -> Result<Option<(Chunk, bool)>, String>,
 ) -> Result<Option<Value>, String> {
     let mut len = len.clamp(1024, MAX_WINDOW);
+    let mut mid_line = false;
+    let mut note = None;
     loop {
         let Some((chunk, reset)) = read(request, len)? else {
             return Ok(None);
         };
-        let aligned = matches!(request, Request::After(_)) && !reset;
+        let aligned = matches!(request, Request::After(_)) && !reset && !mid_line;
         let (start, end, lines) = complete_lines(&chunk, aligned);
         let full = chunk.bytes.len() as u64 >= len;
-        if lines.is_empty() && full && len < MAX_WINDOW {
-            len = (len * 4).min(MAX_WINDOW);
-            continue;
+        if lines.is_empty() && full {
+            if len < MAX_WINDOW {
+                len = MAX_WINDOW;
+                continue;
+            }
+            note = Some(SKIPPED);
+            match request {
+                Request::After(_) => {
+                    request = Request::After(chunk.start + len);
+                    mid_line = true;
+                    continue;
+                }
+                Request::Tail | Request::Before(_) => {
+                    return Ok(Some(json!({
+                        "start": chunk.start,
+                        "end": end.max(chunk.start),
+                        "reset": reset,
+                        "entries": [],
+                        "note": note,
+                    })));
+                }
+            }
         }
-        let note = (lines.is_empty() && full)
-            .then_some("A transcript line is larger than the read limit and is not shown.");
         return Ok(Some(json!({
-            "size": chunk.size,
             "start": start,
             "end": end,
             "reset": reset,
@@ -237,12 +262,24 @@ pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
         if entry["isMeta"] == true || entry["isSidechain"] == true {
             continue;
         }
-        let ts = entry["timestamp"].as_str().and_then(unix_time);
+        let ts = entry["timestamp"].as_str();
         let role = entry["type"].as_str().unwrap_or_default();
         if role != "user" && role != "assistant" {
             continue;
         }
         let content = &entry["message"]["content"];
+        // The summary that `/compact` leaves in place of the earlier
+        // conversation is written as a user message.
+        if entry["isCompactSummary"] == true {
+            let text = content
+                .as_str()
+                .map_or_else(|| result_text(content), str::to_owned);
+            out.push(json!({
+                "offset": here, "ts": ts, "kind": "compact",
+                "text": clip(text.trim(), COMPACT_LIMIT),
+            }));
+            continue;
+        }
         if let Some(text) = content.as_str() {
             push_text(&mut out, here, ts, role, text);
             continue;
@@ -288,21 +325,21 @@ pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
     out
 }
 
-fn push_text(out: &mut Vec<Value>, offset: u64, ts: Option<i64>, role: &str, text: &str) {
+fn push_text(out: &mut Vec<Value>, offset: u64, ts: Option<&str>, role: &str, text: &str) {
     let text = text.trim();
     if !text.is_empty() {
         out.push(json!({"offset": offset, "ts": ts, "kind": role, "text": clip(text, TEXT_LIMIT)}));
     }
 }
 
-/// One line saying what a tool call does: the command, the path or the
-/// query, whichever the input has first.
+/// One line saying what a tool call does: the first of these keys the input
+/// has, so a search shows its pattern before the directory it searched.
 fn tool_summary(input: &Value) -> String {
     let picked = [
         "command",
         "file_path",
-        "path",
         "pattern",
+        "path",
         "url",
         "query",
         "description",
@@ -317,6 +354,8 @@ fn tool_summary(input: &Value) -> String {
     )
 }
 
+/// The text of a tool result. Parts that are not text, such as an image,
+/// show as `[image]` so a result with only those does not look empty.
 fn result_text(content: &Value) -> String {
     if let Some(text) = content.as_str() {
         return text.to_owned();
@@ -325,7 +364,10 @@ fn result_text(content: &Value) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|part| part["text"].as_str())
+        .map(|part| match part["text"].as_str() {
+            Some(text) => text.to_owned(),
+            None => format!("[{}]", part["type"].as_str().unwrap_or("content")),
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -336,7 +378,9 @@ fn excerpt(text: &str) -> (String, usize, bool) {
     let total = lines.len();
     let short = |line: &&str| clip(line, RESULT_LINE_LIMIT);
     if total <= RESULT_HEAD_LINES + RESULT_TAIL_LINES {
-        let clipped = lines.iter().any(|l| l.len() > RESULT_LINE_LIMIT);
+        let clipped = lines
+            .iter()
+            .any(|l| l.chars().nth(RESULT_LINE_LIMIT).is_some());
         return (
             lines.iter().map(short).collect::<Vec<_>>().join("\n"),
             total,
@@ -352,39 +396,12 @@ fn excerpt(text: &str) -> (String, usize, bool) {
     (kept.join("\n"), total, true)
 }
 
+/// The first `limit` characters, with an ellipsis when something was cut.
 fn clip(text: &str, limit: usize) -> String {
-    if text.len() <= limit {
-        return text.to_owned();
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
     }
-    let mut end = limit;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
-}
-
-/// Seconds since the epoch for an RFC 3339 UTC time such as
-/// `2026-12-19T10:28:24.213Z`, the form Claude Code writes.
-pub fn unix_time(ts: &str) -> Option<i64> {
-    let b = ts.as_bytes();
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || !ts.ends_with('Z') {
-        return None;
-    }
-    let num = |r: std::ops::Range<usize>| ts.get(r)?.parse::<i64>().ok();
-    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
-    let (hh, mm, ss) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
-        return None;
-    }
-    // Days from civil, Howard Hinnant's algorithm.
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + hh * 3_600 + mm * 60 + ss)
 }
 
 #[cfg(test)]
@@ -415,6 +432,8 @@ mod tests {
                 "message":{"content":[{"type":"tool_result","tool_use_id":"t1",
                     "is_error":true,"content":[{"type":"text","text":"FAILED"}]}]}})),
             line(&json!({"type":"file-history-snapshot"})),
+            line(&json!({"type":"user","isCompactSummary":true,
+                "message":{"content":"Earlier work, summarized"}})),
             line(&json!({"type":"assistant","isSidechain":true,
                 "message":{"content":[{"type":"text","text":"subagent"}]}})),
             "not json\n".to_owned(),
@@ -433,15 +452,17 @@ mod tests {
                 "assistant",
                 "tool_use",
                 "tool_result",
+                "compact",
                 "raw"
             ]
         );
         assert_eq!(entries[0]["offset"], 100);
-        assert_eq!(entries[0]["ts"], unix_time("2026-12-19T10:00:00Z").unwrap());
+        assert_eq!(entries[0]["ts"], "2026-12-19T10:00:00.000Z");
         assert_eq!(entries[3]["summary"], "cargo test -p auth");
         assert_eq!(entries[4]["is_error"], true);
         assert_eq!(entries[4]["text"], "FAILED");
-        let last_offset = usize::try_from(entries[5]["offset"].as_u64().unwrap() - 100).unwrap();
+        assert_eq!(entries[5]["text"], "Earlier work, summarized");
+        let last_offset = usize::try_from(entries[6]["offset"].as_u64().unwrap() - 100).unwrap();
         assert_eq!(&text[last_offset..], "not json\n");
     }
 
@@ -464,6 +485,8 @@ mod tests {
         assert_eq!(window(Request::Tail, 1000, 300), (700, 1000, false));
         assert_eq!(window(Request::Tail, 100, 300), (0, 100, false));
         assert_eq!(window(Request::After(900), 1000, 300), (900, 1000, false));
+        // Polling with nothing appended is not a reset.
+        assert_eq!(window(Request::After(1000), 1000, 300), (1000, 1000, false));
         assert_eq!(window(Request::After(100), 1000, 300), (100, 400, false));
         // A file that shrank was replaced: read its end again.
         assert_eq!(window(Request::After(2000), 1000, 300), (700, 1000, true));
@@ -475,7 +498,6 @@ mod tests {
     #[test]
     fn only_complete_lines_are_returned() {
         let chunk = Chunk {
-            size: 100,
             start: 10,
             bytes: b"tial\nfull 1\nfull 2\nwriting".to_vec(),
         };
@@ -487,7 +509,6 @@ mod tests {
         assert_eq!(start, 10);
         assert!(bytes.starts_with(b"tial\n"));
         let none = Chunk {
-            size: 100,
             start: 10,
             bytes: b"no newline".to_vec(),
         };
@@ -505,7 +526,7 @@ mod tests {
             let (start, end, reset) = window(request, size, len);
             let at = |n: u64| usize::try_from(n).unwrap();
             let bytes = data[at(start)..at(end)].to_vec();
-            Ok(Some((Chunk { size, start, bytes }, reset)))
+            Ok(Some((Chunk { start, bytes }, reset)))
         }
     }
 
@@ -528,19 +549,85 @@ mod tests {
         .unwrap();
         assert_eq!(result["end"], data.len());
         assert_eq!(lens, [1024]);
+        // From a boundary the first line is kept whole.
+        let mut lens = Vec::new();
+        let result = load(
+            Request::After(long.len() as u64),
+            1024,
+            reader(data.as_bytes(), &mut lens),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(result["entries"][0]["kind"], "user");
         let mut lens = Vec::new();
         let result = load(Request::After(0), 1024, reader(data.as_bytes(), &mut lens))
             .unwrap()
             .unwrap();
-        assert_eq!(lens, [1024, 4096, 16384]);
+        assert_eq!(lens, [1024, MAX_WINDOW]);
         assert_eq!(result["entries"][0]["kind"], "raw");
         assert_eq!(result["entries"][1]["kind"], "user");
     }
 
     #[test]
+    fn a_line_longer_than_any_window_is_skipped_both_ways() {
+        let small = |text: &str| format!("{}\n", json!({"type":"user","message":{"content":text}}));
+        let huge = format!(
+            "{}\n",
+            "x".repeat(usize::try_from(MAX_WINDOW).unwrap() + 1_000_000)
+        );
+        let data = format!("{}{huge}{}", small("before"), small("after"));
+        let bytes = data.as_bytes();
+        let texts = |v: &Value| -> Vec<String> {
+            v["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["text"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let mut lens = Vec::new();
+        let first = load(Request::After(0), 1024, reader(bytes, &mut lens))
+            .unwrap()
+            .unwrap();
+        assert_eq!(texts(&first), ["before"]);
+        let next = load(
+            Request::After(first["end"].as_u64().unwrap()),
+            1024,
+            reader(bytes, &mut lens),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(texts(&next), ["after"]);
+        assert_eq!(next["end"], data.len());
+        assert_eq!(next["note"], SKIPPED);
+        let tail = load(Request::Tail, 1024, reader(bytes, &mut lens))
+            .unwrap()
+            .unwrap();
+        assert_eq!(texts(&tail), ["after"]);
+        let stuck = load(
+            Request::Before(tail["start"].as_u64().unwrap()),
+            1024,
+            reader(bytes, &mut lens),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(texts(&stuck), Vec::<String>::new());
+        assert_eq!(stuck["note"], SKIPPED);
+        let earlier = load(
+            Request::Before(stuck["start"].as_u64().unwrap()),
+            1024,
+            reader(bytes, &mut lens),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(texts(&earlier), ["before"]);
+    }
+
+    #[test]
     fn remote_output_parses_and_session_ids_are_checked() {
         let (chunk, reset) = parse_remote(b"120 20 1\n{}\n").unwrap().unwrap();
-        assert_eq!((chunk.size, chunk.start, reset), (120, 20, true));
+        assert_eq!((chunk.start, reset), (20, true));
+        assert!(parse_remote(b"10 20 0\n").is_err());
         assert_eq!(chunk.bytes, b"{}\n");
         assert!(parse_remote(b"MISSING\n").unwrap().is_none());
         assert!(parse_remote(b"oops\n").is_err());
@@ -548,7 +635,6 @@ mod tests {
         assert!(!valid_session_id("a b"));
         assert!(!valid_session_id("x;rm"));
         assert!(!valid_session_id(""));
-        assert!(remote_script("abc", Request::After(5), 10).contains("mode=after; n=5; len=10"));
     }
 
     #[test]
@@ -571,14 +657,19 @@ mod tests {
         for request in [
             Request::Tail,
             Request::After(11),
+            Request::After(28),
             Request::After(500),
+            Request::After(u64::MAX),
             Request::Before(23),
+            Request::Before(500),
+            Request::Before(0),
+            Request::Before(u64::MAX),
         ] {
             let (remote, remote_reset) = run(request).unwrap();
             let (local, local_reset) = read_local(&path, request, 12).unwrap();
             assert_eq!(
-                (remote.size, remote.start, remote.bytes, remote_reset),
-                (local.size, local.start, local.bytes, local_reset),
+                (remote.start, remote.bytes, remote_reset),
+                (local.start, local.bytes, local_reset),
                 "{request:?}"
             );
         }
@@ -593,13 +684,5 @@ mod tests {
                 .starts_with(b"MISSING")
         );
         std::fs::remove_dir_all(&home).unwrap();
-    }
-
-    #[test]
-    fn times_are_utc_seconds() {
-        assert_eq!(unix_time("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(unix_time("2026-12-19T10:28:24.213Z"), Some(1_797_676_104));
-        assert_eq!(unix_time("2026-12-19T10:28:24+09:00"), None);
-        assert_eq!(unix_time("garbage"), None);
     }
 }

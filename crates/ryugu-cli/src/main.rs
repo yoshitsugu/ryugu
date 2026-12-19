@@ -180,7 +180,9 @@ fn operator_connection() -> Result<Endpoint, String> {
 fn op(method: &str, params: &Value) -> Result<Value, String> {
     let endpoint = operator_connection()?;
     let timeout = match method {
-        "worker_diff" | "list_rex_sessions" | "start_sidecar" => Duration::from_secs(20),
+        "worker_diff" | "worker_transcript" | "list_rex_sessions" | "start_sidecar" => {
+            Duration::from_secs(20)
+        }
         // A remote repo_path is resolved over SSH (up to 30s) before the
         // daemon answers.
         "enqueue" | "create_space" | "update_space" => Duration::from_secs(40),
@@ -495,25 +497,42 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             let worker = need(opts, "worker")?;
             let json_out = opts.contains_key("json");
             let mut v = op("worker_transcript", &json!({"worker_id": worker}))?;
+            let mut first = true;
+            let mut said = String::new();
             loop {
+                let entries = v["entries"].as_array().cloned().unwrap_or_default();
                 if json_out {
-                    println!("{v}");
+                    if first || !entries.is_empty() || v["reset"] == true {
+                        println!("{v}");
+                    }
                 } else {
-                    if v["available"] != true {
-                        println!("(no Claude Code transcript for this worker)");
+                    // A follow prints a notice once, not on every poll.
+                    let notice = [
+                        (v["available"] != true)
+                            .then_some("(no Claude Code transcript for this worker)"),
+                        (first && v["start"].as_u64().is_some_and(|s| s > 0))
+                            .then_some("(earlier entries omitted)"),
+                        (v["reset"] == true).then_some("(transcript replaced; showing its end)"),
+                        v["note"].as_str(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|n| [n, "\n"])
+                    .collect::<String>();
+                    if notice != said {
+                        print!("{notice}");
+                        said = notice;
                     }
-                    if let Some(note) = v["note"].as_str() {
-                        println!("({note})");
-                    }
-                    for entry in v["entries"].as_array().into_iter().flatten() {
+                    for entry in &entries {
                         println!("{}", transcript_line(entry));
                     }
                 }
                 if !opts.contains_key("follow") {
                     return Ok(());
                 }
+                first = false;
                 std::thread::sleep(Duration::from_secs(1));
-                let mut params = json!({"worker_id": worker});
+                let mut params = json!({"worker_id": worker, "history": false});
                 if let Some(end) = v["end"].as_u64() {
                     params["after"] = json!(end);
                 }

@@ -53,7 +53,8 @@ Summaries cannot approve work or enqueue tasks.
 Ryugu reads a Claude Code worker's conversation from the transcript that
 Claude Code keeps for the worker's session on the host where the worker
 runs: `$CLAUDE_CONFIG_DIR/projects/*/<session-id>.jsonl`, or under
-`~/.claude` without that variable. Remote transcripts are read over SSH.
+`~/.claude` without that variable, as set for the daemon on this machine and
+for the SSH login on a remote host. Remote transcripts are read over SSH.
 Print and interactive workers both have one; simulated, Codex and adopted
 workers do not. Claude Code deletes transcripts after 30 days by default
 (`cleanupPeriodDays`), and its transcript format can change between

@@ -755,29 +755,31 @@ fn attempt_log_tail(
 }
 
 /// The worker's Claude Code conversation for the operator's view. The
-/// window is read where the worker runs; the Ryugu side of its history comes
-/// from the store. `available` is false when no transcript exists, as for
+/// window is read where the worker runs. `history` adds the Ryugu side of
+/// the worker's history from the store; a view polling for new lines leaves
+/// it out. `available` is false when no transcript can be read, as for
 /// simulated, Codex and adopted workers.
 fn worker_transcript(
     daemon: &Daemon,
     worker_id: &str,
     request: transcript::Request,
-    max_bytes: u64,
+    history: bool,
 ) -> Result<Value, (&'static str, String)> {
     let mut context = daemon
         .lock_store()
-        .worker_transcript_context(worker_id)
+        .worker_transcript_context(worker_id, history)
         .map_err(store_err)?;
     let session = context["session_id"]
         .as_str()
         .unwrap_or_default()
         .to_owned();
     let host_name = context["host"].as_str().unwrap_or("local").to_owned();
+    let window = transcript::DEFAULT_WINDOW;
     let loaded = if !transcript::valid_session_id(&session) {
         None
     } else if host_name == "local" {
         match transcript::find_local(&session) {
-            Some(path) => transcript::load(request, max_bytes, |request, len| {
+            Some(path) => transcript::load(request, window, |request, len| {
                 transcript::read_local(&path, request, len).map(Some)
             })
             .map_err(|e| ("internal", e))?,
@@ -786,12 +788,14 @@ fn worker_transcript(
     } else {
         let host = rex_host(daemon, &host_name)
             .ok_or(("invalid_argument", format!("unknown host {host_name}")))?;
-        transcript::load(request, max_bytes, |request, len| {
-            let out = run_ssh_bytes(
-                host,
-                &transcript::remote_script(&session, request, len),
-                None,
-            )?;
+        if host.ssh.is_none() {
+            context["available"] = json!(false);
+            context["note"] = json!("Remote host has no ssh target to read transcripts with.");
+            return Ok(context);
+        }
+        transcript::load(request, window, |request, len| {
+            let script = transcript::remote_script(&session, request, len);
+            let out = run_ssh_bytes(host, &format!("sh -c {}", shell_quote(&script)), None)?;
             transcript::parse_remote(&out)
         })
         .map_err(|e| ("internal", e))?
@@ -2112,8 +2116,14 @@ fn handle_method(
         }
         "worker_transcript" => {
             require(role, &[Role::Operator])?;
-            let offset = |key: &str| params.get(key).and_then(Value::as_u64);
-            let request = match (offset("after"), offset("before")) {
+            let offset = |key: &str| match params.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => v.as_u64().map(Some).ok_or((
+                    "invalid_argument",
+                    format!("params.{key} must be a non-negative integer"),
+                )),
+            };
+            let request = match (offset("after")?, offset("before")?) {
                 (Some(_), Some(_)) => {
                     return Err(("invalid_argument", "give after or before, not both".into()));
                 }
@@ -2121,8 +2131,8 @@ fn handle_method(
                 (None, Some(n)) => transcript::Request::Before(n),
                 (None, None) => transcript::Request::Tail,
             };
-            let max_bytes = offset("max_bytes").unwrap_or(transcript::DEFAULT_WINDOW);
-            worker_transcript(daemon, param_str(params, "worker_id")?, request, max_bytes)
+            let history = param_opt_bool(params, "history")?.unwrap_or(true);
+            worker_transcript(daemon, param_str(params, "worker_id")?, request, history)
         }
         "worker_diff" => {
             require(role, &[Role::Operator])?;

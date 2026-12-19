@@ -105,6 +105,9 @@ struct State {
     chat_restore: Option<spaces::ChatAt>,
     /// The space and message of a `mark_space_read` call in flight.
     read_inflight: Option<(String, i64)>,
+    /// The `worker_transcript` read in flight, which the conversation tab
+    /// sends one at a time, also across closing and reopening it.
+    transcript_read: conversation::Gate,
     /// The space whose default host the placement selector was set from.
     placement_space: Option<String>,
     /// What the rail was last drawn from.
@@ -3099,8 +3102,9 @@ fn withdraw_all_notices(ui: &Ui) {
     }
 }
 
-/// Records that the operator has seen the selected task's result: the
-/// window is focused and the detail pane shows that task.
+/// Records that the operator has seen the results on screen while the
+/// window is focused: the selected task's in the detail pane, or those
+/// whose reports the conversation draws.
 fn mark_selected_seen(ui: &Rc<Ui>) {
     if !ui.daily.tools_visible() {
         return;
@@ -3108,32 +3112,38 @@ fn mark_selected_seen(ui: &Rc<Ui>) {
     if !ui.window.is_active() || !can_mutate(ui) {
         return;
     }
-    // The detail pane is page 0; a terminal or diff tab hides it. The
-    // conversation shows the result once its report is drawn.
-    let shown = ui.notebook.current_page() == Some(0)
-        || ui
-            .state
-            .borrow()
-            .selected_task
-            .as_deref()
-            .is_some_and(|task| conversation::shows_result(ui, task));
-    if !shown {
-        return;
-    }
-    let key = {
-        let st = ui.state.borrow();
-        let Some(key) = attention::unseen_shown_task(
-            &st.snapshot,
-            st.selected_request.as_deref(),
-            st.selected_task.as_deref(),
-        ) else {
+    // The detail pane is page 0; a terminal or diff tab hides it.
+    let details = ui.notebook.current_page() == Some(0);
+    let reports = if details {
+        None
+    } else {
+        let Some(reports) = conversation::shown_reports(ui) else {
             return;
         };
-        if st.seen_inflight.contains(&key) {
-            return;
-        }
-        key
+        Some(reports)
     };
+    let keys: Vec<(String, i64)> = {
+        let st = ui.state.borrow();
+        let keys = match &reports {
+            None => attention::unseen_shown_task(
+                &st.snapshot,
+                st.selected_request.as_deref(),
+                st.selected_task.as_deref(),
+            )
+            .into_iter()
+            .collect(),
+            Some(reports) => attention::unseen_reports(&st.snapshot, reports),
+        };
+        keys.into_iter()
+            .filter(|key| !st.seen_inflight.contains(key))
+            .collect()
+    };
+    for key in keys {
+        mark_seen(ui, key);
+    }
+}
+
+fn mark_seen(ui: &Rc<Ui>, key: (String, i64)) {
     ui.state.borrow_mut().seen_inflight.insert(key.clone());
     let (task_id, revision) = key.clone();
     let ui2 = Rc::clone(ui);

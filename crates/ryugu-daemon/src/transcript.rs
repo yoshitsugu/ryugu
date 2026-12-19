@@ -46,7 +46,9 @@ pub enum Request {
     /// An offset past the end of the file means the file was replaced by a
     /// shorter one, and its end is read instead.
     After(u64),
-    /// What comes before this offset, an earlier read's `start`.
+    /// What comes before this offset, an earlier read's `start`. An offset
+    /// past the end of the file means the file was replaced, as for
+    /// `After`, so its end is read instead.
     Before(u64),
 }
 
@@ -67,8 +69,8 @@ pub fn valid_session_id(id: &str) -> bool {
 }
 
 /// The window `[start, end)` for a request on a file of `size` bytes, and
-/// whether an `After` offset past the end made it fall back to the tail
-/// (the file was replaced or truncated).
+/// whether an offset past the end made it fall back to the tail (the file
+/// was replaced or truncated).
 ///
 /// `After(n)` starts one byte before `n`, so whether `n` starts a line is
 /// seen in the data: [`complete_lines`] drops a newline there alone, and the
@@ -79,14 +81,11 @@ pub fn window(request: Request, size: u64, len: u64) -> (u64, u64, bool) {
             let start = n.saturating_sub(1);
             (start, size.min(start.saturating_add(len)), false)
         }
-        Request::Before(n) => {
-            let n = n.min(size);
-            (n.saturating_sub(len), n, false)
-        }
-        Request::Tail | Request::After(_) => (
+        Request::Before(n) if n <= size => (n.saturating_sub(len), n, false),
+        Request::Tail | Request::After(_) | Request::Before(_) => (
             size.saturating_sub(len),
             size,
-            matches!(request, Request::After(_)),
+            !matches!(request, Request::Tail),
         ),
     }
 }
@@ -171,10 +170,10 @@ pub fn remote_script(session_id: &str, request: Request, len: u64) -> String {
         r#"f=; for c in "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"/projects/*/{session_id}.jsonl; do if [ -f "$c" ]; then f=$c; break; fi; done
 if [ -z "$f" ]; then printf 'RYUGU-TRANSCRIPT MISSING\n'; exit 0; fi
 size=$(wc -c < "$f" | tr -d ' '); mode={mode}; n={n}; len={len}; reset=0
-if [ "$mode" = after ] && [ "$n" -gt "$size" ]; then mode=tail; reset=1; fi
+if [ "$mode" != tail ] && [ "$n" -gt "$size" ]; then mode=tail; reset=1; fi
 case $mode in
   after) start=$((n > 0 ? n - 1 : 0)); end=$((start + len < size ? start + len : size)) ;;
-  before) [ "$n" -gt "$size" ] && n=$size; end=$n; start=$((n > len ? n - len : 0)) ;;
+  before) end=$n; start=$((n > len ? n - len : 0)) ;;
   *) end=$size; start=$((size > len ? size - len : 0)) ;;
 esac
 printf 'RYUGU-TRANSCRIPT %s %s %s\n' "$size" "$start" "$reset"
@@ -611,8 +610,12 @@ mod tests {
         assert_eq!(window(Request::After(2000), 1000, 300), (700, 1000, true));
         assert_eq!(window(Request::After(1001), 1000, 300), (700, 1000, true));
         assert_eq!(window(Request::Before(500), 1000, 300), (200, 500, false));
-        assert_eq!(window(Request::Before(5000), 1000, 300), (700, 1000, false));
+        assert_eq!(window(Request::Before(1000), 1000, 300), (700, 1000, false));
         assert_eq!(window(Request::Before(0), 1000, 300), (0, 0, false));
+        // Reading back from past the end: the file was replaced, so its
+        // end is read again rather than joined to what was read before.
+        assert_eq!(window(Request::Before(5000), 1000, 300), (700, 1000, true));
+        assert_eq!(window(Request::Before(1001), 1000, 300), (700, 1000, true));
     }
 
     #[test]
@@ -810,6 +813,34 @@ mod tests {
             (v["start"].as_u64(), v["end"].as_u64()),
             (Some(0), Some(100))
         );
+    }
+
+    #[test]
+    fn reading_back_from_past_the_end_of_a_replaced_file_is_a_reset() {
+        let small = |text: &str| format!("{}\n", json!({"type":"user","message":{"content":text}}));
+        let data = format!("{}{}", small("new one"), small("new two"));
+        let mut lens = Vec::new();
+        // `before` is the start of a window of the longer file it replaced.
+        let past = data.len() as u64 + 500;
+        let v = load(
+            Request::Before(past),
+            1024,
+            reader(data.as_bytes(), &mut lens),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(v["reset"], true);
+        // A read back that still fits the file is not.
+        let start = small("new one").len() as u64;
+        let v = load(
+            Request::Before(start),
+            1024,
+            reader(data.as_bytes(), &mut lens),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(v["reset"], false);
+        assert_eq!(v["entries"][0]["text"], "new one");
     }
 
     #[test]
@@ -1011,6 +1042,8 @@ mod tests {
             Request::After(500),
             Request::After(u64::MAX),
             Request::Before(23),
+            Request::Before(28),
+            Request::Before(29),
             Request::Before(500),
             Request::Before(0),
             Request::Before(u64::MAX),

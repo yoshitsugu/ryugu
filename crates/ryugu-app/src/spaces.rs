@@ -241,6 +241,8 @@ pub fn fall_back_to_default(ui: &Rc<Ui>) {
         st.manager_operation_id = None;
     }
     clear_space_view(ui);
+    // The conversation is of a worker in the space that is gone.
+    super::conversation::close(ui);
     update_detail(ui);
     set_status(
         ui,

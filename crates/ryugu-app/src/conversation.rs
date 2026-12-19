@@ -5,6 +5,7 @@
 use super::{Ui, Value, attention, call_async, daily, language, mark_request_error, spaces};
 use gtk4::glib;
 use gtk4::prelude::*;
+use ryugu_client::ClientError;
 use serde_json::json;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -53,15 +54,28 @@ pub(super) struct View {
     hidden: Cell<usize>,
     drawn: Cell<usize>,
     want_earlier: Cell<bool>,
-    earlier_inflight: Cell<bool>,
+    earlier_inflight: Cell<Gate>,
+}
+
+/// A read under way, by the connection it went out on. A reconnect drops
+/// its reply, which would have released the gate, so the gate then no
+/// longer holds the next read back.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct Gate(Option<u64>);
+
+impl Gate {
+    fn sent_on(connection: u64) -> Self {
+        Self(Some(connection))
+    }
+
+    fn busy(self, connection: u64) -> bool {
+        self.0 == Some(connection)
+    }
 }
 
 #[derive(Default)]
 struct Data {
     loaded: bool,
-    inflight: bool,
-    // The connection a request went out on; a reconnect drops its reply.
-    sent_on: u64,
     // A failure that asking again will not fix, such as a daemon without
     // the method; polling waits for the tab to be opened again.
     stopped: bool,
@@ -142,7 +156,6 @@ impl Data {
         match read {
             Read::Before if reset => {
                 // The file was replaced while scrolling back: read it anew.
-                // (The daemon does not flag this on a read back yet.)
                 let (title, host) = (
                     std::mem::take(&mut self.title),
                     std::mem::take(&mut self.host),
@@ -210,22 +223,14 @@ pub(super) fn open(ui: &Rc<Ui>, worker_id: &str) {
     if *view.worker.borrow() != worker_id {
         view.generation.set(view.generation.get() + 1);
         worker_id.clone_into(&mut view.worker.borrow_mut());
-        {
-            // A read for the previous worker may still be under way. Its
-            // reply is dropped, but the next read waits for it, so quick
-            // clicks through workers do not pile up reads on the daemon.
-            let mut data = view.data.borrow_mut();
-            *data = Data {
-                inflight: data.inflight,
-                sent_on: data.sent_on,
-                ..Data::default()
-            };
-        }
+        // A read for the previous worker may still be under way. Its reply
+        // is dropped, but the next read waits for it (see `request`).
+        *view.data.borrow_mut() = Data::default();
         view.flipped.borrow_mut().clear();
         view.position.set(spaces::ChatAt::Bottom);
         view.anchor.set(None);
         view.want_earlier.set(false);
-        view.earlier_inflight.set(false);
+        view.earlier_inflight.set(Gate::default());
         view.shown.set(PAGE);
         view.drawn.set(0);
         let title = worker_title(ui, worker_id);
@@ -259,14 +264,12 @@ fn shown_worker(ui: &Ui) -> Option<String> {
         .then(|| view.worker.borrow().clone())
 }
 
-/// Whether the tab is showing the result report of `task_id`.
-pub(super) fn shows_result(ui: &Ui, task_id: &str) -> bool {
-    shown_worker(ui).is_some()
-        && ui
-            .conversation
-            .borrow()
-            .as_ref()
-            .is_some_and(|view| view.reported.borrow().contains(task_id))
+/// The tasks whose result report the tab draws, while it is showing.
+pub(super) fn shown_reports(ui: &Ui) -> Option<Vec<String>> {
+    shown_worker(ui)?;
+    let view = ui.conversation.borrow().clone()?;
+    let reported = view.reported.borrow();
+    Some(reported.iter().cloned().collect())
 }
 
 /// Reads what is new while the tab is showing: every second for a local
@@ -301,7 +304,7 @@ pub(super) fn poll(ui: &Rc<Ui>) {
         facts.remote
     };
     let interval = if remote { REMOTE_POLL } else { LOCAL_POLL };
-    if (data.inflight && data.sent_on == connection)
+    if ui.state.borrow().transcript_read.busy(connection)
         || data.last_poll.is_some_and(|at| at.elapsed() < interval)
     {
         return;
@@ -327,17 +330,18 @@ pub(super) fn poll(ui: &Rc<Ui>) {
     );
 }
 
+/// Sends one read. Only one is under way at a time, for whichever view or
+/// worker: the gate is the app's, not the view's, so closing the tab or
+/// moving it to another worker does not let reads pile up on the daemon
+/// and in the client's few workers. Its reply releases the gate even when
+/// it is dropped.
 fn request(ui: &Rc<Ui>, view: &Rc<View>, params: Value, read: Read, history: Option<String>) {
-    {
-        let mut data = view.data.borrow_mut();
-        data.inflight = true;
-        data.sent_on = *ui.generation.borrow();
-    }
+    ui.state.borrow_mut().transcript_read = Gate::sent_on(*ui.generation.borrow());
     let generation = view.generation.get();
     let view2 = Rc::clone(view);
     let ui2 = Rc::clone(ui);
     call_async(ui, "worker_transcript", params, TIMEOUT, move |result| {
-        view2.data.borrow_mut().inflight = false;
+        ui2.state.borrow_mut().transcript_read = Gate::default();
         let open = ui2
             .conversation
             .borrow()
@@ -347,7 +351,7 @@ fn request(ui: &Rc<Ui>, view: &Rc<View>, params: Value, read: Read, history: Opt
             return;
         }
         if read == Read::Before {
-            view2.earlier_inflight.set(false);
+            view2.earlier_inflight.set(Gate::default());
         }
         match result {
             Ok(value) => {
@@ -388,9 +392,8 @@ fn request(ui: &Rc<Ui>, view: &Rc<View>, params: Value, read: Read, history: Opt
                 let loaded = {
                     let mut data = view2.data.borrow_mut();
                     data.error = Some(error.to_string());
-                    // Asking again cannot help a daemon without the method
-                    // or a worker that is gone.
-                    data.stopped = !error.is_transport() && !data.loaded;
+                    // Once loaded, a failure only waits for the next poll.
+                    data.stopped = !data.loaded && permanent(&error);
                     data.loaded
                 };
                 if loaded {
@@ -401,6 +404,14 @@ fn request(ui: &Rc<Ui>, view: &Rc<View>, params: Value, read: Read, history: Opt
             }
         }
     });
+}
+
+/// Whether asking again cannot help: a daemon without the method, a worker
+/// that is gone, a role that may not read. A failed read of the file, as
+/// over SSH to a host that is briefly out of reach, comes back `internal`
+/// and is asked again at the next poll.
+fn permanent(error: &ClientError) -> bool {
+    !error.is_transport() && error.code() != Some("internal")
 }
 
 /// Runs `f` once the widget's next frame is laid out.
@@ -562,7 +573,7 @@ impl View {
             hidden: Cell::new(0),
             drawn: Cell::new(0),
             want_earlier: Cell::new(false),
-            earlier_inflight: Cell::new(false),
+            earlier_inflight: Cell::default(),
         });
         view.connect(ui, &close);
         view
@@ -637,7 +648,8 @@ impl View {
     }
 
     fn earlier(self: &Rc<Self>, ui: &Rc<Ui>) {
-        if self.earlier_inflight.get() {
+        let connection = *ui.generation.borrow();
+        if self.earlier_inflight.get().busy(connection) {
             return;
         }
         if self.hidden.get() > 0 {
@@ -651,8 +663,8 @@ impl View {
         if data.start == 0 {
             return;
         }
-        if data.inflight && data.sent_on == *ui.generation.borrow() {
-            // Asked once the read under way comes back.
+        if ui.state.borrow().transcript_read.busy(connection) {
+            // Asked once a read of this view comes back.
             self.want_earlier.set(true);
             return;
         }
@@ -662,7 +674,7 @@ impl View {
             "history": false,
         });
         drop(data);
-        self.earlier_inflight.set(true);
+        self.earlier_inflight.set(Gate::sent_on(connection));
         request(ui, self, params, Read::Before, None);
     }
 
@@ -779,6 +791,9 @@ impl View {
         }
         drop(d);
         self.update_footer(ui);
+        // A result report may be on screen now; the operator can leave the
+        // tab before the next snapshot would notice.
+        super::mark_selected_seen(ui);
     }
 
     fn note(&self, text: &str) {
@@ -987,14 +1002,33 @@ impl View {
             let weak = Rc::downgrade(ui);
             let id = id.to_owned();
             go.connect_clicked(move |_| {
-                if let Some(ui) = weak.upgrade() {
+                let Some(ui) = weak.upgrade() else { return };
+                // Today shows only this space's open requests; the worker
+                // may have moved to another space since this was drawn.
+                if on_today(&ui.state.borrow().snapshot, &id) {
                     daily::answer_on_today(&ui, &id);
+                } else {
+                    super::set_status(
+                        &ui,
+                        tr!(
+                            "この確認はこのスペースの「今日」にありません。回答済みか、ワーカーが別のスペースに移りました",
+                            "This request is not on this space's Today: it was answered, or its worker moved to another space"
+                        ),
+                    );
                 }
             });
             block.append(&go);
         }
         self.list.append(&block);
     }
+}
+
+/// Whether Today can show `request_id`: the snapshot's inbox holds the open
+/// requests of the space shown.
+fn on_today(snap: &Value, request_id: &str) -> bool {
+    snap["inbox"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|i| i["request_id"] == request_id))
 }
 
 /// Transcript text can hold NUL, which GTK's C strings cannot.
@@ -1492,5 +1526,39 @@ mod tests {
         // A read of the tail starts the notes over.
         assert!(d.absorb(&reply(&[(0, "a")], 0, 9, false), Read::Tail, None, true, 4));
         assert_eq!(d.note, None);
+    }
+
+    #[test]
+    fn a_read_holds_the_next_back_only_on_its_own_connection() {
+        let gate = Gate::sent_on(3);
+        assert!(gate.busy(3));
+        // A reconnect dropped the reply that would have released it.
+        assert!(!gate.busy(4));
+        assert!(!Gate::default().busy(3));
+    }
+
+    #[test]
+    fn only_failures_asking_again_cannot_fix_stop_the_first_read() {
+        let daemon = |code: &str| ClientError::Daemon {
+            code: code.to_owned(),
+            message: String::new(),
+        };
+        // A transcript read over SSH that failed, or a database error.
+        assert!(!permanent(&daemon("internal")));
+        assert!(!permanent(&ClientError::Timeout));
+        assert!(!permanent(&ClientError::Disconnected));
+        // A daemon without the method, a worker that is gone.
+        assert!(permanent(&daemon("invalid_argument")));
+        assert!(permanent(&daemon("not_found")));
+        assert!(permanent(&daemon("unauthorized")));
+    }
+
+    #[test]
+    fn today_answers_only_the_requests_of_the_space_shown() {
+        let snap = json!({"inbox":[{"request_id":"r","task_id":"t","status":"open"}]});
+        assert!(on_today(&snap, "r"));
+        // Moved to another space with its worker, or answered.
+        assert!(!on_today(&snap, "q"));
+        assert!(!on_today(&json!({}), "r"));
     }
 }

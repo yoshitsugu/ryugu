@@ -2118,8 +2118,9 @@ fn handle_method(
         // with neither, the end of the transcript is read. A response holds
         // `entries` from `start` to `end`, `reset` when the file was replaced
         // and `history` (tasks and requests) unless `history` is false.
-        // A replaced file is noticed only when it is shorter than `after`;
-        // one that has already grown past it is read on from that offset.
+        // A replaced file is noticed only when it is shorter than `after` or
+        // `before`, and then its end is read; one that has already grown
+        // past it is read on (or back) from that offset.
         "worker_transcript" => {
             require(role, &[Role::Operator])?;
             let offset = |key: &str| match params.get(key) {

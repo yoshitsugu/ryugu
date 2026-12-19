@@ -33,7 +33,7 @@ const COMPACT_LIMIT: usize = 400;
 const SKIPPED: &str = "A transcript line is longer than 6 MiB and is not shown.";
 const TOO_LARGE: &str = "A transcript line is too large to show; it was skipped.";
 /// Entries in one response stay under this, below the 8 MiB a client takes.
-const RESPONSE_BUDGET: usize = 4 * 1024 * 1024;
+pub(crate) const RESPONSE_BUDGET: usize = 4 * 1024 * 1024;
 const MARKER: &[u8] = b"RYUGU-TRANSCRIPT ";
 
 /// Which part of the file to read. Offsets are bytes.

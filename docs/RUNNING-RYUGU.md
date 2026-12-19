@@ -72,8 +72,8 @@ the view then shows the new file's end. A replacement that has already grown pas
 point is read on from the same byte offset.
 
 With `--json`, the worker's history lists its newest 200 tasks and 500
-requests, with summaries cut at 1,000 characters; `tasks_omitted` and
-`requests_omitted` count any older ones left out.
+requests, with summaries cut at 1,000 characters and at most 3 MiB of JSON in
+all; `tasks_omitted` and `requests_omitted` count any older ones left out.
 
 Tool output in a transcript can contain secrets. Only the operator reads it,
 and it is not sent to Chief.

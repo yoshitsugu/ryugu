@@ -1286,6 +1286,14 @@ fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
     }
 }
 
+/// Shows a request on Today, where it is answered.
+pub(super) fn open_request(ui: &Rc<Ui>, id: &str) {
+    ui.daily.overview();
+    ui.daily.page.set(0);
+    ui.daily.selected().replace(id.to_owned());
+    refresh(ui);
+}
+
 pub(super) fn ask_worker(ui: &Rc<Ui>, id: &str) {
     let state = ui.state.borrow();
     let Some(task) = items(&state.snapshot["tasks"])
@@ -1506,6 +1514,15 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
                 super::add_terminal_tab(ui, &id, &name);
             });
         }
+        if let Some(worker) = row["worker_id"].as_str().map(str::to_owned) {
+            button(
+                ui,
+                p,
+                tr!("ワーカーの会話を開く", "Open conversation"),
+                false,
+                move |ui| super::conversation::open(ui, &worker),
+            );
+        }
         if row["decision_id"].is_string() {
             let brief =
                 card::expandable(p, tr!("依頼全文と決定事項", "Full request and decisions"));
@@ -1588,6 +1605,15 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
                     ui.daily.show_tools();
                     super::add_diff_tab(ui, &id, &name);
                 },
+            );
+        }
+        if let Some(worker) = row["worker_id"].as_str().map(str::to_owned) {
+            button(
+                ui,
+                p,
+                tr!("ワーカーの会話を開く", "Open conversation"),
+                false,
+                move |ui| super::conversation::open(ui, &worker),
             );
         }
         if row["outcome"] == "changes" {

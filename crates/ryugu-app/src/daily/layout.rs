@@ -101,14 +101,15 @@ pub(super) fn navigation(ui: &Rc<Ui>, s: &Value, page: usize, counts: [usize; 4]
             continue;
         };
         let id = id.to_owned();
-        let name = field(task, "title").to_owned();
+        let worker = field(w, "worker_id").to_owned();
         let b = button(ui, nav, "", false, move |ui| {
             ui.daily.overview();
             ui.daily.page.set(1);
             ui.daily.selected().replace(id.clone());
             refresh(ui);
             super::select_task(ui, &id);
-            super::super::add_terminal_tab(ui, &id, &name);
+            // The log and terminal stay a tab away.
+            super::super::conversation::open(ui, &worker);
         });
         let row = Panel::new(Horizontal, 6);
         mark(&row, Provider::worker(w, s), "utilities-terminal-symbolic");

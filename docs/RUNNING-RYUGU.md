@@ -48,6 +48,36 @@ best-effort step skips inputs over 16 KiB and may be dropped on restart or
 overload. The original report remains available even if summarization fails.
 Summaries cannot approve work or enqueue tasks.
 
+## Worker conversations
+
+Ryugu reads a Claude Code worker's conversation from the transcript that
+Claude Code keeps for the worker's session on the host where the worker
+runs: `$CLAUDE_CONFIG_DIR/projects/*/<session-id>.jsonl`, or under
+`~/.claude` without that variable, as set for the daemon on this machine and
+for the SSH login on a remote host. Remote transcripts are read over SSH.
+A local Rex worker runs in the Rex server's environment, so give the Rex
+server and the daemon the same `HOME` and `CLAUDE_CONFIG_DIR`.
+Print and interactive workers both have one; simulated, Codex and adopted
+workers do not. Claude Code deletes transcripts after 30 days by default
+(`cleanupPeriodDays`), and its transcript format can change between
+releases, so entries Ryugu does not recognize are skipped.
+
+```bash
+ryugu-cli transcript --worker WORKER_ID [--follow] [--json]
+```
+
+A view that follows a transcript, such as `--follow`, notices that the file
+was replaced only when the new file is shorter than what was already read;
+the view then shows the new file's end. A replacement that has already grown past that
+point is read on from the same byte offset.
+
+With `--json`, the worker's history lists its newest 200 tasks and 500
+requests, with summaries cut at 1,000 characters and at most 3 MiB of JSON in
+all; `tasks_omitted` and `requests_omitted` count any older ones left out.
+
+Tool output in a transcript can contain secrets. Only the operator reads it,
+and it is not sent to Chief.
+
 ## Interactive terminals
 
 To make every Claude Code worker interactive, set `"backend": "rex"` and

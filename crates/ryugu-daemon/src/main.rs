@@ -12,6 +12,7 @@ mod digest;
 mod pr_review;
 mod rex_events;
 mod store;
+mod transcript;
 mod workflow;
 
 use rex_adapter::{BlockSpec, ProcessBackend, RexBackend, SpawnSpec, WorkerBackend};
@@ -521,6 +522,11 @@ fn run_command_timeout(
 
 /// Run a POSIX shell script on a configured remote host over SSH.
 fn run_ssh(host: &RexHost, script: &str, stdin: Option<&str>) -> Result<String, String> {
+    run_ssh_bytes(host, script, stdin).map(|out| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// `run_ssh` without the UTF-8 conversion, for output read by byte offset.
+fn run_ssh_bytes(host: &RexHost, script: &str, stdin: Option<&str>) -> Result<Vec<u8>, String> {
     let ssh = host
         .ssh
         .as_deref()
@@ -542,7 +548,7 @@ fn run_ssh(host: &RexHost, script: &str, stdin: Option<&str>) -> Result<String, 
     )
     .map_err(|e| format!("ssh {}: {e}", host.name))?;
     if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(out.stdout)
     } else {
         Err(format!(
             "ssh {} failed: {}",
@@ -746,6 +752,61 @@ fn attempt_log_tail(
         "log": log,
         "note": note,
     }))
+}
+
+/// The worker's Claude Code conversation for the operator's view. The
+/// window is read where the worker runs. `history` adds the Ryugu side of
+/// the worker's history from the store; a view polling for new lines leaves
+/// it out. `available` is false when no transcript can be read, as for
+/// simulated, Codex and adopted workers.
+fn worker_transcript(
+    daemon: &Daemon,
+    worker_id: &str,
+    request: transcript::Request,
+    history: bool,
+) -> Result<Value, (&'static str, String)> {
+    let mut context = daemon
+        .lock_store()
+        .worker_transcript_context(worker_id, history)
+        .map_err(store_err)?;
+    let session = context["session_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let host_name = context["host"].as_str().unwrap_or("local").to_owned();
+    let window = transcript::DEFAULT_WINDOW;
+    let loaded = if !transcript::valid_session_id(&session) {
+        None
+    } else if host_name == "local" {
+        match transcript::find_local(&session) {
+            Some(path) => transcript::load(request, window, |request, len| {
+                transcript::read_local(&path, request, len)
+            })
+            .map_err(|e| ("internal", e))?,
+            None => None,
+        }
+    } else {
+        let Some(host) = rex_host(daemon, &host_name).filter(|h| h.ssh.is_some()) else {
+            context["available"] = json!(false);
+            context["note"] = json!(format!(
+                "Host {host_name} is not configured with an ssh target to read transcripts with."
+            ));
+            return Ok(context);
+        };
+        transcript::load(request, window, |request, len| {
+            let script = transcript::remote_script(&session, request, len);
+            let out = run_ssh_bytes(host, &format!("sh -c {}", shell_quote(&script)), None)?;
+            transcript::parse_remote(&out, request, len)
+        })
+        .map_err(|e| ("internal", e))?
+    };
+    context["available"] = json!(loaded.is_some());
+    if let Some(Value::Object(window)) = loaded {
+        for (key, value) in window {
+            context[key] = value;
+        }
+    }
+    Ok(context)
 }
 
 fn handoff_info(daemon: &Daemon, worker_id: &str) -> Result<Value, (&'static str, String)> {
@@ -2052,6 +2113,32 @@ fn handle_method(
                 .lock_store()
                 .archive_finished(keep)
                 .map_err(store_err)
+        }
+        // `after` is an earlier response's `end` and `before` its `start`;
+        // with neither, the end of the transcript is read. A response holds
+        // `entries` from `start` to `end`, `reset` when the file was replaced
+        // and `history` (tasks and requests) unless `history` is false.
+        // A replaced file is noticed only when it is shorter than `after`;
+        // one that has already grown past it is read on from that offset.
+        "worker_transcript" => {
+            require(role, &[Role::Operator])?;
+            let offset = |key: &str| match params.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => v.as_u64().map(Some).ok_or((
+                    "invalid_argument",
+                    format!("params.{key} must be a non-negative integer"),
+                )),
+            };
+            let request = match (offset("after")?, offset("before")?) {
+                (Some(_), Some(_)) => {
+                    return Err(("invalid_argument", "give after or before, not both".into()));
+                }
+                (Some(n), None) => transcript::Request::After(n),
+                (None, Some(n)) => transcript::Request::Before(n),
+                (None, None) => transcript::Request::Tail,
+            };
+            let history = param_opt_bool(params, "history")?.unwrap_or(true);
+            worker_transcript(daemon, param_str(params, "worker_id")?, request, history)
         }
         "worker_diff" => {
             require(role, &[Role::Operator])?;

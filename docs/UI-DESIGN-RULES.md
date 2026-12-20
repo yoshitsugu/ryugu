@@ -89,6 +89,12 @@ Keep text, accents, and diff colors in the shared palette in
   for what waits on the operator (a 2px left bar on the row and
   the waiting time) and blue for an unseen result. Selection
   wins over the amber bar. A seen result is dimmed, except while selected.
+- In a worker's conversation, an open permission request of the space
+  shown is the one framed block (1px amber, 4px radius). It shows the
+  action, background, impact and proposal, then Today's note and Deny and
+  Allow once as Today's buttons, left-aligned, and is answered in place.
+  Only the background is muted. Allow once, usually the riskier answer, is
+  drawn in the danger red as a caution; Deny stays plain.
 
 ## Clipping
 

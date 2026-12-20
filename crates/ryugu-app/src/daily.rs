@@ -559,16 +559,24 @@ fn action_in(
     })
 }
 
-fn submit(ui: &Rc<Ui>, method: &str, params: Value) {
-    submit_then(ui, method, params, |_| {});
+fn submit(ui: &Rc<Ui>, method: &str, params: Value) -> bool {
+    submit_then(ui, method, params, |_| {})
 }
+
 /// Rebuilds the list and detail from the current snapshot after a
 /// change that the snapshot itself does not show, such as edit mode.
 fn redraw(ui: &Rc<Ui>) {
     ui.daily.relabel();
     refresh(ui);
 }
-fn submit_then(ui: &Rc<Ui>, method: &str, params: Value, saved: impl FnOnce(&Rc<Ui>) + 'static) {
+
+/// `submit`, then `done` with whether the daemon took it, once it answers.
+fn submit_then(
+    ui: &Rc<Ui>,
+    method: &str,
+    params: Value,
+    done: impl FnOnce(bool) + 'static,
+) -> bool {
     if !super::can_mutate(ui) {
         set_status(
             ui,
@@ -578,26 +586,34 @@ fn submit_then(ui: &Rc<Ui>, method: &str, params: Value, saved: impl FnOnce(&Rc<
             ),
         );
         force_refresh(ui);
-        return;
+        return false;
     }
     if ui.daily.pending.replace(true) {
-        return;
+        // Today's detail is off meanwhile; another view may still ask.
+        set_status(
+            ui,
+            tr!(
+                "前の操作の保存を待っています。",
+                "Waiting for the previous change to be saved."
+            ),
+        );
+        return false;
     }
     ui.daily.manager.grab_focus();
     ui.daily.detail.set_sensitive(false);
     let space = ui.state.borrow().space.clone();
     let target = Rc::clone(ui);
     call_async(ui, method, params, MUTATION_TIMEOUT, move |result| {
+        // The view that sent it hears either way; Today's flag and detail
+        // were reset by the switch and may belong to a newer change now.
+        done(result.is_ok());
         if target.state.borrow().space != space {
             return;
         }
         target.daily.pending.set(false);
         target.daily.detail.set_sensitive(true);
         match result {
-            Ok(_) => {
-                saved(&target);
-                set_status(&target, tr!("保存しました", "Saved"));
-            }
+            Ok(_) => set_status(&target, tr!("保存しました", "Saved")),
             Err(e) => {
                 mark_request_error(&target, &e);
                 set_status(
@@ -611,6 +627,7 @@ fn submit_then(ui: &Rc<Ui>, method: &str, params: Value, saved: impl FnOnce(&Rc<
         }
         force_refresh(&target);
     });
+    true
 }
 fn receipt(a: &Value) -> String {
     if let Some(n) = a["queued"].as_u64() {
@@ -1365,6 +1382,17 @@ fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
         let detail = format!("{}　{}", receipt(a), field(a, "title"));
         link(&history, &stamp, &title, &detail, 0, field(a, "request_id"));
     }
+}
+
+/// Sends an answer to an open request of the space shown, with Today's
+/// checks; whether it went out. `done` hears whether the daemon took it.
+pub(super) fn answer_inbox(
+    ui: &Rc<Ui>,
+    mut args: Value,
+    done: impl FnOnce(bool) + 'static,
+) -> bool {
+    args["space"] = ui.state.borrow().snapshot["space"]["space_id"].clone();
+    submit_then(ui, "answer_inbox", args, done)
 }
 
 /// Shows a request on Today, where it is answered.

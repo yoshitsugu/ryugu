@@ -320,19 +320,22 @@ fn editor(ui: &Rc<Ui>, row: &Value, id: &str) {
             )
         };
         let id = save_id.clone();
-        let close = move |ui: &Rc<Ui>| {
+        if fields.is_empty() {
             ui.daily.todo_edits.borrow_mut().remove(&id);
             redraw(ui);
-        };
-        if fields.is_empty() {
-            close(ui);
             return;
         }
+        let ui_weak = Rc::downgrade(ui);
         submit_then(
             ui,
             "update_todo",
             json!({"request_id":save_id,"expected_revision":revision,"fields":fields,"space":space}),
-            close,
+            move |_taken| {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.daily.todo_edits.borrow_mut().remove(&id);
+                    redraw(&ui);
+                }
+            },
         );
     });
     save.set_sensitive(!stale && !draft.title.trim().is_empty());

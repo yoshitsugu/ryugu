@@ -41,6 +41,9 @@ pub(super) struct Daily {
     rendered: RefCell<Value>,
     detail_key: RefCell<Value>,
     pending: std::cell::Cell<bool>,
+    // Counts changes sent; a reply settles Today's flag only if no newer
+    // one was sent since.
+    sent: std::cell::Cell<u64>,
     drafts: RefCell<std::collections::HashMap<String, String>>,
     todo_edits: RefCell<std::collections::HashMap<String, todo::Draft>>,
     choices: RefCell<Vec<gtk4::Button>>,
@@ -237,6 +240,7 @@ impl Daily {
             rendered: RefCell::default(),
             detail_key: RefCell::default(),
             pending: std::cell::Cell::new(false),
+            sent: std::cell::Cell::default(),
             drafts: RefCell::default(),
             todo_edits: RefCell::default(),
             choices: RefCell::default(),
@@ -602,12 +606,15 @@ fn submit_then(
     ui.daily.manager.grab_focus();
     ui.daily.detail.set_sensitive(false);
     let space = ui.state.borrow().space.clone();
+    let token = ui.daily.sent.get() + 1;
+    ui.daily.sent.set(token);
     let target = Rc::clone(ui);
     call_async(ui, method, params, MUTATION_TIMEOUT, move |result| {
-        // The view that sent it hears either way; Today's flag and detail
-        // were reset by the switch and may belong to a newer change now.
+        // The view that sent it hears either way. Today's flag and detail
+        // were reset by a space switch, and may be held by a newer change
+        // sent since, even in this space again.
         done(result.is_ok());
-        if target.state.borrow().space != space {
+        if target.daily.sent.get() != token || target.state.borrow().space != space {
             return;
         }
         target.daily.pending.set(false);

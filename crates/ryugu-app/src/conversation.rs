@@ -1008,8 +1008,10 @@ impl View {
             && request["kind"] != "todo"
             && let Some(id) = request["request_id"].as_str()
         {
-            let go = gtk4::Button::with_label(tr!("「今日」で答える →", "Answer on Today →"));
+            let go = gtk4::Button::with_label(tr!("回答する", "Answer"));
             daily::compact_action(&go);
+            // Set off from the request text, which sits 2 px above it.
+            go.set_margin_top(8);
             let weak = Rc::downgrade(ui);
             let id = id.to_owned();
             go.connect_clicked(move |_| {

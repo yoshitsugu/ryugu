@@ -461,7 +461,8 @@ button.pane-title-button:disabled { color: @ryugu_muted; background-color: trans
 }
 .daily button.flat.conversation-tool:hover { background-color: alpha(@ryugu_accent, 0.08); }
 .daily button.flat.conversation-tool.failed label { color: @ryugu_red; }
-.daily button.flat.conversation-toggle:checked {
+.daily button.inline-action.conversation-toggle { padding: 0 10px; font-size: 12px; }
+.daily button.inline-action.conversation-toggle:checked {
     background-color: alpha(@ryugu_accent, 0.14); color: @ryugu_accent;
 }
 ";
@@ -1316,6 +1317,9 @@ fn build_ui(app: &adw::Application) {
     tab_actions.append(&adopt_btn);
     tab_actions.append(&sidecar_btn);
     tab_actions.append(&add_tab_btn);
+    // Centred at the buttons' own height, as the conversation's toggles
+    // under them are, rather than stretched to the tab strip.
+    tab_actions.set_valign(gtk4::Align::Center);
     notebook.set_action_widget(&tab_actions, gtk4::PackType::End);
     let detail_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     detail_pane.append(&notebook);

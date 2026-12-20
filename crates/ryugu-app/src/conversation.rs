@@ -502,15 +502,22 @@ impl View {
         let fold = gtk4::ToggleButton::new();
         fold.set_active(true);
         let thinking = gtk4::ToggleButton::new();
+        // Drawn like the tab actions above them: same height, fill and
+        // gap, so the two rows read as one block on the right.
         for toggle in [&fold, &thinking] {
-            toggle.add_css_class("flat");
+            toggle.add_css_class("inline-action");
             toggle.add_css_class("conversation-toggle");
+            toggle.set_height_request(28);
+            toggle.set_valign(gtk4::Align::Center);
         }
         language::bind(&fold, |b| b.set_label(tr!("ツールを畳む", "Fold tools")));
         language::bind(&thinking, |b| {
             b.set_label(tr!("思考を表示", "Show thinking"));
         });
-        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        bar.set_margin_top(8);
+        // The tab strip's buttons sit 1 px in from the page edge.
+        bar.set_margin_end(1);
         bar.append(&header);
         bar.append(&fold);
         bar.append(&thinking);

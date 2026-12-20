@@ -101,6 +101,7 @@ fn usage() {
          \x20         limit --n (N|auto) | pause | resume-scheduler\n\
          \x20         resolve-unknown --attempt ID --action fail|requeue\n\
          \x20         schedule --title T --brief B (--every-secs N | --daily HH:MM) [--repo PATH]\n\
+         \x20         transcript --worker ID [--follow] [--json]\n\
          \x20         sidecar --worker ID --name NAME --command CMD\n\
          \x20         sidecar-capture|sidecar-close --block ID | sidecar-send --block ID --text TEXT\n\
          \x20         rex-sessions [--host H] | adopt (--session LABEL | --current) [--name N] [--host H]\n\
@@ -188,15 +189,22 @@ fn operator_connection() -> Result<Endpoint, String> {
 
 fn op(method: &str, params: &Value) -> Result<Value, String> {
     let endpoint = operator_connection()?;
-    let timeout = match method {
+    call_endpoint(&endpoint, "operator", method, params, op_timeout(method))
+        .map_err(|e| e.to_string())
+}
+
+/// How long the CLI waits for the daemon's answer to an operator method.
+fn op_timeout(method: &str) -> Duration {
+    match method {
         "worker_diff" | "list_rex_sessions" | "start_sidecar" => Duration::from_secs(20),
         // A remote repo_path is resolved over SSH (up to 30s) before the
         // daemon answers.
         "enqueue" | "create_space" | "update_space" => Duration::from_secs(40),
+        // Up to two SSH reads of up to 30s each for a remote transcript.
+        "worker_transcript" => Duration::from_secs(70),
         "adopt_rex_session" => Duration::from_secs(60),
         _ => Duration::from_secs(10),
-    };
-    call_endpoint(&endpoint, "operator", method, params, timeout).map_err(|e| e.to_string())
+    }
 }
 
 fn worker(method: &str, mut params: Value) -> Result<Value, String> {
@@ -553,6 +561,74 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             op("close_block", &json!({"block_id": need(opts, "block")?}))?;
             println!("ok");
             Ok(())
+        }
+        "transcript" => {
+            let worker = need(opts, "worker")?;
+            let json_out = opts.contains_key("json");
+            // The text view shows no task history, so it does not ask for it.
+            let mut v = op(
+                "worker_transcript",
+                &json!({"worker_id": worker, "history": json_out}),
+            )?;
+            let mut first = true;
+            // `available` as last printed, so a follow reports a change.
+            let mut printed_available = Value::Null;
+            // Whether the last read was of the end of the file, not a follow-on.
+            let mut from_tail = true;
+            let mut said = String::new();
+            loop {
+                let entries = v["entries"].as_array().cloned().unwrap_or_default();
+                if json_out {
+                    if first || json_follow_has_news(&v, &printed_available) {
+                        println!("{v}");
+                        printed_available = v["available"].clone();
+                    }
+                } else {
+                    // A follow prints a notice once, not on every poll.
+                    let notice = [
+                        (v["available"] != true)
+                            .then_some("(no Claude Code transcript for this worker)"),
+                        (from_tail && v["start"].as_u64().is_some_and(|s| s > 0))
+                            .then_some("(earlier entries omitted)"),
+                        (v["reset"] == true).then_some("(transcript replaced; showing its end)"),
+                        v["note"].as_str(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|n| [n, "\n"])
+                    .collect::<String>();
+                    if notice != said {
+                        print!("{notice}");
+                        said = notice;
+                    }
+                    for entry in &entries {
+                        println!("{}", transcript_line(entry));
+                    }
+                }
+                if !opts.contains_key("follow") {
+                    return Ok(());
+                }
+                first = false;
+                std::thread::sleep(Duration::from_secs(1));
+                let mut params = json!({"worker_id": worker, "history": false});
+                from_tail = v["end"].as_u64().is_none();
+                if let Some(end) = v["end"].as_u64() {
+                    params["after"] = json!(end);
+                }
+                // A follow outlives a failed read, such as a slow SSH host.
+                v = match op("worker_transcript", &params) {
+                    Ok(next) => next,
+                    Err(e) => {
+                        eprintln!("transcript read failed: {e}");
+                        let mut same = v.clone();
+                        same["entries"] = json!([]);
+                        same["reset"] = json!(false);
+                        same["note"] = Value::Null;
+                        from_tail = false;
+                        same
+                    }
+                };
+            }
         }
         "capture" => {
             let v = op("capture_worker", &json!({"task_id": need(opts, "task")?}))?;
@@ -1995,6 +2071,63 @@ fn hook_decision(answer: &Value) -> Option<Value> {
     }
 }
 
+/// Whether a followed transcript read in JSON says anything new: entries, a
+/// reset, a note, or a change in whether the transcript can be read.
+fn json_follow_has_news(v: &Value, printed_available: &Value) -> bool {
+    v["entries"].as_array().is_some_and(|e| !e.is_empty())
+        || v["reset"] == true
+        || !v["note"].is_null()
+        || v["available"] != *printed_available
+}
+
+/// One transcript entry as plain text for `ryugu-cli transcript`. Control
+/// characters other than newline and tab show as U+FFFD, so transcript
+/// text cannot drive the terminal.
+fn transcript_line(entry: &Value) -> String {
+    let text = terminal_safe(entry["text"].as_str().unwrap_or_default());
+    let text = text.as_str();
+    let indented = || {
+        text.lines()
+            .map(|l| format!("    {l}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    match entry["kind"].as_str().unwrap_or_default() {
+        "user" => format!("user: {text}"),
+        "assistant" => format!("worker: {text}"),
+        "thinking" => format!("thinking: {text}"),
+        "compact" => format!("summary of earlier conversation: {text}"),
+        "tool_use" => format!(
+            "> {} {}",
+            terminal_safe(entry["tool"].as_str().unwrap_or("tool")),
+            terminal_safe(entry["summary"].as_str().unwrap_or_default())
+        ),
+        "tool_result" => format!(
+            "< {}{} lines\n{}",
+            if entry["is_error"] == true {
+                "error, "
+            } else {
+                ""
+            },
+            entry["lines"],
+            indented()
+        ),
+        _ => format!("? {text}"),
+    }
+}
+
+fn terminal_safe(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                '\u{FFFD}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// Claude Code `Stop` / `StopFailure` hook of an interactive worker. It
 /// prints nothing, so it never asks Claude Code to continue, and only logs
 /// failures. A stop that cannot be read or delivered keeps the slot, which
@@ -2865,6 +2998,52 @@ fn listed(paths: &[PathBuf]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transcript_call_outlasts_two_ssh_reads() {
+        // The daemon gives each SSH read up to 30s, and a call makes at
+        // most two.
+        assert!(op_timeout("worker_transcript").as_secs() > 2 * 30);
+    }
+
+    #[test]
+    fn a_json_follow_prints_only_news() {
+        let quiet = json!({"available": true, "entries": [], "reset": false, "note": null});
+        assert!(!json_follow_has_news(&quiet, &json!(true)));
+        assert!(json_follow_has_news(&quiet, &json!(false)));
+        let gone = json!({"available": false, "entries": [], "reset": false, "note": null});
+        assert!(json_follow_has_news(&gone, &json!(true)));
+        assert!(!json_follow_has_news(&gone, &json!(false)));
+        let mut news = quiet.clone();
+        news["entries"] = json!([{"kind": "user"}]);
+        assert!(json_follow_has_news(&news, &json!(true)));
+        let mut news = quiet.clone();
+        news["reset"] = json!(true);
+        assert!(json_follow_has_news(&news, &json!(true)));
+        let mut news = quiet;
+        news["note"] = json!("n");
+        assert!(json_follow_has_news(&news, &json!(true)));
+    }
+
+    #[test]
+    fn transcript_text_cannot_drive_the_terminal() {
+        let entry = json!({"kind": "assistant", "text": "a\u{1b}[2Jb\u{7}c\u{7f}d\u{9b}e\rf\n\tg"});
+        assert_eq!(
+            transcript_line(&entry),
+            "worker: a\u{FFFD}[2Jb\u{FFFD}c\u{FFFD}d\u{FFFD}e\u{FFFD}f\n\tg"
+        );
+        let tool =
+            json!({"kind": "tool_use", "tool": "Ba\u{1b}sh", "summary": "ls\u{1b}]0;x\u{7}"});
+        assert_eq!(
+            transcript_line(&tool),
+            "> Ba\u{FFFD}sh ls\u{FFFD}]0;x\u{FFFD}"
+        );
+        let result = json!({"kind": "tool_result", "lines": 2, "text": "ok\n\u{1b}[31mred"});
+        assert_eq!(
+            transcript_line(&result),
+            "< 2 lines\n    ok\n    \u{FFFD}[31mred"
+        );
+    }
 
     #[test]
     fn interactive_settings_keep_the_deny_rules_and_add_lifecycle_hooks() {

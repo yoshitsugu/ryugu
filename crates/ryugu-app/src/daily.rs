@@ -632,7 +632,7 @@ fn receipt(a: &Value) -> String {
     }
     .into()
 }
-fn status(v: &Value) -> &str {
+pub(super) fn status(v: &Value) -> &str {
     match field(v, "status") {
         "queued" => tr!("順番待ち", "Queued"),
         "active" => match field(&v["attempt"], "agent_state") {
@@ -649,7 +649,7 @@ fn status(v: &Value) -> &str {
         other => other,
     }
 }
-fn time(v: &Value) -> String {
+pub(super) fn time(v: &Value) -> String {
     v.as_i64()
         .and_then(|n| glib::DateTime::from_unix_local(n).ok())
         .and_then(|d| d.format("%m/%d %H:%M").ok())
@@ -1367,6 +1367,14 @@ fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
     }
 }
 
+/// Shows a request on Today, where it is answered.
+pub(super) fn answer_on_today(ui: &Rc<Ui>, id: &str) {
+    ui.daily.overview();
+    ui.daily.page.set(0);
+    ui.daily.selected().replace(id.to_owned());
+    refresh(ui);
+}
+
 pub(super) fn ask_worker(ui: &Rc<Ui>, id: &str) {
     let state = ui.state.borrow();
     let Some(task) = items(&state.snapshot["tasks"])
@@ -1587,6 +1595,19 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
                 super::add_terminal_tab(ui, &id, &name);
             });
         }
+        if let Some(worker) = row["worker_id"].as_str().map(str::to_owned) {
+            let task = field(row, "task_id").to_owned();
+            button(
+                ui,
+                p,
+                tr!("ワーカーの会話を開く", "Open conversation"),
+                false,
+                move |ui| {
+                    select_task(ui, &task);
+                    super::conversation::open(ui, &worker);
+                },
+            );
+        }
         if row["decision_id"].is_string() {
             let brief =
                 card::expandable(p, tr!("依頼全文と決定事項", "Full request and decisions"));
@@ -1673,6 +1694,19 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
                 move |ui| {
                     ui.daily.show_tools();
                     super::add_diff_tab(ui, &id, &name);
+                },
+            );
+        }
+        if let Some(worker) = row["worker_id"].as_str().map(str::to_owned) {
+            let task = field(row, "task_id").to_owned();
+            button(
+                ui,
+                p,
+                tr!("ワーカーの会話を開く", "Open conversation"),
+                false,
+                move |ui| {
+                    select_task(ui, &task);
+                    super::conversation::open(ui, &worker);
                 },
             );
         }

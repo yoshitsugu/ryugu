@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::transcript::clip;
+
 use ryugu_core::{
     DetailConfig, DetailSection, DomainError, Priority, ScheduleTiming, SchedulerState, SpaceId,
     SpaceName, TaskStatus, WorkerAssignment, WorkerLimit, ct_eq, sha256_hex,
@@ -604,6 +606,39 @@ const TODO_FIELDS: [&str; 6] = [
     "external_ids",
     "waiting_on",
 ];
+
+// A worker's history in a transcript response. A character can take up to
+// 6 bytes in JSON (a control character is written `\u0001`), so the row and
+// character limits alone allow about 4.5 MB. The serialized `tasks` and
+// `requests` arrays are therefore also kept within HISTORY_BYTES: with the
+// at most 4 MiB of transcript entries (`transcript::RESPONSE_BUDGET`) and
+// the small rest of the response, that stays under the client's 8 MiB
+// response limit.
+const HISTORY_TASKS: i64 = 200;
+const HISTORY_REQUESTS: i64 = 500;
+const HISTORY_SUMMARY_CHARS: usize = 1000;
+const HISTORY_BYTES: usize = 3 * 1024 * 1024;
+
+/// The newest of `rows` (given oldest first) whose JSON array, brackets and
+/// commas included, takes at most `budget` bytes. Returns them oldest first,
+/// the bytes charged for them and how many older rows were dropped.
+fn newest_within(mut rows: Vec<Value>, budget: usize) -> (Vec<Value>, usize, i64) {
+    // The brackets, then each row with one byte for its comma: never less
+    // than the array takes.
+    let mut used = 2;
+    let mut kept = 0;
+    for row in rows.iter().rev() {
+        let size = row.to_string().len() + 1;
+        if used + size > budget {
+            break;
+        }
+        used += size;
+        kept += 1;
+    }
+    let dropped = rows.len() - kept;
+    let rows = rows.split_off(dropped);
+    (rows, used, i64::try_from(dropped).unwrap_or(i64::MAX))
+}
 
 /// Settings key of the alerts that wait for a space's next user message.
 fn pending_alerts_key(space: &SpaceId) -> String {
@@ -4619,6 +4654,152 @@ impl Store {
         }))
     }
 
+    /// What the conversation view needs besides the transcript itself:
+    /// where the worker runs and its Claude Code session, and with
+    /// `history` the Ryugu side of its history (tasks and the questions and
+    /// permissions they raised), oldest first as the conversation is read.
+    pub fn worker_transcript_context(&self, worker_id: &str, history: bool) -> StoreResult<Value> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT title, host, claude_session_id, adopted FROM workers WHERE id=?1",
+                [worker_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, bool>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((title, host, session_id, adopted)) = row else {
+            return rejected("not_found", "worker not found");
+        };
+        let mut context = json!({
+            "worker_id": worker_id,
+            "title": title,
+            "host": host,
+            "session_id": session_id,
+            "adopted": adopted,
+        });
+        if !history {
+            return Ok(context);
+        }
+        self.add_worker_history(
+            &mut context,
+            worker_id,
+            HISTORY_TASKS,
+            HISTORY_REQUESTS,
+            HISTORY_BYTES,
+        )?;
+        Ok(context)
+    }
+
+    /// Add the newest `task_limit` tasks and `request_limit` requests of a
+    /// worker to `context`, oldest first, and how many older ones were left
+    /// out (`tasks_omitted`, `requests_omitted`, only when not zero). The
+    /// serialized `tasks` and `requests` arrays together take at most
+    /// `byte_budget` bytes; older rows that do not fit count as left out.
+    fn add_worker_history(
+        &self,
+        context: &mut Value,
+        worker_id: &str,
+        task_limit: i64,
+        request_limit: i64,
+        byte_budget: usize,
+    ) -> StoreResult<()> {
+        let task_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE worker_id=?1",
+            [worker_id],
+            |r| r.get(0),
+        )?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, status, created_at, result_json, started_at FROM (
+                 SELECT t.id, t.title, t.status, t.created_at, t.result_json, t.enqueue_seq,
+                        (SELECT MIN(a.started_at) FROM attempts a WHERE a.task_id=t.id)
+                            AS started_at
+                 FROM tasks t WHERE t.worker_id=?1 ORDER BY t.enqueue_seq DESC LIMIT ?2)
+             ORDER BY enqueue_seq",
+        )?;
+        // No brief: the request is in the transcript, and briefs are not
+        // bounded in size.
+        let tasks = stmt
+            .query_map(params![worker_id, task_limit], |r| {
+                let result: Option<String> = r.get(4)?;
+                let summary = result
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|v| {
+                        v["summary"]
+                            .as_str()
+                            .map(|s| clip(s, HISTORY_SUMMARY_CHARS))
+                    });
+                Ok(json!({
+                    "task_id": r.get::<_, String>(0)?,
+                    "title": r.get::<_, String>(1)?,
+                    "status": r.get::<_, String>(2)?,
+                    "created_at": r.get::<_, i64>(3)?,
+                    "result_summary": summary,
+                    "started_at": r.get::<_, Option<i64>>(5)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let request_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM inbox_items i JOIN tasks t ON t.id=i.task_id
+             WHERE t.worker_id=?1",
+            [worker_id],
+            |r| r.get(0),
+        )?;
+        let mut stmt = self.conn.prepare(
+            "SELECT request_id, task_id, kind, payload_json, status, created_at, answered_at
+             FROM (
+                 SELECT i.request_id, i.task_id, i.kind, i.payload_json, i.status,
+                        i.created_at, i.answered_at, i.rowid AS seq
+                 FROM inbox_items i JOIN tasks t ON t.id=i.task_id
+                 WHERE t.worker_id=?1 ORDER BY i.created_at DESC, i.rowid DESC LIMIT ?2)
+             ORDER BY created_at, seq",
+        )?;
+        let requests = stmt
+            .query_map(params![worker_id, request_limit], |r| {
+                let payload: String = r.get(3)?;
+                let summary = serde_json::from_str::<Value>(&payload).ok().and_then(|v| {
+                    v["summary"]
+                        .as_str()
+                        .map(|s| clip(s, HISTORY_SUMMARY_CHARS))
+                });
+                Ok(json!({
+                    "request_id": r.get::<_, String>(0)?,
+                    "task_id": r.get::<_, Option<String>>(1)?,
+                    "kind": r.get::<_, String>(2)?,
+                    "summary": summary,
+                    "status": r.get::<_, String>(4)?,
+                    "created_at": r.get::<_, i64>(5)?,
+                    "answered_at": r.get::<_, Option<i64>>(6)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        // Each list is cut on its own, which is simpler than one budget
+        // shared by time across two lists in different orders. The tasks may
+        // take half of the budget, so the requests always keep room, and the
+        // requests take whatever the tasks leave.
+        let (tasks, task_bytes, tasks_cut) = newest_within(tasks, byte_budget / 2);
+        let (requests, _, requests_cut) =
+            newest_within(requests, byte_budget.saturating_sub(task_bytes));
+        let tasks_omitted = (task_count - task_limit).max(0) + tasks_cut;
+        let requests_omitted = (request_count - request_limit).max(0) + requests_cut;
+        context["tasks"] = json!(tasks);
+        context["requests"] = json!(requests);
+        if tasks_omitted > 0 {
+            context["tasks_omitted"] = json!(tasks_omitted);
+        }
+        if requests_omitted > 0 {
+            context["requests_omitted"] = json!(requests_omitted);
+        }
+        Ok(())
+    }
+
     pub fn worker_context(&self, worker_id: &str) -> StoreResult<Value> {
         let row = self
             .conn
@@ -5840,6 +6021,258 @@ mod tests {
         enqueue(&mut s, "t");
         s.set_paused(true).unwrap();
         assert!(s.claim_next().unwrap().is_none());
+    }
+
+    #[test]
+    fn transcript_context_lists_only_this_workers_history_oldest_first() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.set_worker_limit(WorkerLimitSetting::Manual(WorkerLimit::new(4).unwrap()))
+            .unwrap();
+        let card = json!({"summary":"may I","decision_needed":"d","background":"b","impact":"i","recommendation":"r"});
+        let mut claims = vec![];
+        for title in ["mine", "other"] {
+            enqueue(&mut s, title);
+            let c = s.claim_next().unwrap().unwrap();
+            s.ask_human(
+                Some(&c.attempt_id),
+                Some(&c.capability),
+                "permission",
+                &card,
+                None,
+            )
+            .unwrap();
+            claims.push(c);
+        }
+        let (mine, other) = (&claims[0], &claims[1]);
+        s.ask_human(
+            Some(&mine.attempt_id),
+            Some(&mine.capability),
+            "question",
+            &card,
+            None,
+        )
+        .unwrap();
+        let v = s.worker_transcript_context(&mine.worker_id, true).unwrap();
+        assert_eq!(v["session_id"], mine.claude_session_id);
+        assert_eq!(v["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(v["tasks"][0]["task_id"], mine.task_id);
+        assert!(v["tasks"][0]["started_at"].is_number());
+        assert_eq!(v["tasks"][0]["status"], "active");
+        assert!(v["tasks"][0].get("brief").is_none());
+        let kinds: Vec<&str> = v["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["permission", "question"]);
+        assert!(
+            v["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["task_id"] == mine.task_id && r["summary"] == "may I")
+        );
+        assert_ne!(mine.worker_id, other.worker_id);
+        let bare = s.worker_transcript_context(&mine.worker_id, false).unwrap();
+        assert!(bare["tasks"].is_null() && bare["requests"].is_null());
+        assert!(s.worker_transcript_context("worker_missing", true).is_err());
+    }
+
+    #[test]
+    fn transcript_history_keeps_the_newest_rows_and_clips_summaries() {
+        let s = Store::open_in_memory().unwrap();
+        let long = "あ".repeat(HISTORY_SUMMARY_CHARS + 500);
+        for worker in ["w_mine", "w_other"] {
+            s.conn
+                .execute(
+                    "INSERT INTO workers (id, title, claude_session_id, created_at, updated_at)
+                     VALUES (?1, 't', 's', 0, 0)",
+                    [worker],
+                )
+                .unwrap();
+        }
+        let task = |id: &str, worker: &str, seq: i64, summary: &str| {
+            let result = json!({ "summary": summary }).to_string();
+            s.conn
+                .execute(
+                    "INSERT INTO tasks (id, title, brief, enqueue_seq, status, result_json,
+                                        worker_id, created_at, updated_at)
+                     VALUES (?1, ?1, 'b', ?2, 'done', ?3, ?4, 0, 0)",
+                    params![id, seq, result, worker],
+                )
+                .unwrap();
+        };
+        let request = |id: &str, task: &str, at: i64, summary: &str| {
+            let payload = json!({ "summary": summary }).to_string();
+            s.conn
+                .execute(
+                    "INSERT INTO inbox_items (request_id, task_id, kind, payload_json, created_at)
+                     VALUES (?1, ?2, 'question', ?3, ?4)",
+                    params![id, task, payload, at],
+                )
+                .unwrap();
+        };
+        // Inserted out of order: the newest are picked by enqueue_seq and
+        // by created_at, then rowid.
+        task("t4", "w_mine", 4, &long);
+        task("t1", "w_mine", 1, "s");
+        task("t3", "w_mine", 3, "s");
+        task("t2", "w_mine", 2, "s");
+        task("t_other", "w_other", 5, "s");
+        request("r4", "t1", 30, &long);
+        request("r0", "t1", 10, "s");
+        request("r1", "t1", 20, "s");
+        request("r2", "t1", 20, "s");
+        request("r3", "t1", 20, "s");
+        request("r_other", "t_other", 40, "s");
+        let ids = |v: &Value, key: &str, id: &str| -> Vec<String> {
+            v[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r[id].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let mut v = json!({});
+        s.add_worker_history(&mut v, "w_mine", 2, 3, HISTORY_BYTES)
+            .unwrap();
+        assert_eq!(ids(&v, "tasks", "task_id"), ["t3", "t4"]);
+        assert_eq!(ids(&v, "requests", "request_id"), ["r2", "r3", "r4"]);
+        assert_eq!(v["tasks_omitted"], 2);
+        assert_eq!(v["requests_omitted"], 2);
+        let clipped = format!("{}…", "あ".repeat(HISTORY_SUMMARY_CHARS));
+        assert_eq!(v["tasks"][1]["result_summary"], clipped);
+        assert_eq!(v["requests"][2]["summary"], clipped);
+        assert_eq!(v["tasks"][0]["result_summary"], "s");
+        let mut all = json!({});
+        s.add_worker_history(&mut all, "w_mine", 4, 5, HISTORY_BYTES)
+            .unwrap();
+        assert_eq!(ids(&all, "tasks", "task_id"), ["t1", "t2", "t3", "t4"]);
+        assert_eq!(
+            ids(&all, "requests", "request_id"),
+            ["r0", "r1", "r2", "r3", "r4"]
+        );
+        assert!(all.get("tasks_omitted").is_none() && all.get("requests_omitted").is_none());
+    }
+
+    /// A worker `w` with `tasks` tasks, each with a `title` and a result
+    /// summary, and `requests` requests on its first task, each with the
+    /// same summary. Task `t{n}` and request `r{n}` are the n-th oldest,
+    /// counted from 0.
+    fn history_store(tasks: i64, requests: i64, title: &str, summary: &str) -> Store {
+        let s = Store::open_in_memory().unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO workers (id, title, claude_session_id, created_at, updated_at)
+                 VALUES ('w', 't', 's', 0, 0)",
+                [],
+            )
+            .unwrap();
+        let result = json!({ "summary": summary }).to_string();
+        for n in 0..tasks {
+            s.conn
+                .execute(
+                    "INSERT INTO tasks (id, title, brief, enqueue_seq, status, result_json,
+                                        worker_id, created_at, updated_at)
+                     VALUES (?1, ?2, 'b', ?3, 'done', ?4, 'w', 0, 0)",
+                    params![format!("t{n}"), title, n, result],
+                )
+                .unwrap();
+        }
+        for n in 0..requests {
+            s.conn
+                .execute(
+                    "INSERT INTO inbox_items (request_id, task_id, kind, payload_json, created_at)
+                     VALUES (?1, 't0', 'question', ?2, ?3)",
+                    params![format!("r{n}"), result, n],
+                )
+                .unwrap();
+        }
+        s
+    }
+
+    fn history_bytes(v: &Value) -> usize {
+        v["tasks"].to_string().len() + v["requests"].to_string().len()
+    }
+
+    #[test]
+    fn transcript_history_keeps_the_newest_rows_within_the_byte_budget() {
+        // Each control character takes 6 bytes in JSON, so a row is a
+        // little over 6,000 bytes. Of 40,000 bytes the tasks may take
+        // 20,000, which is 3 rows, and the requests the rest, also 3 rows.
+        let s = history_store(6, 8, "t", &"\u{1}".repeat(HISTORY_SUMMARY_CHARS));
+        let budget = 40_000;
+        let mut v = json!({});
+        s.add_worker_history(&mut v, "w", 5, 8, budget).unwrap();
+        assert!(history_bytes(&v) <= budget, "{} bytes", history_bytes(&v));
+        let ids = |key: &str, id: &str| -> Vec<String> {
+            v[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r[id].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(ids("tasks", "task_id"), ["t3", "t4", "t5"]);
+        assert_eq!(ids("requests", "request_id"), ["r5", "r6", "r7"]);
+        // One task over the row limit and two over the byte budget.
+        assert_eq!(v["tasks_omitted"], 3);
+        assert_eq!(v["requests_omitted"], 5);
+        assert_eq!(
+            v["tasks"][0]["result_summary"],
+            "\u{1}".repeat(HISTORY_SUMMARY_CHARS)
+        );
+    }
+
+    #[test]
+    fn history_rows_with_their_brackets_and_commas_stay_within_the_budget() {
+        let rows: Vec<Value> = (0..5).map(|n| json!({ "n": n })).collect();
+        // The array of the newest three rows, brackets and commas included.
+        let three = json!(rows[2..]).to_string().len();
+        for budget in three - 3..=three + 3 {
+            let (kept, used, dropped) = newest_within(rows.clone(), budget);
+            let size = json!(kept).to_string().len();
+            assert!(size <= used && used <= budget, "{size} {used} {budget}");
+            assert_eq!(kept[..], rows[5 - kept.len()..]);
+            assert_eq!(usize::try_from(dropped).unwrap(), 5 - kept.len());
+            assert!(kept.len() >= 2, "{budget}");
+        }
+        assert_eq!(newest_within(rows.clone(), 1).0, Vec::<Value>::new());
+        assert_eq!(newest_within(rows, 1).2, 5);
+    }
+
+    #[test]
+    fn transcript_history_of_the_largest_rows_stays_within_the_response_limit() {
+        // The 8 MiB a client takes, with 64 KiB for the rest of the response.
+        const {
+            assert!(
+                HISTORY_BYTES + crate::transcript::RESPONSE_BUDGET + 64 * 1024 < 8 * 1024 * 1024
+            );
+        }
+        let s = history_store(
+            200,
+            500,
+            &"\u{1}".repeat(200),
+            &"\u{1}".repeat(HISTORY_SUMMARY_CHARS),
+        );
+        let mut unbounded = json!({});
+        s.add_worker_history(&mut unbounded, "w", 200, 500, usize::MAX)
+            .unwrap();
+        assert!(history_bytes(&unbounded) > HISTORY_BYTES);
+        let v = s.worker_transcript_context("w", true).unwrap();
+        assert!(
+            history_bytes(&v) <= HISTORY_BYTES,
+            "{} bytes",
+            history_bytes(&v)
+        );
+        let kept = |key: &str| v[key].as_array().unwrap().len();
+        let omitted = |key: &str| usize::try_from(v[key].as_u64().unwrap_or(0)).unwrap();
+        assert!(omitted("requests_omitted") > 0);
+        assert_eq!(kept("tasks") + omitted("tasks_omitted"), 200);
+        assert_eq!(kept("requests") + omitted("requests_omitted"), 500);
+        assert_eq!(v["tasks"][kept("tasks") - 1]["task_id"], "t199");
+        assert_eq!(v["requests"][kept("requests") - 1]["request_id"], "r499");
     }
 
     #[test]

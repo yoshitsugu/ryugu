@@ -193,7 +193,22 @@ pub fn unseen_shown_task(
     if shown_request(snap, selected_request).is_some() {
         return None;
     }
-    let task = task_by_id(snap, selected_task?)?;
+    unseen_task(snap, selected_task?)
+}
+
+/// Of `reports`, the tasks whose result reports the conversation draws, the
+/// ones the current snapshot still has with their result unseen. The
+/// detail pane's selection does not matter: the conversation can draw a
+/// later task of the worker than the one selected.
+pub fn unseen_reports(snap: &Value, reports: &[String]) -> Vec<(String, i64)> {
+    reports
+        .iter()
+        .filter_map(|task_id| unseen_task(snap, task_id))
+        .collect()
+}
+
+fn unseen_task(snap: &Value, task_id: &str) -> Option<(String, i64)> {
+    let task = task_by_id(snap, task_id)?;
     if !task_unseen(task) || stuck(task) {
         return None;
     }
@@ -589,6 +604,27 @@ mod tests {
         );
         assert_eq!(unseen_shown_task(&s, None, Some("t2")), None);
         assert_eq!(unseen_shown_task(&s, None, None), None);
+    }
+
+    #[test]
+    fn seen_follows_the_reports_the_conversation_draws() {
+        let s = snap(
+            &json!([{"request_id": "r1", "task_id": "t1"}]),
+            &json!([
+                {"task_id": "t1", "status": "done", "seen": false, "revision": 4},
+                {"task_id": "t2", "status": "done", "seen": true, "revision": 2},
+                {"task_id": "t3", "status": "failed", "seen": false, "revision": 3},
+                {"task_id": "t4", "status": "done", "seen": false, "revision": 7},
+            ]),
+        );
+        let reports = ["t1", "t2", "t3", "t4", "gone"].map(str::to_owned);
+        // Each drawn report counts, whatever the inbox or the detail pane
+        // shows; a task the snapshot no longer has does not.
+        assert_eq!(
+            unseen_reports(&s, &reports),
+            [("t1".to_owned(), 4), ("t4".to_owned(), 7)]
+        );
+        assert_eq!(unseen_reports(&s, &[]), []);
     }
 
     #[test]

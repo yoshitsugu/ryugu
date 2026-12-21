@@ -617,6 +617,28 @@ fn apply_css(st: &AppSettings) {
     });
 }
 
+const GTK_FONT_RENDERING_MANUAL: i32 = 1;
+
+// Automatic rendering can mix unhinted metrics with hinted glyph outlines,
+// clipping CJK ink. Use matching hinted metrics when manual rendering is
+// available; older GTK versions keep their defaults.
+fn use_consistent_font_rendering() {
+    let Some(settings) = gtk4::Settings::default() else {
+        return;
+    };
+    let Some(property) = settings.find_property("gtk-font-rendering") else {
+        return;
+    };
+    let Ok(rendering) = GTK_FONT_RENDERING_MANUAL
+        .to_value()
+        .transform_with_type(property.value_type())
+    else {
+        return;
+    };
+    settings.set_property("gtk-font-rendering", &rendering);
+    settings.set_property("gtk-hint-font-metrics", true);
+}
+
 fn load_css() {
     let provider = gtk4::CssProvider::new();
     let st = load_settings();
@@ -1078,6 +1100,7 @@ fn interactive_pointers(window: &impl IsA<gtk4::Widget>) {
 }
 
 fn build_ui(app: &adw::Application) {
+    use_consistent_font_rendering();
     load_css();
     let window = adw::ApplicationWindow::builder()
         .application(app)

@@ -1120,12 +1120,15 @@ fn permission_block(ui: &Rc<Ui>, block: &gtk4::Box, row: &Value) {
                 return;
             };
             // Off while it is sent, so a second press cannot land on
-            // whatever comes next; back on if it did not go out or the
-            // daemon did not take it, which may be heard before this returns.
+            // whatever comes next; back on only if the daemon explicitly
+            // refused. An unknown outcome (reply lost) stays off: the next
+            // snapshot reconciles the row, and a retry would be refused anyway.
             answers.set_sensitive(false);
             let back = line.clone();
-            let sent = daily::answer_inbox(&ui, args.clone(), move |taken| {
-                if !taken && let Some(line) = back.upgrade() {
+            let sent = daily::answer_inbox(&ui, args.clone(), move |outcome| {
+                if outcome == daily::SubmitOutcome::Rejected
+                    && let Some(line) = back.upgrade()
+                {
                     line.set_sensitive(true);
                 }
             });

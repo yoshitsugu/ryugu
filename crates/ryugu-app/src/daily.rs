@@ -25,6 +25,17 @@ fn page_names() -> [&'static str; 4] {
         tr!("引き継ぎ", "Handoff"),
     ]
 }
+/// How a submitted mutation was settled by the daemon.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubmitOutcome {
+    /// The daemon accepted the change.
+    Taken,
+    /// The daemon explicitly refused it.
+    Rejected,
+    /// The reply was lost or timed out; the outcome is unknown.
+    Unknown,
+}
+
 pub(super) struct Daily {
     pub root: adw::BreakpointBin,
     split: adw::OverlaySplitView,
@@ -307,6 +318,12 @@ impl Daily {
         self.order.borrow_mut().clear();
         self.place.set(0);
     }
+    /// Releases the mutation gate when its callback was dropped, as on
+    /// reconnect, so Today does not stay blocked.
+    pub(super) fn release_pending(&self) {
+        self.pending.set(false);
+        self.detail.set_sensitive(true);
+    }
 }
 pub fn connect(ui: &Rc<Ui>, app: &adw::Application) {
     let weak = Rc::downgrade(ui);
@@ -574,12 +591,12 @@ fn redraw(ui: &Rc<Ui>) {
     refresh(ui);
 }
 
-/// `submit`, then `done` with whether the daemon took it, once it answers.
+/// `submit`, then `done` with how the daemon settled it, once it answers.
 fn submit_then(
     ui: &Rc<Ui>,
     method: &str,
     params: Value,
-    done: impl FnOnce(bool) + 'static,
+    done: impl FnOnce(SubmitOutcome) + 'static,
 ) -> bool {
     if !super::can_mutate(ui) {
         set_status(
@@ -613,7 +630,12 @@ fn submit_then(
         // The view that sent it hears either way. Today's flag and detail
         // were reset by a space switch, and may be held by a newer change
         // sent since, even in this space again.
-        done(result.is_ok());
+        let outcome = match &result {
+            Ok(_) => SubmitOutcome::Taken,
+            Err(e) if e.is_transport() => SubmitOutcome::Unknown,
+            Err(_) => SubmitOutcome::Rejected,
+        };
+        done(outcome);
         if target.daily.sent.get() != token || target.state.borrow().space != space {
             return;
         }
@@ -1392,11 +1414,11 @@ fn handoff(ui: &Rc<Ui>, s: &Value, counts: [usize; 4]) {
 }
 
 /// Sends an answer to an open request of the space shown, with Today's
-/// checks; whether it went out. `done` hears whether the daemon took it.
+/// checks; whether it went out. `done` hears how the daemon settled it.
 pub(super) fn answer_inbox(
     ui: &Rc<Ui>,
     mut args: Value,
-    done: impl FnOnce(bool) + 'static,
+    done: impl FnOnce(SubmitOutcome) + 'static,
 ) -> bool {
     args["space"] = ui.state.borrow().snapshot["space"]["space_id"].clone();
     submit_then(ui, "answer_inbox", args, done)

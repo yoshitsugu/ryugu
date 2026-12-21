@@ -933,6 +933,7 @@ fn start_connection(ui: &Rc<Ui>) {
     // The cleared callbacks would have released these.
     ui.state.borrow_mut().seen_inflight.clear();
     ui.state.borrow_mut().read_inflight = None;
+    ui.daily.release_pending();
     // The notification watch is kept: reconnecting to the same daemon
     // notifies what changed while it was out of reach.
     *ui.connection.borrow_mut() = None;

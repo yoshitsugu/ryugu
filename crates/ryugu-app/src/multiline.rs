@@ -4,7 +4,10 @@
 //! with `set_ctrl_j_newline`. The key controller runs
 //! in the bubble phase so the input method sees keys first; an Enter
 //! that commits an IME composition is consumed there and never
-//! reaches the send handler.
+//! reaches the send handler. A disabled Ctrl+J is not consumed
+//! either: SKK enters hiragana mode with Ctrl+J before any
+//! composition starts, so the key must keep propagating to the
+//! input method.
 
 use gtk4::prelude::*;
 use std::cell::Cell;
@@ -15,23 +18,31 @@ const MAX_LINES: i32 = 8;
 const PADDING: i32 = 12;
 
 #[derive(Debug, PartialEq)]
-enum CtrlJAction {
+enum KeyAction {
+    Send,
     Pass,
-    Consume,
     InsertNewline,
 }
 
-fn ctrl_j_action(key: gtk4::gdk::Key, mods: gtk4::gdk::ModifierType, enabled: bool) -> CtrlJAction {
-    if !mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK)
-        || !matches!(key, gtk4::gdk::Key::j | gtk4::gdk::Key::J)
-    {
-        return CtrlJAction::Pass;
+/// Decides what the key controller does with a key press. Ctrl+J
+/// inserts a newline only when `ctrl_j_newline` is set; otherwise it
+/// propagates, because input methods (SKK enters hiragana mode with
+/// Ctrl+J before composition starts) must see the key.
+fn key_action(
+    key: gtk4::gdk::Key,
+    mods: gtk4::gdk::ModifierType,
+    ctrl_j_newline: bool,
+) -> KeyAction {
+    let enter = matches!(key, gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter);
+    let shift = mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
+    let ctrl = mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
+    if enter && !shift && !ctrl {
+        return KeyAction::Send;
     }
-    if enabled {
-        CtrlJAction::InsertNewline
-    } else {
-        CtrlJAction::Consume
+    if ctrl && ctrl_j_newline && matches!(key, gtk4::gdk::Key::j | gtk4::gdk::Key::J) {
+        return KeyAction::InsertNewline;
     }
+    KeyAction::Pass
 }
 
 #[derive(Clone)]
@@ -145,7 +156,8 @@ impl MultilineInput {
     }
 
     /// Sets whether Ctrl+J inserts a newline. Off by default, in
-    /// which case Ctrl+J does nothing.
+    /// which case Ctrl+J is left to the input method and other
+    /// handlers.
     // Remove this allow when settings wiring starts calling the setter.
     #[allow(dead_code)]
     pub fn set_ctrl_j_newline(&self, enabled: bool) {
@@ -154,7 +166,8 @@ impl MultilineInput {
 
     /// Enter sends. Shift+Enter falls through to the `TextView`,
     /// which inserts a newline. Ctrl+J inserts a newline only when
-    /// enabled with `set_ctrl_j_newline`.
+    /// enabled with `set_ctrl_j_newline`; otherwise it propagates so
+    /// the input method can process it.
     pub fn connect_send<F: Fn() + 'static>(&self, f: F) {
         let send = Rc::new(f);
         let view = self.view.downgrade();
@@ -162,25 +175,17 @@ impl MultilineInput {
         let keys = gtk4::EventControllerKey::new();
         keys.set_propagation_phase(gtk4::PropagationPhase::Bubble);
         keys.connect_key_pressed(move |_, key, _, state| {
-            let enter = matches!(key, gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter);
-            let shift = state.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
-            let ctrl = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
-            if enter && !shift && !ctrl {
-                send();
-                gtk4::glib::Propagation::Stop
-            } else {
-                match ctrl_j_action(key, state, ctrl_j_newline.get()) {
-                    CtrlJAction::Pass => gtk4::glib::Propagation::Proceed,
-                    CtrlJAction::Consume => {
-                        // Keep the disabled shortcut from reaching other key handlers.
-                        gtk4::glib::Propagation::Stop
+            match key_action(key, state, ctrl_j_newline.get()) {
+                KeyAction::Send => {
+                    send();
+                    gtk4::glib::Propagation::Stop
+                }
+                KeyAction::Pass => gtk4::glib::Propagation::Proceed,
+                KeyAction::InsertNewline => {
+                    if let Some(view) = view.upgrade() {
+                        view.buffer().insert_at_cursor("\n");
                     }
-                    CtrlJAction::InsertNewline => {
-                        if let Some(view) = view.upgrade() {
-                            view.buffer().insert_at_cursor("\n");
-                        }
-                        gtk4::glib::Propagation::Stop
-                    }
+                    gtk4::glib::Propagation::Stop
                 }
             }
         });
@@ -194,30 +199,49 @@ mod tests {
     use gtk4::gdk::{Key, ModifierType};
 
     #[test]
-    fn ctrl_j_newline_follows_the_setting() {
-        let ctrl = ModifierType::CONTROL_MASK;
-        assert_eq!(ctrl_j_action(Key::j, ctrl, false), CtrlJAction::Consume);
+    fn enter_sends_and_shift_or_ctrl_enter_pass() {
+        let none = ModifierType::empty();
+        assert_eq!(key_action(Key::Return, none, false), KeyAction::Send);
+        assert_eq!(key_action(Key::KP_Enter, none, false), KeyAction::Send);
         assert_eq!(
-            ctrl_j_action(Key::j, ctrl, true),
-            CtrlJAction::InsertNewline
+            key_action(Key::Return, ModifierType::SHIFT_MASK, false),
+            KeyAction::Pass
+        );
+        assert_eq!(
+            key_action(Key::Return, ModifierType::CONTROL_MASK, false),
+            KeyAction::Pass
         );
     }
 
     #[test]
-    fn ctrl_j_action_covers_shifted_j_and_passes_other_keys() {
+    fn disabled_ctrl_j_passes_so_the_input_method_can_process_it() {
+        let ctrl = ModifierType::CONTROL_MASK;
+        assert_eq!(key_action(Key::j, ctrl, false), KeyAction::Pass);
+        assert_eq!(key_action(Key::J, ctrl, false), KeyAction::Pass);
+        assert_eq!(
+            key_action(Key::J, ctrl | ModifierType::SHIFT_MASK, false),
+            KeyAction::Pass
+        );
+    }
+
+    #[test]
+    fn enabled_ctrl_j_inserts_a_newline() {
+        let ctrl = ModifierType::CONTROL_MASK;
+        assert_eq!(key_action(Key::j, ctrl, true), KeyAction::InsertNewline);
+        assert_eq!(key_action(Key::J, ctrl, true), KeyAction::InsertNewline);
+        assert_eq!(
+            key_action(Key::J, ctrl | ModifierType::SHIFT_MASK, true),
+            KeyAction::InsertNewline
+        );
+    }
+
+    #[test]
+    fn other_keys_pass() {
         let ctrl = ModifierType::CONTROL_MASK;
         assert_eq!(
-            ctrl_j_action(Key::J, ctrl | ModifierType::SHIFT_MASK, false),
-            CtrlJAction::Consume
+            key_action(Key::j, ModifierType::empty(), true),
+            KeyAction::Pass
         );
-        assert_eq!(
-            ctrl_j_action(Key::J, ctrl | ModifierType::SHIFT_MASK, true),
-            CtrlJAction::InsertNewline
-        );
-        assert_eq!(
-            ctrl_j_action(Key::j, ModifierType::empty(), true),
-            CtrlJAction::Pass
-        );
-        assert_eq!(ctrl_j_action(Key::a, ctrl, true), CtrlJAction::Pass);
+        assert_eq!(key_action(Key::a, ctrl, true), KeyAction::Pass);
     }
 }

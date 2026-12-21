@@ -2753,6 +2753,25 @@ fn handle_method(
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
+        "wait_abandoned" => {
+            // The worker side reports that its wait lapsed (timeout,
+            // auto-denial, cancellation). Only the card it names is closed,
+            // after the store re-verifies the attempt/request ownership;
+            // the reason is kept in the history event.
+            require(role, &[Role::Worker])?;
+            let request_id = param_str(params, "request_id")?;
+            let attempt_id = param_str(params, "attempt_id")?;
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let detail = params.get("detail").and_then(Value::as_str);
+            let expired = daemon
+                .lock_store()
+                .expire_abandoned_wait(request_id, attempt_id, worker_token, reason, detail)
+                .map_err(store_err)?;
+            Ok(json!({"ok": true, "expired": expired}))
+        }
         "report_result" => {
             require(role, &[Role::Worker])?;
             let attempt_id = param_str(params, "attempt_id")?;

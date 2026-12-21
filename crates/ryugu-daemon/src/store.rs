@@ -3186,6 +3186,103 @@ impl Store {
         self.inbox_answer(request_id)
     }
 
+    /// Expire a request whose wait the worker side reports as lapsed
+    /// (timeout, auto-denial, cancellation): the wait ended without an
+    /// answer, so the card must not stay open for a waiter that no longer
+    /// exists. Only a permission card lapses this way; a question or TODO
+    /// keeps the attempt-end expiry that already covers it. Ownership is
+    /// verified exactly as when reading an answer, so another attempt's
+    /// card is never touched, an already answered or expired card is left
+    /// alone (a late answer stays invalid), and cards carrying a dedupe key
+    /// can be shared by concurrent waiters, so they are never expired here.
+    /// The reason is recorded in the history event and the attempt's
+    /// waiting state is recomputed from its remaining open cards. Returns
+    /// whether the card expired.
+    pub fn expire_abandoned_wait(
+        &mut self,
+        request_id: &str,
+        attempt_id: &str,
+        capability: &str,
+        reason: &str,
+        detail: Option<&str>,
+    ) -> StoreResult<bool> {
+        let row: Option<(Option<String>, String)> = self
+            .conn
+            .query_row(
+                "SELECT attempt_id, kind FROM inbox_items WHERE request_id=?1",
+                [request_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((owner, kind)) = row else {
+            return rejected("not_found", "unknown request_id");
+        };
+        if owner.as_deref() != Some(attempt_id) {
+            return rejected("unauthorized", "request belongs to another attempt");
+        }
+        // Capability check without the slot-release condition, as when
+        // reading an answer: the waiter may lapse just as its attempt ends.
+        let hash: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT capability_hash FROM attempts WHERE id=?1",
+                [attempt_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match hash {
+            Some(h) if ct_eq(&sha256_hex(capability.as_bytes()), &h) => {}
+            _ => return rejected("unauthorized", "bad capability"),
+        }
+        if kind != "permission" {
+            return Ok(false);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE inbox_items SET status='expired', revision=revision+1
+             WHERE request_id=?1 AND attempt_id=?2 AND status='open' AND dedupe_key IS NULL
+               AND kind='permission'",
+            params![request_id, attempt_id],
+        )?;
+        if changed == 1 {
+            // Recompute the waiting state from the attempt's remaining open
+            // cards: another card still waited on keeps the attempt waiting.
+            let (permissions, questions): (i64, i64) = tx.query_row(
+                "SELECT
+                     COALESCE(SUM(kind='permission'), 0),
+                     COALESCE(SUM(kind='question'), 0)
+                 FROM inbox_items WHERE attempt_id=?1 AND status='open'",
+                [attempt_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let state = if permissions > 0 {
+                "waiting_permission"
+            } else if questions > 0 {
+                "waiting_question"
+            } else {
+                "busy"
+            };
+            tx.execute(
+                "UPDATE attempts SET agent_state=?2 WHERE id=?1 AND slot_released_at IS NULL",
+                params![attempt_id, state],
+            )?;
+            Self::event(
+                &tx,
+                "inbox_wait_lost",
+                &json!({
+                    "request_id": request_id,
+                    "attempt_id": attempt_id,
+                    "reason": reason.chars().take(64).collect::<String>(),
+                    "detail": detail.map(|d| d.chars().take(500).collect::<String>()),
+                }),
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
     pub fn mark_operation_unknown(&mut self, operation_id: &str, detail: &str) -> StoreResult<()> {
         self.conn.execute(
             "UPDATE operations SET state='unknown', detail=?2, updated_at=?3
@@ -9365,5 +9462,392 @@ mod tests {
             s.update_todo(&work, id, 1, &non_array_links, "operator")
                 .is_err()
         );
+    }
+
+    fn permission_card() -> Value {
+        json!({
+            "summary": "s",
+            "decision_needed": "d",
+            "background": "b",
+            "impact": "i",
+            "recommendation": "r",
+        })
+    }
+
+    #[test]
+    fn abandoned_wait_expires_only_the_owned_open_card() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "t");
+        let claim = s.claim_next().unwrap().unwrap();
+        let r = s
+            .ask_human(
+                Some(&claim.attempt_id),
+                Some(&claim.capability),
+                "permission",
+                &permission_card(),
+                None,
+            )
+            .unwrap();
+        let request_id = r["request_id"].as_str().unwrap().to_string();
+
+        // Another attempt, a bad capability and an unknown request are
+        // refused, and the card stays open.
+        assert!(
+            s.expire_abandoned_wait(&request_id, "att_other", &claim.capability, "timeout", None)
+                .is_err()
+        );
+        assert!(
+            s.expire_abandoned_wait(&request_id, &claim.attempt_id, "wrong", "timeout", None)
+                .is_err()
+        );
+        assert!(
+            s.expire_abandoned_wait(
+                "req_missing",
+                &claim.attempt_id,
+                &claim.capability,
+                "timeout",
+                None,
+            )
+            .is_err()
+        );
+        assert_eq!(s.inbox_answer(&request_id).unwrap()["status"], "open");
+
+        // The owner with its capability expires the card, exactly once,
+        // and the attempt leaves the waiting state as after an answer.
+        assert!(
+            s.expire_abandoned_wait(
+                &request_id,
+                &claim.attempt_id,
+                &claim.capability,
+                "timeout",
+                Some("daemon request timed out"),
+            )
+            .unwrap()
+        );
+        let answer = s.inbox_answer(&request_id).unwrap();
+        assert_eq!(answer["status"], "expired");
+        assert_eq!(answer["revision"], 2);
+        let state: String = s
+            .conn
+            .query_row(
+                "SELECT agent_state FROM attempts WHERE id=?1",
+                [&claim.attempt_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "busy");
+        assert!(
+            !s.expire_abandoned_wait(
+                &request_id,
+                &claim.attempt_id,
+                &claim.capability,
+                "timeout",
+                None,
+            )
+            .unwrap()
+        );
+        assert_eq!(s.inbox_answer(&request_id).unwrap()["revision"], 2);
+
+        // The reason is distinguishable in the history event.
+        let (kind, payload): (String, String) = s
+            .conn
+            .query_row(
+                "SELECT event_type, payload_json FROM events
+                 WHERE event_type='inbox_wait_lost' AND payload_json LIKE ?1",
+                [format!("%{request_id}%")],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "inbox_wait_lost");
+        let payload: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["reason"], "timeout");
+        assert_eq!(payload["detail"], "daemon request timed out");
+        assert_eq!(payload["attempt_id"], json!(claim.attempt_id));
+
+        // A question card is not lapse-synced: only an approval closes this
+        // way, so the report changes nothing and the attempt-end expiry
+        // still covers the card.
+        let q = s
+            .ask_human(
+                Some(&claim.attempt_id),
+                Some(&claim.capability),
+                "question",
+                &permission_card(),
+                None,
+            )
+            .unwrap();
+        let qid = q["request_id"].as_str().unwrap().to_string();
+        assert!(
+            !s.expire_abandoned_wait(&qid, &claim.attempt_id, &claim.capability, "timeout", None)
+                .unwrap()
+        );
+        assert_eq!(s.inbox_answer(&qid).unwrap()["status"], "open");
+        let state: String = s
+            .conn
+            .query_row(
+                "SELECT agent_state FROM attempts WHERE id=?1",
+                [&claim.attempt_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "waiting_question");
+        let lost: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE event_type='inbox_wait_lost'
+                 AND payload_json LIKE ?1",
+                [format!("%{qid}%")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(lost, 0);
+    }
+
+    #[test]
+    fn abandoned_wait_preserves_answered_shared_and_foreign_cards() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.set_worker_limit(WorkerLimitSetting::Manual(WorkerLimit::new(4).unwrap()))
+            .unwrap();
+        let mut ids = vec![];
+        let mut claims = vec![];
+        for (title, key) in [("a", None), ("b", None), ("c", Some("k"))] {
+            enqueue(&mut s, title);
+            let claim = s.claim_next().unwrap().unwrap();
+            let r = s
+                .ask_human(
+                    Some(&claim.attempt_id),
+                    Some(&claim.capability),
+                    "permission",
+                    &permission_card(),
+                    key,
+                )
+                .unwrap();
+            ids.push(r["request_id"].as_str().unwrap().to_string());
+            claims.push(claim);
+        }
+        // An answered card is left alone: a normal approval still works and
+        // a later lapse report cannot undo it.
+        s.answer_inbox(&ids[0], 1, &json!({"decision": "allow"}), "operator")
+            .unwrap();
+        assert!(
+            !s.expire_abandoned_wait(
+                &ids[0],
+                &claims[0].attempt_id,
+                &claims[0].capability,
+                "timeout",
+                None,
+            )
+            .unwrap()
+        );
+        assert_eq!(s.inbox_answer(&ids[0]).unwrap()["status"], "answered");
+        // A card carrying a dedupe key can be shared by concurrent
+        // waiters, so waiter loss never expires it.
+        assert!(
+            !s.expire_abandoned_wait(
+                &ids[2],
+                &claims[2].attempt_id,
+                &claims[2].capability,
+                "timeout",
+                None,
+            )
+            .unwrap()
+        );
+        assert_eq!(s.inbox_answer(&ids[2]).unwrap()["status"], "open");
+        // One attempt's lapsed wait cannot touch another attempt's card.
+        assert!(
+            s.expire_abandoned_wait(
+                &ids[1],
+                &claims[0].attempt_id,
+                &claims[0].capability,
+                "timeout",
+                None,
+            )
+            .is_err()
+        );
+        assert_eq!(s.inbox_answer(&ids[1]).unwrap()["status"], "open");
+        // The owner's own lapsed wait expires its card.
+        assert!(
+            s.expire_abandoned_wait(
+                &ids[1],
+                &claims[1].attempt_id,
+                &claims[1].capability,
+                "timeout",
+                None,
+            )
+            .unwrap()
+        );
+        assert_eq!(s.inbox_answer(&ids[1]).unwrap()["status"], "expired");
+    }
+
+    #[test]
+    fn a_late_answer_is_invalid_and_the_race_is_guarded() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "t");
+        let claim = s.claim_next().unwrap().unwrap();
+        let r = s
+            .ask_human(
+                Some(&claim.attempt_id),
+                Some(&claim.capability),
+                "permission",
+                &permission_card(),
+                None,
+            )
+            .unwrap();
+        let request_id = r["request_id"].as_str().unwrap().to_string();
+
+        // The wait lapses first: a late answer is refused and changes nothing.
+        assert!(
+            s.expire_abandoned_wait(
+                &request_id,
+                &claim.attempt_id,
+                &claim.capability,
+                "timeout",
+                None,
+            )
+            .unwrap()
+        );
+        assert!(
+            s.answer_inbox(&request_id, 2, &json!({"decision": "allow"}), "operator")
+                .is_err()
+        );
+        assert!(
+            s.answer_inbox(&request_id, 1, &json!({"decision": "allow"}), "operator")
+                .is_err()
+        );
+        let answer = s.inbox_answer(&request_id).unwrap();
+        assert_eq!(answer["status"], "expired");
+        assert_eq!(answer["revision"], 2);
+        assert!(answer["answer"].is_null());
+    }
+
+    #[test]
+    fn a_lapse_keeps_other_waits_and_updates_the_counts() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "t");
+        let claim = s.claim_next().unwrap().unwrap();
+        let mut ids = vec![];
+        for _ in 0..2 {
+            let r = s
+                .ask_human(
+                    Some(&claim.attempt_id),
+                    Some(&claim.capability),
+                    "permission",
+                    &permission_card(),
+                    None,
+                )
+                .unwrap();
+            ids.push(r["request_id"].as_str().unwrap().to_string());
+        }
+        let needs_you = |s: &Store| -> i64 {
+            s.list_spaces()
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["space_id"] == json!(d().as_str()))
+                .unwrap()["needs_you"]
+                .as_i64()
+                .unwrap()
+        };
+        let before = needs_you(&s);
+        // One of two concurrently waited cards lapses: only it closes, the
+        // other wait continues, and the attempt keeps waiting.
+        assert!(
+            s.expire_abandoned_wait(
+                &ids[0],
+                &claim.attempt_id,
+                &claim.capability,
+                "rejected:not_found",
+                None,
+            )
+            .unwrap()
+        );
+        assert_eq!(s.inbox_answer(&ids[0]).unwrap()["status"], "expired");
+        assert_eq!(s.inbox_answer(&ids[1]).unwrap()["status"], "open");
+        assert_eq!(needs_you(&s), before - 1);
+        let state: String = s
+            .conn
+            .query_row(
+                "SELECT agent_state FROM attempts WHERE id=?1",
+                [&claim.attempt_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "waiting_permission");
+        // When the last wait lapses too, the attempt leaves the waiting state.
+        assert!(
+            s.expire_abandoned_wait(
+                &ids[1],
+                &claim.attempt_id,
+                &claim.capability,
+                "timeout",
+                None,
+            )
+            .unwrap()
+        );
+        assert_eq!(needs_you(&s), before - 2);
+        let state: String = s
+            .conn
+            .query_row(
+                "SELECT agent_state FROM attempts WHERE id=?1",
+                [&claim.attempt_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "busy");
+    }
+
+    #[test]
+    fn a_lapse_preserves_an_open_question_and_keeps_waiting_on_it() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "t");
+        let claim = s.claim_next().unwrap().unwrap();
+        // A question card opened first, then a permission card, so the
+        // attempt waits on the permission.
+        let q = s
+            .ask_human(
+                Some(&claim.attempt_id),
+                Some(&claim.capability),
+                "question",
+                &permission_card(),
+                None,
+            )
+            .unwrap();
+        let qid = q["request_id"].as_str().unwrap().to_string();
+        let p = s
+            .ask_human(
+                Some(&claim.attempt_id),
+                Some(&claim.capability),
+                "permission",
+                &permission_card(),
+                None,
+            )
+            .unwrap();
+        let pid = p["request_id"].as_str().unwrap().to_string();
+
+        // The permission wait lapses: only it closes. The other open
+        // question is preserved, so the attempt keeps waiting on it.
+        assert!(
+            s.expire_abandoned_wait(&pid, &claim.attempt_id, &claim.capability, "timeout", None)
+                .unwrap()
+        );
+        assert_eq!(s.inbox_answer(&pid).unwrap()["status"], "expired");
+        let question = s.inbox_answer(&qid).unwrap();
+        assert_eq!(question["status"], "open");
+        assert_eq!(question["revision"], 1);
+        let state: String = s
+            .conn
+            .query_row(
+                "SELECT agent_state FROM attempts WHERE id=?1",
+                [&claim.attempt_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "waiting_question");
+
+        // The preserved question can still be answered normally.
+        s.answer_inbox(&qid, 1, &json!({"text": "ok"}), "operator")
+            .unwrap();
+        assert_eq!(s.inbox_answer(&qid).unwrap()["status"], "answered");
     }
 }

@@ -5,7 +5,8 @@
 //! from the environment the daemon set at spawn time.
 
 use ryugu_client::{
-    Connection, ConnectionProfile, Endpoint, call_endpoint, local_socket_path, new_operation_id,
+    ClientError, Connection, ConnectionProfile, Endpoint, call_endpoint, local_socket_path,
+    new_operation_id,
 };
 use ryugu_core::agents::Agent;
 use ryugu_core::skills;
@@ -207,11 +208,12 @@ fn op_timeout(method: &str) -> Duration {
     }
 }
 
-fn worker(method: &str, mut params: Value) -> Result<Value, String> {
-    let attempt = std::env::var("RYUGU_ATTEMPT_ID")
-        .map_err(|_| "RYUGU_ATTEMPT_ID is not set (worker context required)".to_string())?;
-    let capability =
-        std::env::var("RYUGU_CAPABILITY").map_err(|_| "RYUGU_CAPABILITY is not set".to_string())?;
+fn worker_full(method: &str, mut params: Value) -> Result<Value, ClientError> {
+    let attempt = std::env::var("RYUGU_ATTEMPT_ID").map_err(|_| {
+        ClientError::InvalidProfile("RYUGU_ATTEMPT_ID is not set (worker context required)".into())
+    })?;
+    let capability = std::env::var("RYUGU_CAPABILITY")
+        .map_err(|_| ClientError::InvalidProfile("RYUGU_CAPABILITY is not set".into()))?;
     params["attempt_id"] = json!(attempt);
     let socket_path =
         std::env::var("RYUGU_SOCKET").map_or_else(|_| local_socket_path(), PathBuf::from);
@@ -224,7 +226,11 @@ fn worker(method: &str, mut params: Value) -> Result<Value, String> {
     } else {
         Duration::from_secs(10)
     };
-    call_endpoint(&endpoint, "worker", method, &params, timeout).map_err(|e| e.to_string())
+    call_endpoint(&endpoint, "worker", method, &params, timeout)
+}
+
+fn worker(method: &str, params: Value) -> Result<Value, String> {
+    worker_full(method, params).map_err(|e| e.to_string())
 }
 
 /// The space a command works in: `--space`, else `RYUGU_SPACE`. `None`
@@ -1037,11 +1043,12 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
                 params["dedupe_key"] = json!(k);
             }
             let question = params["kind"] == "question";
+            let permission = params["kind"] == "permission";
             let r = worker("ask_human", params)?;
             let request_id = r["request_id"].as_str().unwrap_or("").to_string();
             println!("{request_id}");
             if opts.contains_key("wait") {
-                let answer = wait_answer(&request_id)?;
+                let answer = wait_answer(&request_id, permission)?;
                 if answer["status"] == "answered" && question {
                     let _ = worker("answer_received", json!({"request_id":request_id}));
                 }
@@ -1198,13 +1205,55 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
     }
 }
 
-fn wait_answer(request_id: &str) -> Result<Value, String> {
-    // Poll in bounded server-side waits; no implicit approval on timeout.
+fn wait_answer(request_id: &str, report_lapse: bool) -> Result<Value, String> {
+    wait_answer_by(request_id, worker_full, report_lapse).map_err(|e| e.to_string())
+}
+
+/// Poll in bounded server-side waits; no implicit approval on timeout.
+/// A wait that ends in an error is reported as lapsed so the card does not
+/// stay open for a waiter that no longer exists — this client exits on any
+/// `wait_answer` error instead of retrying. Only errors that name the lapse
+/// are reported: a daemon rejection or this client's own timeout. Transport
+/// errors are not reported, so a temporary disconnection is never mistaken
+/// for an auto-denial; the attempt-end expiry still covers those cards.
+/// A report also needs a living process: a hook that Vibe kills at the
+/// hooks.toml timeout, or that any external signal kills, sends nothing,
+/// and the attempt-end expiry closes those cards too.
+/// `report_lapse` is set only for permission waits: a question card is not
+/// lapse-synced and keeps the attempt-end expiry.
+fn wait_answer_by(
+    request_id: &str,
+    call: impl Fn(&str, Value) -> Result<Value, ClientError>,
+    report_lapse: bool,
+) -> Result<Value, ClientError> {
     loop {
-        let r = worker(
+        let r = match call(
             "wait_answer",
             json!({"request_id": request_id, "timeout_ms": 20_000}),
-        )?;
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                if !report_lapse {
+                    return Err(e);
+                }
+                let reason = match &e {
+                    ClientError::Daemon { code, .. } => format!("rejected:{code}"),
+                    ClientError::Timeout => "timeout".to_string(),
+                    _ => return Err(e),
+                };
+                // Best effort: if the daemon is unreachable the report
+                // fails and the attempt-end expiry still covers the card.
+                let _ = call(
+                    "wait_abandoned",
+                    json!({
+                        "request_id": request_id,
+                        "reason": reason,
+                        "detail": e.to_string(),
+                    }),
+                );
+                return Err(e);
+            }
+        };
         if r["status"] != "open" {
             return Ok(r);
         }
@@ -1410,7 +1459,7 @@ fn simulated_worker() -> Result<(), String> {
         }),
     )?;
     let request_id = r["request_id"].as_str().unwrap_or("").to_string();
-    let answer = wait_answer(&request_id)?;
+    let answer = wait_answer(&request_id, true)?;
     let decision = answer["answer"]["decision"].as_str().unwrap_or("");
     if decision == "allow" {
         std::fs::write(
@@ -1817,7 +1866,7 @@ fn inbox_decision(data: &Value) -> Option<Value> {
         json!({"kind": "permission", "payload": payload}),
     )
     .ok()?;
-    let answer = wait_answer(r["request_id"].as_str().unwrap_or("")).ok()?;
+    let answer = wait_answer(r["request_id"].as_str().unwrap_or(""), true).ok()?;
     let inner = if answer.get("answer").is_some() {
         &answer["answer"]
     } else {
@@ -3752,5 +3801,113 @@ mod tests {
         assert!(prompt.contains("\"type\":\"detail_config\""));
         assert!(prompt.contains("input.space"));
         assert!(prompt.contains("default_repo_path"));
+    }
+
+    #[test]
+    fn a_lapsed_wait_is_reported_but_poll_cycles_and_disconnects_are_not() {
+        use std::cell::{Cell, RefCell};
+
+        // A normal poll cycle: open, open, answered. No lapse is reported.
+        let calls: RefCell<Vec<(String, Value)>> = RefCell::new(vec![]);
+        let polls = Cell::new(0);
+        let call = |method: &str, params: Value| -> Result<Value, ClientError> {
+            calls.borrow_mut().push((method.to_string(), params));
+            if method == "wait_abandoned" {
+                return Ok(json!({"ok": true}));
+            }
+            polls.set(polls.get() + 1);
+            if polls.get() < 3 {
+                Ok(json!({"status": "open"}))
+            } else {
+                Ok(json!({"status": "answered", "answer": {"decision": "allow"}}))
+            }
+        };
+        let r = wait_answer_by("req_1", call, true).unwrap();
+        assert_eq!(r["status"], "answered");
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 3);
+        assert!(calls.iter().all(|(m, _)| m == "wait_answer"));
+        drop(calls);
+
+        // A worker-side timeout after one poll boundary: the lapse is
+        // reported once, with the reason, and the error still propagates.
+        let calls: RefCell<Vec<(String, Value)>> = RefCell::new(vec![]);
+        let polls = Cell::new(0);
+        let call = |method: &str, params: Value| -> Result<Value, ClientError> {
+            calls.borrow_mut().push((method.to_string(), params));
+            if method == "wait_abandoned" {
+                return Ok(json!({"ok": true}));
+            }
+            polls.set(polls.get() + 1);
+            if polls.get() == 1 {
+                Ok(json!({"status": "open"}))
+            } else {
+                Err(ClientError::Timeout)
+            }
+        };
+        let e = wait_answer_by("req_1", call, true).unwrap_err();
+        assert_eq!(e.to_string(), "daemon request timed out");
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2].0, "wait_abandoned");
+        assert_eq!(calls[2].1["request_id"], "req_1");
+        assert_eq!(calls[2].1["reason"], "timeout");
+        assert!(calls[2].1["detail"].as_str().unwrap().contains("timed out"));
+        drop(calls);
+
+        // A daemon rejection is reported with its code.
+        let calls: RefCell<Vec<(String, Value)>> = RefCell::new(vec![]);
+        let call = |method: &str, params: Value| -> Result<Value, ClientError> {
+            calls.borrow_mut().push((method.to_string(), params));
+            if method == "wait_abandoned" {
+                return Ok(json!({"ok": true}));
+            }
+            Err(ClientError::Daemon {
+                code: "not_found".to_string(),
+                message: "unknown request_id".to_string(),
+            })
+        };
+        assert!(wait_answer_by("req_1", call, true).is_err());
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].0, "wait_abandoned");
+        assert_eq!(calls[1].1["reason"], "rejected:not_found");
+        drop(calls);
+
+        // A temporary disconnection is not mistaken for an auto-denial:
+        // no lapse is reported, and the error still propagates.
+        let calls: RefCell<Vec<(String, Value)>> = RefCell::new(vec![]);
+        let call = |method: &str, params: Value| -> Result<Value, ClientError> {
+            calls.borrow_mut().push((method.to_string(), params));
+            Err(ClientError::Disconnected)
+        };
+        assert!(wait_answer_by("req_1", call, true).is_err());
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "wait_answer");
+        drop(calls);
+
+        // A failing lapse report is best effort: the original error wins.
+        let call = |method: &str, _params: Value| -> Result<Value, ClientError> {
+            if method == "wait_abandoned" {
+                Err(ClientError::Disconnected)
+            } else {
+                Err(ClientError::Timeout)
+            }
+        };
+        let e = wait_answer_by("req_1", call, true).unwrap_err();
+        assert!(matches!(e, ClientError::Timeout));
+
+        // A wait that is not an approval never reports a lapse, so a
+        // question card keeps the attempt-end expiry.
+        let calls: RefCell<Vec<(String, Value)>> = RefCell::new(vec![]);
+        let call = |method: &str, params: Value| -> Result<Value, ClientError> {
+            calls.borrow_mut().push((method.to_string(), params));
+            Err(ClientError::Timeout)
+        };
+        assert!(wait_answer_by("req_1", call, false).is_err());
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "wait_answer");
     }
 }

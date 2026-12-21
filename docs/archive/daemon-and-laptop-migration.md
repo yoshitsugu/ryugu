@@ -1,5 +1,7 @@
 # Why Ryugu Needs a Daemon and How to Switch Operator Devices
 
+> Status: archived record. Kept as written at the time; the daemon and remote GUI described here are now implemented (see [application-structure.md](../application-structure.md)). Version numbers below predate the 0.1.0 version pin.
+
 Target version: Ryugu v0.15.1  
 Status: The daemon and the Phase 1A/1B remote GUI are implemented. Phase 0 verification on a real desktop/laptop, real SSH, and real Rex is not yet complete, and the decision to offer this as a supported feature is conditional on that verification.
 

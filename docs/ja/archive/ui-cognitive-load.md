@@ -1,9 +1,11 @@
 # Ryugu の画面が人に残している負荷の調査
 
+> 状態: 当時の記録（2026-12-15 時点の調査）。そのまま保存しています。現在の設計は [philosophy.md](../philosophy.md) と [application-structure.md](../application-structure.md) を参照してください。
+
 2026-12-15 時点の main(`7213232`)を対象にした調査と改善案。
 表の「今の Ryugu」と負荷の推計、見つかった問題は、改善前の状態を指す。
 改善案の 1〜3 は実装した。結果は「実装した改善と確認結果」に書く。
-設計の背景は [HUMAN-ATTENTION.md](HUMAN-ATTENTION.md) にある。
+設計の背景は [philosophy.md](../philosophy.md) にある。
 
 ## 調べ方
 

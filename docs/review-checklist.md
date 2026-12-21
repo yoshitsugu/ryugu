@@ -1,5 +1,7 @@
 # Ryugu self-review checklist
 
+> Status: current working checklist. Japanese version: [ja/review-checklist.md](ja/review-checklist.md).
+
 Review against these points during and after implementation. Background
 knowledge this is based on:
 

@@ -1,5 +1,7 @@
 # Running Ryugu
 
+> Status: current user guide. Japanese version: [ja/running.md](ja/running.md).
+
 [First run](../README.md#try-the-demo) · [Claude Code](#use-claude-code-for-real-requests) · [Interactive terminals](#interactive-terminals) · [Remote Chief](#connect-to-another-chief) · [Worker limits](#worker-limits) · [Safety](#safety-model)
 
 ## Use Claude Code for real requests
@@ -142,7 +144,7 @@ The prompts Ryugu ships are agent skills built into `ryugu-cli`:
 | Skill | Content |
 |---|---|
 | `ryugu-chief` | `chief.md`, the prompt of a Chief chat turn, and `digest.md`, the prompt of a report summary |
-| `ryugu-collect` | How a [collection task](USAGE-FLOWS.md#collect-todos-on-a-schedule) reports TODO candidates and awaited replies |
+| `ryugu-collect` | How a [collection task](archive/usage-flows.md#collect-todos-on-a-schedule) reports TODO candidates and awaited replies |
 
 Ryugu works without installing them. Install them to read or change them:
 
@@ -221,7 +223,7 @@ To make every Claude Code worker interactive, set `"backend": "rex"` and
 config. Approvals and results still go through Ryugu. If Claude Code asks
 whether to trust a repository, review the prompt in the terminal yourself.
 Ryugu reports a worker that has not started after a minute. See
-[Rex integration](REX-INTEGRATION.md#implemented-interactive-claude-code-workers).
+[Rex integration](application-structure.md).
 
 To keep print mode as the default and let Chief choose interactive
 mode per task, configure both commands in `worker_cmds`.
@@ -258,7 +260,7 @@ Use **Back to overview** to return to the task without closing its terminal.
 
 Each daemon has one Chief. Add a connection profile per daemon and
 switch using the GUI connection menu. Follow the
-[SSH and token setup](WSL2-WINDOWS.md#6-place-the-operator-token-and-connection-profile)
+[SSH and token setup](wsl2-windows.md#6-place-the-operator-token-and-connection-profile)
 on the client. Copy [the profile template](../packaging/profile.example.json)
 to `~/.config/ryugu/profiles/desktop.json` and adjust the SSH host and
 remote socket. Keep the matching operator token private (mode 0600).

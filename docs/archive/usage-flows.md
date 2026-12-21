@@ -1,6 +1,8 @@
 # Ryugu daily usage flows
 
-For current controls and shortcuts, see [Daily controls](../README.md#daily-controls).
+> Status: archived record. Kept as written at the time; panel names and flows may be outdated. Current guides: [running.md](../running.md), [philosophy.md](../philosophy.md).
+
+For current controls and shortcuts, see [Daily controls](../../README.md#daily-controls).
 Some examples below use older panel names. Open **Chat with Chief** with Alt+M
 for reception and **Workers & queue** with Alt+5 for the full inbox and queue.
 
@@ -386,5 +388,5 @@ spaces.
    the same operation ID to avoid duplicate execution. Inbox answers and
    terminal input are not resent automatically; refresh and check the state.
 
-See `docs/REMOTE-GUI-DESIGN.md` for initial profile setup and token
+See `docs/application-structure.md` for initial profile setup and token
 revocation.

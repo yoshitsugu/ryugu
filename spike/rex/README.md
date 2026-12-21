@@ -51,7 +51,7 @@ or settings, but session names and paths may be included.
 
 ## Next implementation (after the spike passes)
 
-The design memo is `../../docs/REX-INTEGRATION.md`.
+The design memo is `../../docs/application-structure.md`.
 Key points: one Rex block per attempt, state via OSC 7501 events,
 structured cards remain authoritative via `ryugu-cli ask-human`, and
 permission answers go through the Claude Code hook rather than key sends.

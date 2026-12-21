@@ -1,5 +1,7 @@
 # Using the Ryugu Remote GUI from WSL2 on a Windows Laptop
 
+> Status: current setup guide. Japanese version: [ja/wsl2-windows.md](ja/wsl2-windows.md).
+
 On a Windows laptop, run the Linux Ryugu GUI on Arch Linux under WSL2 and
 display it on the Windows desktop through WSLg. Keep the manager,
 `ryugu-daemon`, SQLite, and workers on the desktop PC. Do not start the

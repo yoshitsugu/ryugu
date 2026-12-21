@@ -130,7 +130,9 @@ impl Data {
         if let Some(key) = history {
             let tasks = value["tasks"].as_array().cloned().unwrap_or_default();
             let requests = value["requests"].as_array().cloned().unwrap_or_default();
-            changed |= tasks != self.tasks || requests != self.requests;
+            // A new key alone redraws too: a request's revision is only in
+            // the snapshot, and its block is drawn from there.
+            changed |= tasks != self.tasks || requests != self.requests || key != self.history_key;
             self.tasks = tasks;
             self.requests = requests;
             self.history_key = key;
@@ -453,7 +455,7 @@ fn facts(snap: &Value, worker_id: &str) -> Facts {
         .into_iter()
         .flatten()
         .filter(|i| i["task_id"].as_str().is_some_and(|id| ids.contains(id)))
-        .map(|i| json!([i["request_id"], i["status"]]))
+        .map(|i| json!([i["request_id"], i["status"], i["revision"]]))
         .collect();
     let history_key = json!([
         tasks
@@ -975,8 +977,8 @@ impl View {
         self.list.append(&row);
     }
 
-    /// A permission or question raised during the work. Answers stay on
-    /// Today, so this only leads there.
+    /// A permission or question raised during the work. An open permission
+    /// request of this space is answered here; other requests lead to Today.
     fn request_row(&self, ui: &Rc<Ui>, request: &Value) {
         let kind = match request["kind"].as_str() {
             Some("permission") => tr!("権限の確認", "Permission"),
@@ -1003,13 +1005,24 @@ impl View {
         let title = text_label(&head);
         title.add_css_class("brief-note");
         block.append(&title);
-        block.append(&text_label(request["summary"].as_str().unwrap_or_default()));
-        if request["status"] == "open"
-            && request["kind"] != "todo"
-            && let Some(id) = request["request_id"].as_str()
-        {
-            let go = gtk4::Button::with_label(tr!("「今日」で答える →", "Answer on Today →"));
+        let open = request["status"] == "open" && !todo;
+        let id = request["request_id"].as_str().unwrap_or_default();
+        // The row as Today shows it now, with the revision the answer binds.
+        let row = open
+            .then(|| answerable(&ui.state.borrow().snapshot, id).cloned())
+            .flatten();
+        if let Some(row) = row {
+            permission_block(ui, &block, &row);
+            self.list.append(&block);
+            return;
+        }
+        let summary = text_label(request["summary"].as_str().unwrap_or_default());
+        block.append(&summary);
+        if open && !id.is_empty() {
+            let go = gtk4::Button::with_label(tr!("回答する", "Answer"));
             daily::compact_action(&go);
+            // Set off from the request text, which sits 2 px above it.
+            go.set_margin_top(8);
             let weak = Rc::downgrade(ui);
             let id = id.to_owned();
             go.connect_clicked(move |_| {
@@ -1034,12 +1047,136 @@ impl View {
     }
 }
 
+/// An open permission request of this space, answered where it stands:
+/// framed, the action and its context as Today shows them, then the
+/// two answers. The answer is bound to the revision drawn.
+fn permission_block(ui: &Rc<Ui>, block: &gtk4::Box, row: &Value) {
+    block.add_css_class("pending-request");
+    let payload = &row["payload"];
+    let summary = text_label(payload["summary"].as_str().unwrap_or_default());
+    summary.set_selectable(true);
+    block.append(&summary);
+    for (name, key) in [
+        (tr!("操作", "Action"), "decision_needed"),
+        (tr!("背景", "Background"), "background"),
+        (tr!("影響", "Impact"), "impact"),
+        (tr!("提案", "Proposal"), "recommendation"),
+    ] {
+        let Some(value) = payload[key].as_str().filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let detail = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let label = gtk4::Label::new(Some(name));
+        label.add_css_class("brief-note");
+        label.set_xalign(0.);
+        label.set_valign(gtk4::Align::Start);
+        let text = text_label(value);
+        text.set_selectable(true);
+        text.set_hexpand(true);
+        // Only the background steps back; the rest is what is decided.
+        if key == "background" {
+            text.add_css_class("pending-detail");
+        }
+        detail.append(&label);
+        detail.append(&text);
+        block.append(&detail);
+    }
+    let note = text_label(tr!(
+        "この依頼だけに適用します。操作と対象を確認してください。",
+        "Applies only to this request. Check the action and its target."
+    ));
+    note.set_margin_top(4);
+    block.append(&note);
+    // Today's labels and order, from the left, neither one favoured.
+    let answers = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    answers.set_halign(gtk4::Align::Start);
+    for (decision, text) in [
+        ("deny", tr!("拒否する", "Deny")),
+        ("allow", tr!("今回の操作を許可する", "Allow once")),
+    ] {
+        // Today's answer buttons; allowing, usually the riskier answer,
+        // in the danger color.
+        let button = gtk4::Button::with_label(text);
+        daily::compact_action(&button);
+        if decision == "allow" {
+            button.add_css_class("risky-answer");
+        }
+        let args = permission_answer(row, decision);
+        let weak = Rc::downgrade(ui);
+        let line = answers.downgrade();
+        button.connect_clicked(move |_| {
+            let Some(ui) = weak.upgrade() else { return };
+            if !still_current(&ui.state.borrow().snapshot, &args) {
+                super::set_status(
+                    &ui,
+                    tr!(
+                        "この確認は表示後に変わりました。最新の表示を確認してください",
+                        "This request changed after it was shown. Check the latest view"
+                    ),
+                );
+                return;
+            }
+            let Some(answers) = line.upgrade() else {
+                return;
+            };
+            // Off while it is sent, so a second press cannot land on
+            // whatever comes next; back on only if the daemon explicitly
+            // refused. An unknown outcome (reply lost) stays off: the next
+            // snapshot reconciles the row, and a retry would be refused anyway.
+            answers.set_sensitive(false);
+            let back = line.clone();
+            let sent = daily::answer_inbox(&ui, args.clone(), move |outcome| {
+                if outcome == daily::SubmitOutcome::Rejected
+                    && let Some(line) = back.upgrade()
+                {
+                    line.set_sensitive(true);
+                }
+            });
+            if !sent {
+                answers.set_sensitive(true);
+            }
+        });
+        answers.append(&button);
+    }
+    block.append(&answers);
+}
+
+/// Whether the answer `args` was built for is still open, at the revision
+/// it was drawn at, in the space shown.
+fn still_current(snap: &Value, args: &Value) -> bool {
+    let id = args["request_id"].as_str().unwrap_or_default();
+    answerable(snap, id).is_some_and(|row| row["revision"] == args["expected_revision"])
+}
+
+/// The open request `request_id` as the snapshot's inbox holds it: the
+/// open requests of the space shown, which Today lists.
+fn inbox_row<'a>(snap: &'a Value, request_id: &str) -> Option<&'a Value> {
+    snap["inbox"]
+        .as_array()?
+        .iter()
+        .find(|i| i["request_id"] == request_id)
+}
+
+/// The open permission request `request_id` of the space shown, which is
+/// answered in place. Other kinds take input that only Today has.
+fn answerable<'a>(snap: &'a Value, request_id: &str) -> Option<&'a Value> {
+    inbox_row(snap, request_id).filter(|row| row["kind"] == "permission")
+}
+
+/// The `answer_inbox` params for a permission decision, bound to the
+/// revision of the row drawn, as Today's buttons are.
+fn permission_answer(row: &Value, decision: &str) -> Value {
+    json!({
+        "request_id": row["request_id"],
+        "expected_revision": row["revision"],
+        "answer": {"decision": decision},
+    })
+}
+
 /// Whether Today can show `request_id`: the snapshot's inbox holds the open
 /// requests of the space shown.
 fn on_today(snap: &Value, request_id: &str) -> bool {
-    snap["inbox"]
-        .as_array()
-        .is_some_and(|items| items.iter().any(|i| i["request_id"] == request_id))
+    inbox_row(snap, request_id).is_some()
 }
 
 /// Transcript text can hold NUL, which GTK's C strings cannot.
@@ -1371,6 +1508,10 @@ mod tests {
         let mut elsewhere = snap.clone();
         elsewhere["inbox"].as_array_mut().unwrap().remove(1);
         assert_eq!(facts(&elsewhere, "w").history_key, key);
+        // Changed while open: its block is drawn again.
+        let mut revised = snap.clone();
+        revised["inbox"][0]["revision"] = json!(2);
+        assert_ne!(facts(&revised, "w").history_key, key);
         let mut finished = snap.clone();
         finished["tasks"][0]["status"] = json!("failed");
         assert_ne!(facts(&finished, "w").history_key, key);
@@ -1453,6 +1594,11 @@ mod tests {
         assert!(d.absorb(&gone, Read::After, Some("k2".into()), true, 2));
         assert_eq!(d.entries, Vec::<Value>::new());
         assert_eq!((d.tasks.len(), d.history_key.as_str()), (1, "k2"));
+        // The same history under a new key, as when only a request's
+        // revision moved, is drawn again from the snapshot.
+        let same = json!({"title":"w","host":"local","available":false,"tasks":[{"task_id":"t"}]});
+        assert!(d.absorb(&same, Read::After, Some("k3".into()), true, 3));
+        assert!(!d.absorb(&same, Read::After, Some("k3".into()), true, 4));
     }
 
     #[test]
@@ -1562,6 +1708,36 @@ mod tests {
         assert!(permanent(&daemon("invalid_argument")));
         assert!(permanent(&daemon("not_found")));
         assert!(permanent(&daemon("unauthorized")));
+    }
+
+    #[test]
+    fn a_permission_answer_binds_the_revision_drawn() {
+        let snap = json!({"inbox":[
+            {"request_id":"p","kind":"permission","revision":3,"payload":{}},
+            {"request_id":"q","kind":"question","revision":1},
+        ]});
+        let row = answerable(&snap, "p").unwrap();
+        assert_eq!(
+            permission_answer(row, "allow"),
+            json!({"request_id":"p","expected_revision":3,"answer":{"decision":"allow"}})
+        );
+        assert_eq!(permission_answer(row, "deny")["answer"]["decision"], "deny");
+        // A question takes input that only Today has.
+        assert!(answerable(&snap, "q").is_none());
+        assert!(answerable(&snap, "p").is_some());
+    }
+
+    #[test]
+    fn an_answer_goes_only_to_the_request_as_drawn() {
+        let drawn = permission_answer(
+            &json!({"request_id":"p","kind":"permission","revision":3}),
+            "allow",
+        );
+        let at = |revision: i64| json!({"inbox":[{"request_id":"p","kind":"permission","revision":revision}]});
+        assert!(still_current(&at(3), &drawn));
+        // Changed since it was drawn, or answered and gone.
+        assert!(!still_current(&at(4), &drawn));
+        assert!(!still_current(&json!({"inbox":[]}), &drawn));
     }
 
     #[test]

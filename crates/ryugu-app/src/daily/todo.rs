@@ -1,8 +1,8 @@
 //! A personal TODO: Markdown preview of its detail, and an editor whose
 //! draft outlives redraws and space switches.
 use super::{
-    Panel, Rc, Ui, Value, Vertical, action_in, button, field, items, json, label, redraw,
-    submit_then,
+    Panel, Rc, SubmitOutcome, Ui, Value, Vertical, action_in, button, field, items, json, label,
+    redraw, submit_then,
 };
 use gtk4::prelude::*;
 
@@ -320,19 +320,34 @@ fn editor(ui: &Rc<Ui>, row: &Value, id: &str) {
             )
         };
         let id = save_id.clone();
-        let close = move |ui: &Rc<Ui>| {
+        if fields.is_empty() {
             ui.daily.todo_edits.borrow_mut().remove(&id);
             redraw(ui);
-        };
-        if fields.is_empty() {
-            close(ui);
             return;
         }
+        let submitted_revision = revision.clone();
+        let ui_weak = Rc::downgrade(ui);
         submit_then(
             ui,
             "update_todo",
             json!({"request_id":save_id,"expected_revision":revision,"fields":fields,"space":space}),
-            close,
+            move |outcome| {
+                if outcome != SubmitOutcome::Taken {
+                    return;
+                }
+                if let Some(ui) = ui_weak.upgrade() {
+                    let unchanged = ui
+                        .daily
+                        .todo_edits
+                        .borrow()
+                        .get(&id)
+                        .is_some_and(|d| d.revision == submitted_revision);
+                    if unchanged {
+                        ui.daily.todo_edits.borrow_mut().remove(&id);
+                        redraw(&ui);
+                    }
+                }
+            },
         );
     });
     save.set_sensitive(!stale && !draft.title.trim().is_empty());

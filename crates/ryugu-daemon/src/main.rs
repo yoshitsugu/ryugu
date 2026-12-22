@@ -1376,10 +1376,11 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         let d = Arc::clone(&daemon);
         std::thread::spawn(move || {
             for attempt in receiver {
-                if let Err(reason) = digest::summarize(&d, &attempt) {
-                    eprintln!("manager digest unavailable: {reason}");
-                }
-                lock_unpoisoned(&d.digest_pending, "digest pending").remove(&attempt);
+                // `run_one` catches a summarizer panic so this thread
+                // survives and the pending entry is always cleared.
+                digest::run_one(&d.digest_pending, &attempt, || {
+                    digest::summarize(&d, &attempt)
+                });
             }
         });
     }

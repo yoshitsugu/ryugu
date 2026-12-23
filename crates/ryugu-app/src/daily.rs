@@ -664,7 +664,11 @@ fn submit_then(
                 set_status(&target, &message);
             }
         }
-        force_refresh(&target);
+        // Nothing was queued for Unsent, and an immediate refresh would
+        // likely hit the same full queue and overwrite this status.
+        if outcome != SubmitOutcome::Unsent {
+            force_refresh(&target);
+        }
     });
     true
 }

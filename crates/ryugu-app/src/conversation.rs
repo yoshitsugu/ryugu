@@ -1132,8 +1132,11 @@ fn permission_block(ui: &Rc<Ui>, block: &gtk4::Box, row: &Value) {
             // Off while it is sent, so a second press cannot land on
             // whatever comes next; back on if the daemon explicitly refused
             // or the request was never queued. An unknown outcome (reply
-            // lost) stays off: the next snapshot reconciles the row, and a
-            // retry would be refused anyway.
+            // lost) stays off: if the daemon took the answer the row closes
+            // on its own, and if it did not, the buttons stay off until the
+            // tab is reopened or the space changes, since an unchanged
+            // request does not redraw the row. A retry would be refused
+            // anyway if the answer was taken.
             answers.set_sensitive(false);
             let back = line.clone();
             let sent = daily::answer_inbox(&ui, args.clone(), move |outcome| {

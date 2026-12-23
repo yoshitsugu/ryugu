@@ -648,14 +648,20 @@ fn submit_then(
         match result {
             Ok(_) => set_status(&target, tr!("保存しました", "Saved")),
             Err(e) => {
-                mark_request_error(&target, &e);
-                set_status(
-                    &target,
-                    &tr_format!(
+                // QueueFull says nothing about connection health; the
+                // request never left the client.
+                if outcome != SubmitOutcome::Unsent {
+                    mark_request_error(&target, &e);
+                }
+                let message = if outcome == SubmitOutcome::Unsent {
+                    tr_format!("送信されませんでした　{e}", "Not sent: {e}")
+                } else {
+                    tr_format!(
                         "保存結果を再確認します　{e}",
                         "Checking whether changes were saved: {e}"
-                    ),
-                );
+                    )
+                };
+                set_status(&target, &message);
             }
         }
         force_refresh(&target);

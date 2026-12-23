@@ -308,7 +308,7 @@ fn editor(ui: &Rc<Ui>, row: &Value, id: &str) {
     let save_id = id.to_owned();
     let source = row.clone();
     let save = button(ui, &slot(), tr!("保存", "Save"), true, move |ui| {
-        let (fields, revision, space) = {
+        let (fields, revision, space, sent_now) = {
             let edits = ui.daily.todo_edits.borrow();
             let Some(draft) = edits.get(&save_id) else {
                 return;
@@ -317,6 +317,7 @@ fn editor(ui: &Rc<Ui>, row: &Value, id: &str) {
                 draft.changes(&source),
                 draft.revision.clone(),
                 draft.space.clone(),
+                draft.now.clone(),
             )
         };
         let id = save_id.clone();
@@ -341,7 +342,7 @@ fn editor(ui: &Rc<Ui>, row: &Value, id: &str) {
                         .todo_edits
                         .borrow()
                         .get(&id)
-                        .is_some_and(|d| d.revision == submitted_revision);
+                        .is_some_and(|d| d.revision == submitted_revision && d.now == sent_now);
                     if unchanged {
                         ui.daily.todo_edits.borrow_mut().remove(&id);
                         redraw(&ui);

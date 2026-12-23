@@ -16,6 +16,7 @@ use crate::provider::ProviderExt as _;
 use adw::prelude::BreakpointBinExt;
 use gtk4::prelude::*;
 use gtk4::{Box as Panel, Orientation::Vertical};
+use ryugu_client::ClientError;
 
 fn page_names() -> [&'static str; 4] {
     [
@@ -32,6 +33,8 @@ pub(super) enum SubmitOutcome {
     Taken,
     /// The daemon explicitly refused it.
     Rejected,
+    /// The request was never queued, so nothing was sent.
+    Unsent,
     /// The reply was lost or timed out; the outcome is unknown.
     Unknown,
 }
@@ -632,6 +635,7 @@ fn submit_then(
         // sent since, even in this space again.
         let outcome = match &result {
             Ok(_) => SubmitOutcome::Taken,
+            Err(ClientError::QueueFull) => SubmitOutcome::Unsent,
             Err(e) if e.is_transport() => SubmitOutcome::Unknown,
             Err(_) => SubmitOutcome::Rejected,
         };

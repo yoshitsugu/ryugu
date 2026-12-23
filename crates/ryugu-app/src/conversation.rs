@@ -259,6 +259,16 @@ pub(super) fn close(ui: &Ui) {
     }
 }
 
+/// Redraws the open tab from the data it holds, for reconnect cleanup:
+/// the cleared callbacks would have turned the answer buttons back on,
+/// and a read that changes nothing never re-renders.
+pub(super) fn redraw(ui: &Rc<Ui>) {
+    let Some(view) = ui.conversation.borrow().clone() else {
+        return;
+    };
+    view.render(ui, false);
+}
+
 /// The worker whose conversation is on screen, if the tab is showing.
 fn shown_worker(ui: &Ui) -> Option<String> {
     let view = ui.conversation.borrow().clone()?;

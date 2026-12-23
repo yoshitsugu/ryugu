@@ -3091,6 +3091,26 @@ fn manager_enqueue_host<'a>(action: &'a Value, placement_host: &'a str) -> Optio
     }
 }
 
+/// Run one claimed manager turn, converting a panic into an error.
+///
+/// The manager thread is the only consumer of claimed turns, and a
+/// turn is marked `running` before this runs. Without this guard a
+/// panic while handling the manager command's output would kill the
+/// thread, leave that turn `running` forever, and silently stop
+/// every later turn while the daemon kept listening. Converting the
+/// panic to `Err` lets the caller record it and finish the turn as
+/// failed; the turn is never retried automatically, so actions
+/// already applied before the panic are not replayed. Catching the
+/// unwind is safe here because no lock is held across the call —
+/// the store lock is only taken inside for single reads/writes and
+/// recovers from poisoning via `lock_unpoisoned`.
+fn run_manager_turn(run: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(result) => result,
+        Err(_) => Err("manager turn panicked; continuing".into()),
+    }
+}
+
 fn manager_loop(daemon: &Daemon) {
     loop {
         let turn = {
@@ -3099,7 +3119,7 @@ fn manager_loop(daemon: &Daemon) {
         };
         match turn {
             Ok(Some(turn)) => {
-                let result = run_reception_inner(daemon, &turn);
+                let result = run_manager_turn(|| run_reception_inner(daemon, &turn));
                 let mut store = daemon.lock_store();
                 if let Err(error) = &result {
                     let _ = store.add_reception_message(
@@ -4694,6 +4714,22 @@ mod tests {
         assert!(!mutex.is_poisoned());
         *lock_unpoisoned(&mutex, "test") += 1;
         assert_eq!(*mutex.lock().unwrap(), 42);
+    }
+
+    #[test]
+    fn panicking_manager_turn_becomes_an_error_and_later_turns_still_run() {
+        // The caller finishes a turn as failed on `Err`, so a panic
+        // must surface as one instead of killing the manager thread
+        // with the claimed turn stuck in `running`.
+        assert_eq!(
+            run_manager_turn(|| panic!("simulated manager panic")),
+            Err("manager turn panicked; continuing".into())
+        );
+        assert_eq!(run_manager_turn(|| Ok(())), Ok(()));
+        assert_eq!(
+            run_manager_turn(|| Err("command".into())),
+            Err("command".into())
+        );
     }
 
     #[test]

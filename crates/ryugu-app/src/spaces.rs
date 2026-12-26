@@ -899,10 +899,10 @@ fn append_space_actions(
         }),
     );
     mute.set_tooltip_text(Some(tr!(
-        "ミュートすると完了の緑の印と通知を非表示にします。失敗や要対応の通知は届きます。",
-        "A muted space shows no green dot and sends no notice when work is \
-         done. Failures still send a notice, and what needs you still shows \
-         its number and sends one."
+        "ミュートすると、完了したときにスペースのボタンへ付く緑の丸と通知を出しません。失敗や要対応の通知は届きます。",
+        "A muted space shows no green dot on its button and sends no notice \
+         when work is done. Failures still send a notice, and what needs you \
+         still shows its number and sends one."
     )));
     let ui2 = Rc::clone(ui);
     let id2 = id.clone();

@@ -2814,8 +2814,9 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
             .and_then(|worker_id| worker_names.get(worker_id))
             .map_or("unassigned", String::as_str);
         let mut title = esc(t["title"].as_str().unwrap_or(""));
+        // Bold alone says unseen: a dot here would sit next to the status mark.
         if attention::task_unseen(t) {
-            title = format!(r#"<span foreground="@unseen">•</span> <b>{title}</b>"#);
+            title = format!("<b>{title}</b>");
         }
         let status = if t["status"] == "queued" {
             tr_format!(
@@ -2875,8 +2876,6 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
                     " · {blocked_n} blocked"
                 ));
             }
-            // The mark sits on the first line, which a long task title on
-            // the second line cannot push out of view.
             let unseen = attention::worker_unseen(&w);
             let mut title = esc(w["title"].as_str().unwrap_or(""));
             if w["standby"] == true {
@@ -2896,7 +2895,7 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
                     "{}
 <span foreground=\"@muted\" size=\"small\">{}{badges}</span>",
                     if unseen {
-                        format!("<b>{title}</b> <span foreground=\"@unseen\">•</span>")
+                        format!("<b>{title}</b>")
                     } else {
                         title
                     },

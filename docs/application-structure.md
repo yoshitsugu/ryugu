@@ -879,8 +879,11 @@ Keep text, accents, and diff colors in the shared palette in
 - Ghost/inline actions have no border or fill until hover.
 - Attention cues use two colors outside the sea-blue accent: amber
   for what waits on the operator (a 2px left bar on the row and
-  the waiting time) and green for an unseen result. Selection
-  wins over the amber bar. A seen result is dimmed, except while selected.
+  the waiting time) and green for something new in a space (the dot on
+  its button). In the queue and worker lists a bold title alone marks an
+  unseen result, because the status mark beside it is already green when
+  the work is done. Selection wins over the amber bar. A seen result is
+  dimmed, except while selected.
 
 ### Clipping
 

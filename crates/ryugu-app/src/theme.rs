@@ -159,41 +159,40 @@ mod tests {
         palette(dark).find(|(name, _)| *name == role).unwrap().1
     }
 
+    // Red, green and blue, each from 0 to 1.
+    fn channels(role: &str, dark: bool) -> [f64; 3] {
+        let hex = color(role, dark);
+        [1, 3, 5].map(|at| f64::from(u8::from_str_radix(&hex[at..at + 2], 16).unwrap()) / 255.)
+    }
+
+    // What `alpha(@ryugu_tint, share)` looks like over a background.
+    fn tinted(background: [f64; 3], tint: [f64; 3], share: f64) -> [f64; 3] {
+        [0, 1, 2].map(|n| background[n] * (1. - share) + tint[n] * share)
+    }
+
     // WCAG 2 relative luminance and contrast ratio.
-    fn luminance(hex: &str) -> f64 {
-        let channel = |at: usize| {
-            let value = f64::from(u8::from_str_radix(&hex[at..at + 2], 16).unwrap()) / 255.;
+    fn luminance(channels: [f64; 3]) -> f64 {
+        let [red, green, blue] = channels.map(|value| {
             if value <= 0.04045 {
                 value / 12.92
             } else {
                 ((value + 0.055) / 1.055).powf(2.4)
             }
-        };
-        0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5)
+        });
+        0.2126 * red + 0.7152 * green + 0.0722 * blue
     }
 
-    fn contrast(foreground: &str, background: &str) -> f64 {
+    fn contrast(foreground: [f64; 3], background: [f64; 3]) -> f64 {
         let a = luminance(foreground) + 0.05;
         let b = luminance(background) + 0.05;
         a.max(b) / a.min(b)
-    }
-
-    // What `alpha(@ryugu_tint, share)` looks like over a background.
-    fn tinted(background: &str, tint: &str, share: f64) -> String {
-        let channel =
-            |hex: &str, at: usize| f64::from(u8::from_str_radix(&hex[at..at + 2], 16).unwrap());
-        [1, 3, 5].iter().fold("#".to_owned(), |mut mixed, &at| {
-            let value = channel(background, at) * (1. - share) + channel(tint, at) * share;
-            write!(mixed, "{:02x}", value.round() as u8).unwrap();
-            mixed
-        })
     }
 
     fn assert_contrast(foregrounds: &[&str], backgrounds: &[&str], least: f64) {
         for dark in [false, true] {
             for foreground in foregrounds {
                 for background in backgrounds {
-                    let ratio = contrast(color(foreground, dark), color(background, dark));
+                    let ratio = contrast(channels(foreground, dark), channels(background, dark));
                     assert!(
                         ratio >= least,
                         "{foreground} on {background} (dark: {dark}) is {ratio:.2}, below {least}"
@@ -252,9 +251,9 @@ mod tests {
                     ("red", 0.05, &["red"]),
                     ("red", 0.10, &["red"]),
                 ] {
-                    let background = tinted(color(ground, dark), color(tint, dark), share);
+                    let background = tinted(channels(ground, dark), channels(tint, dark), share);
                     for foreground in foregrounds {
-                        let ratio = contrast(color(foreground, dark), &background);
+                        let ratio = contrast(channels(foreground, dark), background);
                         assert!(
                             ratio >= 4.5,
                             "{foreground} on {share} {tint} over {ground} (dark: {dark}) is {ratio:.2}"

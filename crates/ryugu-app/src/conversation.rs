@@ -514,7 +514,7 @@ impl View {
         language::bind(&thinking, |b| {
             b.set_label(tr!("思考を表示", "Show thinking"));
         });
-        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         bar.set_margin_top(8);
         // The tab strip's buttons sit 1 px in from the page edge.
         bar.set_margin_end(1);
@@ -1010,6 +1010,7 @@ impl View {
         {
             let go = gtk4::Button::with_label(tr!("「今日」で答える →", "Answer on Today →"));
             daily::compact_action(&go);
+            go.add_css_class("edge-action");
             let weak = Rc::downgrade(ui);
             let id = id.to_owned();
             go.connect_clicked(move |_| {

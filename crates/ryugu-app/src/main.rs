@@ -236,7 +236,7 @@ row:hover { background-color: @ryugu_hover; }
 }
 .reply-activity .reply-dot:nth-child(2) { animation-delay: 150ms; }
 .reply-activity .reply-dot:nth-child(3) { animation-delay: 300ms; }
-spinner.working { -gtk-icon-size: 12px; color: @ryugu_cyan; }
+spinner.working { -gtk-icon-size: 12px; color: @ryugu_secondary; }
 .status-dot { min-width: 6px; min-height: 6px; border-radius: 50%; background: @ryugu_muted; }
 .status-dot.done { background: @ryugu_green; }
 .status-dot.waiting { background: @ryugu_orange; }
@@ -246,7 +246,7 @@ spinner.working { -gtk-icon-size: 12px; color: @ryugu_cyan; }
 row.needs-you { border-left: 2px solid @ryugu_orange; }
 row.seen-finished:not(:selected) { opacity: 0.62; }
 row:selected {
-    background-color: alpha(@ryugu_accent, 0.14);
+    background-color: @ryugu_daily_selected;
     border-left: 2px solid @ryugu_accent;
 }
 row label, .detail, .diff-code {
@@ -262,6 +262,7 @@ entry:focus-within {
     border-color: @ryugu_accent; outline: none;
     box-shadow: inset 0 0 0 1px alpha(@ryugu_accent, 0.55);
 }
+label.dim-label, row label.subtitle, entry > text > placeholder { color: @ryugu_muted; opacity: 1; }
 button {
     background-color: @ryugu_control; color: @ryugu_secondary;
     border: 1px solid @ryugu_border; border-radius: 4px; box-shadow: none;
@@ -270,18 +271,14 @@ button {
 button:hover { background-color: @ryugu_rule; color: @ryugu_strong; }
 button:disabled { color: @ryugu_disabled; background-color: @ryugu_panel; }
 button.suggested-action {
-    background-color: #7142b5; color: #ffffff; border-color: #7142b5;
+    background-color: @ryugu_accent; color: @ryugu_daily_ink; border-color: @ryugu_accent;
 }
-button.suggested-action:hover { background-color: #8152c5; }
-button.allow-action {
-    background-color: #176b3a; color: #dcf5ec; border-color: #2b7a63;
-}
-button.allow-action:hover { background-color: #207d47; }
+button.suggested-action:hover { background-color: @ryugu_accent_hover; }
 button.destructive-action {
-    background-color: alpha(@ryugu_red, 0.12); color: @ryugu_red;
-    border-color: alpha(@ryugu_red, 0.38);
+    background-color: alpha(@ryugu_red, 0.05); color: @ryugu_red;
+    border-color: @ryugu_red;
 }
-button.destructive-action:hover { background-color: alpha(@ryugu_red, 0.2); }
+button.destructive-action:hover { background-color: alpha(@ryugu_red, 0.1); }
 paned > separator { background-color: @ryugu_rule; min-width: 1px; }
 scrollbar { background-color: transparent; }
 scrollbar slider { background-color: @ryugu_track; border-radius: 4px; min-width: 5px; }
@@ -328,7 +325,8 @@ button.status-action {
     font-size: 11px; padding: 0 8px; min-height: 24px;
 }
 notebook { background-color: transparent; border: none; }
-notebook stack { background-color: @ryugu_surface; border: none; }
+/* Only the pages: worker rows hold a stack too, and show the selection color. */
+notebook > stack { background-color: @ryugu_surface; border: none; }
 notebook header { background-color: transparent; border: none; }
 notebook tab {
     background-color: transparent; color: @ryugu_muted; border: none;
@@ -371,7 +369,7 @@ popover contents {
 }
 .diff-list row.diff-add { background-color: @ryugu_added; }
 .diff-list row.diff-del { background-color: @ryugu_removed; }
-.diff-list row:selected { background-color: alpha(@ryugu_accent, 0.18); }
+.diff-list row:selected { background-color: @ryugu_daily_selected; }
 .diff-code.added { color: @ryugu_green; }
 .diff-code.removed { color: @ryugu_red; }
 .diff-code.hunk { color: @ryugu_accent; }
@@ -393,7 +391,11 @@ button.tab-close {
 }
 button.tab-close:hover { color: @ryugu_strong; background-color: transparent; }
 button.linklike:hover { color: @ryugu_accent; background-color: transparent; }
-spinbutton { background-color: @ryugu_control; color: @ryugu_secondary; border-radius: 4px; min-height: 22px; padding: 2px 8px; }
+spinbutton {
+    background-color: @ryugu_control; color: @ryugu_secondary;
+    border: 1px solid @ryugu_border; border-radius: 4px; min-height: 22px; padding: 2px 8px;
+}
+spinbutton > button { background-color: transparent; border: none; }
 dropdown > button {
     background-color: @ryugu_control; color: @ryugu_text;
     border: 1px solid @ryugu_border; border-radius: 4px; box-shadow: none;
@@ -435,7 +437,7 @@ button.space-add:hover { color: @ryugu_strong; border-color: @ryugu_muted; }
     font-family: sans-serif; font-size: 10px; font-weight: 700;
 }
 .space-dot {
-    background-color: @ryugu_blue; border: 2px solid @ryugu_frame; border-radius: 6px;
+    background-color: @ryugu_unseen; border: 2px solid @ryugu_frame; border-radius: 6px;
     min-width: 6px; min-height: 6px;
 }
 button.space-swatch {
@@ -456,6 +458,7 @@ button.pane-title-button:disabled { color: @ryugu_muted; background-color: trans
 .command-text { color: @ryugu_secondary; font-family: monospace; font-size: 11px; }
 .error-text { color: @ryugu_red; font-family: sans-serif; font-size: 13px; }
 .text-area { border: 1px solid @ryugu_border; border-radius: 4px; }
+.text-area:focus-within { border-color: @ryugu_accent; }
 .text-area textview, .text-area text { background-color: @ryugu_control; color: @ryugu_text; }
 .daily button.flat.conversation-tool {
     background-color: transparent; border-color: transparent; box-shadow: none;
@@ -1316,7 +1319,7 @@ fn build_ui(app: &adw::Application) {
             "Sidecar blocks in selected worker session"
         )));
     });
-    let tab_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    let tab_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let adopt_btn = gtk4::Button::with_label("⇲");
     adopt_btn.add_css_class("inline-action");
     adopt_btn.set_height_request(28);
@@ -2658,7 +2661,7 @@ fn rebuild_chat(ui: &Rc<Ui>, snap: &Value) {
     for m in messages {
         let is_manager = m["role"] == "reception";
         let (who, color) = match m["role"].as_str() {
-            Some("user") => (tr!("❯ あなた", "❯ you"), "@cyan"),
+            Some("user") => (tr!("❯ あなた", "❯ you"), "@secondary"),
             Some("reception") => (
                 provider::chief_label(snap["reception_label"].as_str()),
                 "@accent",
@@ -2811,8 +2814,9 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
             .and_then(|worker_id| worker_names.get(worker_id))
             .map_or("unassigned", String::as_str);
         let mut title = esc(t["title"].as_str().unwrap_or(""));
+        // Bold alone says unseen: a dot here would sit next to the status mark.
         if attention::task_unseen(t) {
-            title = format!(r#"<span foreground="@blue">•</span> <b>{title}</b>"#);
+            title = format!("<b>{title}</b>");
         }
         let status = if t["status"] == "queued" {
             tr_format!(
@@ -2872,8 +2876,6 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
                     " · {blocked_n} blocked"
                 ));
             }
-            // The mark sits on the first line, which a long task title on
-            // the second line cannot push out of view.
             let unseen = attention::worker_unseen(&w);
             let mut title = esc(w["title"].as_str().unwrap_or(""));
             if w["standby"] == true {
@@ -2893,7 +2895,7 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
                     "{}
 <span foreground=\"@muted\" size=\"small\">{}{badges}</span>",
                     if unseen {
-                        format!("<b>{title}</b> <span foreground=\"@blue\">•</span>")
+                        format!("<b>{title}</b>")
                     } else {
                         title
                     },
@@ -4954,10 +4956,8 @@ fn update_detail(ui: &Rc<Ui>) {
         ui.deny_btn.set_sensitive(is_permission && can_mutate(ui));
         if is_permission {
             ui.allow_btn.add_css_class("allow-action");
-            ui.deny_btn.add_css_class("destructive-action");
         } else {
             ui.allow_btn.remove_css_class("allow-action");
-            ui.deny_btn.remove_css_class("destructive-action");
         }
         ui.answer_entry.set_sensitive(!is_permission);
         ui.send_btn.set_sensitive(!is_permission && can_mutate(ui));
@@ -4966,7 +4966,6 @@ fn update_detail(ui: &Rc<Ui>) {
     ui.allow_btn.set_sensitive(false);
     ui.deny_btn.set_sensitive(false);
     ui.allow_btn.remove_css_class("allow-action");
-    ui.deny_btn.remove_css_class("destructive-action");
     ui.answer_entry.set_sensitive(false);
     ui.send_btn.set_sensitive(false);
     if let Some(task_id) = &st.selected_task

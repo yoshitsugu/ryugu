@@ -153,6 +153,7 @@ impl Daily {
         });
         back.set_halign(gtk4::Align::Start);
         back.add_css_class("flat");
+        back.add_css_class("edge-action");
         let weak_index = index_stack.downgrade();
         let weak = detail_stack.downgrade();
         back.connect_clicked(move |_| {

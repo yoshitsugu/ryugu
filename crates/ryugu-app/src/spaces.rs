@@ -899,8 +899,8 @@ fn append_space_actions(
         }),
     );
     mute.set_tooltip_text(Some(tr!(
-        "ミュートすると完了の青い印と通知を非表示にします。失敗や要対応の通知は届きます。",
-        "A muted space shows no blue dot and sends no notice when work is \
+        "ミュートすると完了の緑の印と通知を非表示にします。失敗や要対応の通知は届きます。",
+        "A muted space shows no green dot and sends no notice when work is \
          done. Failures still send a notice, and what needs you still shows \
          its number and sends one."
     )));

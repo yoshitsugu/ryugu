@@ -1,5 +1,6 @@
-//! Surface colors sampled from the Rex for Mac light and dark hero images
-//! at <https://www.superlogical.com/rex>. Adjusted text and accents for small labels.
+//! Shared colors, built on the Digital Agency Design System (DADS) palette:
+//! `@digital-go-jp/design-tokens`, <https://design.digital.go.jp/dads/foundations/color/>.
+//! The theme color is its Light Blue, for the sea.
 use gtk4::prelude::*;
 use libadwaita::{ColorScheme, StyleManager};
 use std::fmt::Write as _;
@@ -40,38 +41,42 @@ impl Theme {
 }
 
 // Role, light, dark. GTK CSS and Pango spans share these values.
+//
+// Light values are DADS tokens; the trailing comments name them. DADS defines no
+// dark scheme, so dark text and marks use the lighter steps of the same hues, and
+// values marked "mixed" blend its grays or black with Light Blue 1200 (#00234b).
 const COLORS: &[(&str, &str, &str)] = &[
-    ("daily_frame", "#f5f1f9", "#100f17"),
-    ("daily_panel", "#faf8fc", "#16151f"),
-    ("daily_surface", "#ffffff", "#191821"),
-    ("daily_header", "#f7f4fa", "#1c1a26"),
-    ("daily_control", "#f2edf7", "#24212f"),
-    ("daily_selected", "#ede2fc", "#37294d"),
-    ("daily_rule", "#e3dfe6", "#34303f"),
-    ("daily_border", "#d1cdd7", "#443e52"),
-    ("daily_dim", "#655f72", "#aaa5bb"),
-    ("daily_ink", "#ffffff", "#211332"),
-    ("frame", "#f7f2f8", "#0b0e15"),
-    ("panel", "#f9f7fa", "#15181f"),
-    ("surface", "#ffffff", "#161920"),
-    ("control", "#ffffff", "#1f222a"),
-    ("hover", "#edeaf0", "#292d36"),
-    ("rule", "#e3dfe6", "#252932"),
-    ("border", "#d1cdd7", "#383e49"),
-    ("track", "#dedce5", "#3b404b"),
-    ("text", "#20232c", "#e5e9ef"),
-    ("strong", "#10131a", "#f7f9fc"),
-    ("secondary", "#454a56", "#c1c8d3"),
-    ("muted", "#626875", "#9ba3b1"),
-    ("disabled", "#888b96", "#737b89"),
-    ("accent", "#7241bb", "#bd94f5"),
-    ("cyan", "#007582", "#46c7d2"),
-    ("blue", "#1b63b9", "#77baff"),
-    ("green", "#12723a", "#69d987"),
-    ("orange", "#a54b10", "#ff9f68"),
-    ("red", "#b52940", "#ff8698"),
-    ("added", "#e3f3e8", "#1b2b21"),
-    ("removed", "#fce8eb", "#2f1e24"),
+    ("daily_frame", "#f0f9ff", "#0a1119"), // Light Blue 50 / mixed
+    ("daily_panel", "#ffffff", "#0e1823"), // White / mixed
+    ("daily_surface", "#ffffff", "#111d2b"), // White / mixed
+    ("daily_header", "#ffffff", "#111d2b"), // White / mixed
+    ("daily_control", "#f2f2f2", "#212d3b"), // Gray 50 / mixed
+    ("daily_selected", "#dcf0ff", "#00316a"), // Light Blue 100 / 1100
+    ("daily_rule", "#e6e6e6", "#2a3a4c"),  // Gray 100 / mixed
+    ("daily_border", "#7f7f7f", "#767676"), // Gray 500 / 536
+    ("daily_dim", "#666666", "#b3b3b3"),   // Gray 600 / 300
+    ("daily_ink", "#ffffff", "#00234b"),   // White / Light Blue 1200
+    ("frame", "#f0f9ff", "#0a1119"),       // Light Blue 50 / mixed
+    ("panel", "#ffffff", "#0e1823"),       // White / mixed
+    ("surface", "#ffffff", "#111d2b"),     // White / mixed
+    ("control", "#ffffff", "#212d3b"),     // White / mixed
+    ("hover", "#f2f2f2", "#1f344c"),       // Gray 50 / mixed
+    ("rule", "#e6e6e6", "#2a3a4c"),        // Gray 100 / mixed
+    ("border", "#7f7f7f", "#767676"),      // Gray 500 / 536
+    ("track", "#cccccc", "#4d4d4d"),       // Gray 200 / 700
+    ("text", "#333333", "#e6e6e6"),        // Gray 800 / 100
+    ("strong", "#1a1a1a", "#ffffff"),      // Gray 900 / White
+    ("secondary", "#4d4d4d", "#cccccc"),   // Gray 700 / 200
+    ("muted", "#666666", "#b3b3b3"),       // Gray 600 / 300
+    ("disabled", "#949494", "#7f7f7f"),    // Gray 420 / 500
+    ("accent", "#0055ad", "#57b8ff"),      // Light Blue 900 / 400
+    ("accent_hover", "#00428c", "#97d3ff"), // Light Blue 1000 / 300
+    ("unseen", "#197a4b", "#71c598"),      // Green 800 / 300
+    ("green", "#197a4b", "#71c598"),       // Green 800 / 300
+    ("orange", "#ac3e00", "#ffa66d"),      // Orange 900 / 300
+    ("red", "#ce0000", "#ff9696"),         // Red 900 / 300
+    ("added", "#e6f5ec", "#11352f"),       // Green 50 / mixed
+    ("removed", "#fdeeee", "#3a131c"),     // Red 50 / mixed
 ];
 
 fn palette(dark: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -145,7 +150,78 @@ mod tests {
             let text = r#"<span foreground="@muted">@muted #161920 &lt;span</span>"#;
             let result = resolve(text, dark);
             assert!(result.contains(">@muted #161920 &lt;span</span>"));
-            assert!(result.contains(if dark { "#9ba3b1" } else { "#626875" }));
+            assert!(result.contains(if dark { "#b3b3b3" } else { "#666666" }));
         }
+    }
+
+    fn color(role: &str, dark: bool) -> &'static str {
+        palette(dark).find(|(name, _)| *name == role).unwrap().1
+    }
+
+    // WCAG 2 relative luminance and contrast ratio.
+    fn luminance(hex: &str) -> f64 {
+        let channel = |at: usize| {
+            let value = f64::from(u8::from_str_radix(&hex[at..at + 2], 16).unwrap()) / 255.;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5)
+    }
+
+    fn contrast(foreground: &str, background: &str, dark: bool) -> f64 {
+        let a = luminance(color(foreground, dark)) + 0.05;
+        let b = luminance(color(background, dark)) + 0.05;
+        a.max(b) / a.min(b)
+    }
+
+    fn assert_contrast(foregrounds: &[&str], backgrounds: &[&str], least: f64) {
+        for dark in [false, true] {
+            for foreground in foregrounds {
+                for background in backgrounds {
+                    let ratio = contrast(foreground, background, dark);
+                    assert!(
+                        ratio >= least,
+                        "{foreground} on {background} (dark: {dark}) is {ratio:.2}, below {least}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_and_control_borders_meet_the_design_system_contrast() {
+        let surfaces = [
+            "daily_frame",
+            "daily_panel",
+            "daily_surface",
+            "daily_control",
+            "daily_selected",
+            "frame",
+            "panel",
+            "surface",
+            "control",
+            "hover",
+        ];
+        let text = [
+            "text",
+            "strong",
+            "secondary",
+            "muted",
+            "daily_dim",
+            "accent",
+            "unseen",
+            "green",
+            "orange",
+            "red",
+        ];
+        assert_contrast(&text, &surfaces, 4.5);
+        assert_contrast(&["daily_ink"], &["accent", "accent_hover"], 4.5);
+        assert_contrast(&["green"], &["added"], 4.5);
+        assert_contrast(&["red"], &["removed"], 4.5);
+        let grounds = ["daily_frame", "daily_panel", "daily_surface"];
+        assert_contrast(&["daily_border", "border"], &grounds, 3.);
     }
 }

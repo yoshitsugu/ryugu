@@ -805,7 +805,7 @@ Derived sizes:
   square, 6px from either side of the rail. The squares are 8px apart, so
   the buttons are 12px apart. A 2px contrasting bar left of the button marks the
   shown space. The square's top right corner holds a 16px
-  amber count of what needs you, or a 10px blue dot for something new.
+  amber count of what needs you, or a 10px green dot for something new.
   A muted space's button is drawn at 45% opacity and shows no dot; its
   count stays at full strength. Right-click, the Menu key or Shift+F10
   opens the space's menu, which hangs to the right of the button.
@@ -844,7 +844,13 @@ Settings → Theme applies System (default), Light or Dark immediately.
 The choice persists as `theme` in `~/.config/ryugu/app.json`. System
 follows the desktop preference reported by libadwaita.
 
-The light and dark surfaces are based on the [Rex for Mac screenshots](https://www.superlogical.com/rex).
+Colors come from the [Digital Agency Design System](https://design.digital.go.jp/dads/foundations/color/)
+(DADS). The theme color is its Light Blue, for the sea. DADS defines no dark
+scheme: dark text and marks use lighter steps of the same hues, and dark
+surfaces are Ryugu's own mix of DADS grays and Light Blue 1200.
+Text keeps a contrast of at least 4.5:1, and borders of buttons and entries
+3:1; a test in `theme.rs` checks both. Lines between rows stay fainter than
+DADS asks, so that the selection and the attention cues stand out.
 Keep text, accents, and diff colors in the shared palette in
 `crates/ryugu-app/src/theme.rs` so GTK styles and Pango labels switch together.
 
@@ -854,11 +860,17 @@ Keep text, accents, and diff colors in the shared palette in
 - Depth 0: manager, workers, queue, and inbox panes.
 - Depth +1: entries, buttons, checked tabs, file headers, and hover states.
 - Primary emphasis is reserved for the main send action and focus/selection.
-  Allow and Deny use semantic colors at secondary emphasis.
+  Allow, usually the riskier answer, uses red at secondary emphasis; Deny
+  stays neutral.
+- A strong border means the box can be pressed or typed in. Boxes that only
+  show something use the faint rule color.
+- Keyboard focus on buttons and rows is the DADS black and yellow ring.
+  Text entries keep a thin accent border, because they hold focus all the
+  time while typing.
 - Ghost/inline actions have no border or fill until hover.
-- Attention cues use two colors outside the violet accent: amber
+- Attention cues use two colors outside the sea-blue accent: amber
   for what waits on the operator (a 2px left bar on the row and
-  the waiting time) and blue for an unseen result. Selection
+  the waiting time) and green for an unseen result. Selection
   wins over the amber bar. A seen result is dimmed, except while selected.
 
 ### Clipping

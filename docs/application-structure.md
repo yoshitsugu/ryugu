@@ -862,7 +862,8 @@ Keep text, accents, and diff colors in the shared palette in
 - Depth 0: manager, workers, queue, and inbox panes.
 - Depth +1: entries, buttons, checked tabs, file headers, and hover states.
 - In the light theme all three depths are white: borders, rule lines, and the
-  gray of buttons and hover states show the step. In dark each depth has its own shade.
+  gray of buttons and hover states show the step. In dark each depth has its
+  own shade.
 - Primary emphasis is reserved for the main send action and selection.
   In the detail pane, Allow, usually the riskier answer, uses red at secondary
   emphasis; Deny stays neutral.
@@ -870,11 +871,11 @@ Keep text, accents, and diff colors in the shared palette in
   show something use the faint rule color; popovers and tooltips float above
   other content and keep the strong one.
 - Keyboard focus on buttons, check boxes, tabs, expanders, rows, and text
-  and number entries is the DADS black and yellow ring, which GTK hides after a few
-  seconds. The ring sits outside the control, or inside where the edge of a
-  list, a pane, or the window would cut it. A text entry also has a thin
-  accent border for as long as it has focus. Diff rows are too low for the
-  ring and use a thin accent outline.
+  and number entries is the DADS black and yellow ring, which GTK hides
+  after a few seconds. The ring sits outside the control, or inside where
+  the edge of a list, a pane, or the window would cut it. A text entry also
+  has a thin accent border for as long as it has focus. Diff rows are too
+  low for the ring and use a thin accent outline.
 - Ghost/inline actions have no border or fill until hover.
 - Attention cues use two colors outside the sea-blue accent: amber
   for what waits on the operator (a 2px left bar on the row and

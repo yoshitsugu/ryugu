@@ -91,6 +91,12 @@ pub fn definitions(dark: bool) -> String {
     for (role, color) in palette(dark) {
         writeln!(css, "@define-color ryugu_{role} {color};").unwrap();
     }
+    // What libadwaita draws itself: check marks, switches and selected text.
+    css.push_str(
+        "@define-color accent_bg_color @ryugu_accent;\n\
+         @define-color accent_fg_color @ryugu_daily_ink;\n\
+         @define-color accent_color @ryugu_accent;\n",
+    );
     css
 }
 
@@ -188,14 +194,25 @@ mod tests {
         a.max(b) / a.min(b)
     }
 
-    fn assert_contrast(foregrounds: &[&str], backgrounds: &[&str], least: f64) {
+    // `tint` is a color and its share, drawn over the backgrounds.
+    fn assert_contrast(
+        foregrounds: &[&str],
+        backgrounds: &[&str],
+        tint: Option<(&str, f64)>,
+        least: f64,
+    ) {
         for dark in [false, true] {
-            for foreground in foregrounds {
-                for background in backgrounds {
-                    let ratio = contrast(channels(foreground, dark), channels(background, dark));
+            for name in backgrounds {
+                let ground = channels(name, dark);
+                let background = tint.map_or(ground, |(role, share)| {
+                    tinted(ground, channels(role, dark), share)
+                });
+                for foreground in foregrounds {
+                    let ratio = contrast(channels(foreground, dark), background);
                     assert!(
                         ratio >= least,
-                        "{foreground} on {background} (dark: {dark}) is {ratio:.2}, below {least}"
+                        "{foreground} on {name}, tint {tint:?} (dark: {dark}) is {ratio:.2}, \
+                         below {least}"
                     );
                 }
             }
@@ -204,17 +221,16 @@ mod tests {
 
     #[test]
     fn text_and_control_borders_meet_the_design_system_contrast() {
-        let surfaces = [
+        let grounds = [
             "daily_frame",
             "daily_panel",
             "daily_surface",
+            "daily_header",
             "daily_control",
-            "daily_selected",
             "frame",
             "panel",
             "surface",
             "control",
-            "hover",
         ];
         let text = [
             "text",
@@ -228,54 +244,57 @@ mod tests {
             "orange",
             "red",
         ];
-        assert_contrast(&text, &surfaces, 4.5);
-        assert_contrast(&["daily_ink"], &["accent", "accent_hover"], 4.5);
-        assert_contrast(&["green"], &["added"], 4.5);
-        assert_contrast(&["red"], &["removed"], 4.5);
+        assert_contrast(&text, &grounds, None, 4.5);
+        assert_contrast(&text, &["daily_selected", "hover"], None, 4.5);
+        assert_contrast(&["text", "strong"], &["rule"], None, 4.5);
+        assert_contrast(&["daily_ink"], &["accent", "accent_hover"], None, 4.5);
+        assert_contrast(&["green", "muted", "accent"], &["added"], None, 4.5);
+        assert_contrast(&["red", "muted", "accent"], &["removed"], None, 4.5);
+        assert_contrast(&["daily_border", "border"], &grounds, None, 3.);
+    }
+
+    // The tints the styles draw behind text, and the text on them.
+    const TINTS: &[(&str, f64, &[&str])] = &[
+        ("accent", 0.08, &["text", "secondary", "daily_dim", "red"]),
+        (
+            "accent",
+            0.10,
+            &["text", "secondary", "daily_dim", "accent"],
+        ),
+        ("accent", 0.14, &["accent"]),
+        ("red", 0.05, &["red"]),
+        ("red", 0.10, &["red"]),
+    ];
+
+    #[test]
+    fn text_on_tints_meets_the_design_system_contrast() {
         let grounds = [
             "daily_frame",
             "daily_panel",
             "daily_surface",
-            "daily_control",
             "frame",
             "panel",
             "surface",
-            "control",
         ];
-        assert_contrast(&["daily_border", "border"], &grounds, 3.);
+        for &(tint, share, text) in TINTS {
+            assert_contrast(text, &grounds, Some((tint, share)), 4.5);
+        }
     }
 
-    // The tints the styles draw behind text: hovered buttons and rows, and the
-    // red of Allow and of destructive buttons.
     #[test]
-    fn text_on_tints_meets_the_design_system_contrast() {
-        for dark in [false, true] {
-            for ground in [
-                "daily_frame",
-                "daily_panel",
-                "daily_surface",
-                "frame",
-                "panel",
-                "surface",
-            ] {
-                for (tint, share, foregrounds) in [
-                    (
-                        "accent",
-                        0.10,
-                        &["text", "secondary", "daily_dim", "accent"][..],
-                    ),
-                    ("red", 0.05, &["red"]),
-                    ("red", 0.10, &["red"]),
-                ] {
-                    let background = tinted(channels(ground, dark), channels(tint, dark), share);
-                    for foreground in foregrounds {
-                        let ratio = contrast(channels(foreground, dark), background);
-                        assert!(
-                            ratio >= 4.5,
-                            "{foreground} on {share} {tint} over {ground} (dark: {dark}) is {ratio:.2}"
-                        );
-                    }
-                }
+    fn every_tint_in_the_styles_is_checked() {
+        // The line inside a focused entry has no text on it.
+        const WITHOUT_TEXT: (&str, f64) = ("accent", 0.55);
+        for css in [crate::CSS, include_str!("daily/style.css")] {
+            for part in css.split("alpha(@ryugu_").skip(1) {
+                let (tint, rest) = part.split_once(',').unwrap();
+                let share: f64 = rest.split(')').next().unwrap().trim().parse().unwrap();
+                let known = TINTS
+                    .iter()
+                    .map(|&(role, share, _)| (role, share))
+                    .chain([WITHOUT_TEXT])
+                    .any(|(role, known)| role == tint && (known - share).abs() < 1e-9);
+                assert!(known, "add alpha(@ryugu_{tint}, {share}) to TINTS");
             }
         }
     }

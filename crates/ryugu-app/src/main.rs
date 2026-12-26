@@ -262,6 +262,7 @@ entry:focus-within {
     border-color: @ryugu_accent; outline: none;
     box-shadow: inset 0 0 0 1px alpha(@ryugu_accent, 0.55);
 }
+label.dim-label, row label.subtitle, entry > text > placeholder { color: @ryugu_muted; opacity: 1; }
 button {
     background-color: @ryugu_control; color: @ryugu_secondary;
     border: 1px solid @ryugu_border; border-radius: 4px; box-shadow: none;
@@ -324,9 +325,8 @@ button.status-action {
     font-size: 11px; padding: 0 8px; min-height: 24px;
 }
 notebook { background-color: transparent; border: none; }
-notebook stack { background-color: @ryugu_surface; border: none; }
-/* Worker rows hold a stack too; it must not hide the selection color. */
-notebook row stack { background-color: transparent; }
+/* Only the pages: worker rows hold a stack too, and show the selection color. */
+notebook > stack { background-color: @ryugu_surface; border: none; }
 notebook header { background-color: transparent; border: none; }
 notebook tab {
     background-color: transparent; color: @ryugu_muted; border: none;
@@ -391,7 +391,11 @@ button.tab-close {
 }
 button.tab-close:hover { color: @ryugu_strong; background-color: transparent; }
 button.linklike:hover { color: @ryugu_accent; background-color: transparent; }
-spinbutton { background-color: @ryugu_control; color: @ryugu_secondary; border-radius: 4px; min-height: 22px; padding: 2px 8px; }
+spinbutton {
+    background-color: @ryugu_control; color: @ryugu_secondary;
+    border: 1px solid @ryugu_border; border-radius: 4px; min-height: 22px; padding: 2px 8px;
+}
+spinbutton > button { background-color: transparent; border: none; }
 dropdown > button {
     background-color: @ryugu_control; color: @ryugu_text;
     border: 1px solid @ryugu_border; border-radius: 4px; box-shadow: none;
@@ -1315,7 +1319,7 @@ fn build_ui(app: &adw::Application) {
             "Sidecar blocks in selected worker session"
         )));
     });
-    let tab_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    let tab_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let adopt_btn = gtk4::Button::with_label("⇲");
     adopt_btn.add_css_class("inline-action");
     adopt_btn.set_height_request(28);

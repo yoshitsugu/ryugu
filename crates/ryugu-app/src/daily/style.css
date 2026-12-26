@@ -95,18 +95,28 @@ button.compact-action, .daily button.compact-action, .daily menubutton.reminder-
 .daily button.allow-action:hover { background: alpha(@ryugu_red,0.10); }
 
 /* Keyboard focus is the design system's black and yellow ring, which must not
-   change. GTK sets :focus-visible on every ancestor too, so buttons and rows
-   also need :focus. Scrolled lists clip what sticks out, so the ring goes
-   inside there. Diff rows are too low for it and keep a thin outline. */
-button:focus:focus-visible, .daily button:focus:focus-visible,
-entry:focus-visible, .text-area:focus-visible {
+   change. GTK sets :focus-visible on every ancestor too, so all but the text
+   entries also need :focus. The ring goes inside where the edge of a list, a
+   pane or the window would clip what sticks out; .edge-action marks single
+   buttons there. Diff rows are too low for it and keep a thin outline. */
+button:focus:focus-visible, checkbutton:focus:focus-visible,
+entry:focus-visible, spinbutton:focus-visible, .text-area:focus-visible {
     outline: 4px solid #000000; outline-offset: 2px; box-shadow: 0 0 0 2px #ffd43d;
 }
-row:focus:focus-visible, row button:focus:focus-visible, .daily row button:focus:focus-visible,
-.daily button.conversation-tool:focus:focus-visible, row entry:focus-visible,
-.daily .daily-nav button:focus:focus-visible, .daily .daily-index button:focus:focus-visible {
+row:focus:focus-visible, row button:focus:focus-visible, row entry:focus-visible,
+row spinbutton:focus-visible, .daily button.conversation-tool:focus:focus-visible,
+.daily .daily-nav button:focus:focus-visible, .daily .daily-index button:focus:focus-visible,
+button.edge-action:focus:focus-visible, button.status-action:focus:focus-visible,
+button.connection-status:focus:focus-visible, button.space-btn:focus:focus-visible,
+notebook > header button:focus:focus-visible,
+expander-widget:focus:focus-visible > box > title,
+notebook:focus:focus-visible > header > tabs > tab:checked {
     outline: 4px solid #000000; outline-offset: -4px; box-shadow: inset 0 0 0 6px #ffd43d;
 }
 .diff-list row:focus:focus-visible {
     outline: 2px solid @ryugu_accent; outline-offset: -2px; box-shadow: none;
+}
+/* The chosen space color marks itself with a shadow too, so keep it inside. */
+button.space-swatch:checked:focus:focus-visible {
+    box-shadow: 0 0 0 2px #ffd43d, inset 0 0 0 2px @ryugu_strong;
 }

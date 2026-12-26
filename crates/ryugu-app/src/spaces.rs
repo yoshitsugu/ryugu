@@ -1373,7 +1373,7 @@ fn open_space_dialog(ui: &Rc<Ui>, editing: Option<&Value>) {
     if chosen == "gray" {
         colors.insert(0, "gray");
     }
-    let swatches = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    let swatches = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let mut group: Option<gtk4::ToggleButton> = None;
     let mut buttons = Vec::new();
     for color in colors {

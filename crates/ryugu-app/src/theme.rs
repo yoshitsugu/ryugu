@@ -232,7 +232,16 @@ mod tests {
         assert_contrast(&["daily_ink"], &["accent", "accent_hover"], 4.5);
         assert_contrast(&["green"], &["added"], 4.5);
         assert_contrast(&["red"], &["removed"], 4.5);
-        let grounds = ["daily_frame", "daily_panel", "daily_surface", "control"];
+        let grounds = [
+            "daily_frame",
+            "daily_panel",
+            "daily_surface",
+            "daily_control",
+            "frame",
+            "panel",
+            "surface",
+            "control",
+        ];
         assert_contrast(&["daily_border", "border"], &grounds, 3.);
     }
 
@@ -241,7 +250,14 @@ mod tests {
     #[test]
     fn text_on_tints_meets_the_design_system_contrast() {
         for dark in [false, true] {
-            for ground in ["daily_frame", "daily_panel", "daily_surface"] {
+            for ground in [
+                "daily_frame",
+                "daily_panel",
+                "daily_surface",
+                "frame",
+                "panel",
+                "surface",
+            ] {
                 for (tint, share, foregrounds) in [
                     (
                         "accent",

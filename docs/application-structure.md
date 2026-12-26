@@ -848,8 +848,10 @@ Colors come from the [Digital Agency Design System](https://design.digital.go.jp
 (DADS). The theme color is its Light Blue, for the sea. DADS defines no dark
 scheme: dark text and marks use lighter steps of the same hues, and dark
 surfaces are Ryugu's own mix of DADS grays and Light Blue 1200.
-Text keeps a contrast of at least 4.5:1, and borders of buttons and entries
-3:1; a test in `theme.rs` checks both. Lines between rows stay fainter than
+Text on palette colors and their tints keeps a contrast of at least 4.5:1, and
+borders of buttons and entries 3:1; tests in `theme.rs` check both. Finished
+rows that were seen are dimmed below that on purpose, as are disabled controls.
+Lines between rows stay fainter than
 DADS asks, so that the selection and the attention cues stand out.
 Keep text, accents, and diff colors in the shared palette in
 `crates/ryugu-app/src/theme.rs` so GTK styles and Pango labels switch together.
@@ -859,14 +861,15 @@ Keep text, accents, and diff colors in the shared palette in
 - Depth −1: detail/diff reading surface.
 - Depth 0: manager, workers, queue, and inbox panes.
 - Depth +1: entries, buttons, checked tabs, file headers, and hover states.
-- Primary emphasis is reserved for the main send action and focus/selection.
-  Allow, usually the riskier answer, uses red at secondary emphasis; Deny
-  stays neutral.
+- Primary emphasis is reserved for the main send action and selection.
+  In the detail pane, Allow, usually the riskier answer, uses red at secondary
+  emphasis; Deny stays neutral.
 - A strong border means the box can be pressed or typed in. Boxes that only
-  show something use the faint rule color.
-- Keyboard focus on buttons and rows is the DADS black and yellow ring.
-  Text entries keep a thin accent border, because they hold focus all the
-  time while typing.
+  show something use the faint rule color; popovers and tooltips float above
+  other content and keep the strong one.
+- Keyboard focus on buttons, rows and text entries is the DADS black and
+  yellow ring. While typing, an entry shows only a thin accent border. Diff
+  rows are too low for the ring and use a thin accent outline.
 - Ghost/inline actions have no border or fill until hover.
 - Attention cues use two colors outside the sea-blue accent: amber
   for what waits on the operator (a 2px left bar on the row and

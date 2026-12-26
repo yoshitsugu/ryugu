@@ -45,6 +45,7 @@ impl Theme {
 // Light values are DADS tokens; the trailing comments name them. DADS defines no
 // dark scheme, so dark text and marks use the lighter steps of the same hues, and
 // values marked "mixed" blend its grays or black with Light Blue 1200 (#00234b).
+// The dark diff backgrounds tint the surface with Green 900 and Red 1100.
 const COLORS: &[(&str, &str, &str)] = &[
     ("daily_frame", "#f0f9ff", "#0a1119"), // Light Blue 50 / mixed
     ("daily_panel", "#ffffff", "#0e1823"), // White / mixed
@@ -75,8 +76,8 @@ const COLORS: &[(&str, &str, &str)] = &[
     ("green", "#197a4b", "#71c598"),       // Green 800 / 300
     ("orange", "#ac3e00", "#ffa66d"),      // Orange 900 / 300
     ("red", "#ce0000", "#ff9696"),         // Red 900 / 300
-    ("added", "#e6f5ec", "#11352f"),       // Green 50 / mixed
-    ("removed", "#fdeeee", "#3a131c"),     // Red 50 / mixed
+    ("added", "#e6f5ec", "#11352f"),       // Green 50 / tinted
+    ("removed", "#fdeeee", "#3a131c"),     // Red 50 / tinted
 ];
 
 fn palette(dark: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -171,17 +172,28 @@ mod tests {
         0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5)
     }
 
-    fn contrast(foreground: &str, background: &str, dark: bool) -> f64 {
-        let a = luminance(color(foreground, dark)) + 0.05;
-        let b = luminance(color(background, dark)) + 0.05;
+    fn contrast(foreground: &str, background: &str) -> f64 {
+        let a = luminance(foreground) + 0.05;
+        let b = luminance(background) + 0.05;
         a.max(b) / a.min(b)
+    }
+
+    // What `alpha(@ryugu_tint, share)` looks like over a background.
+    fn tinted(background: &str, tint: &str, share: f64) -> String {
+        let channel =
+            |hex: &str, at: usize| f64::from(u8::from_str_radix(&hex[at..at + 2], 16).unwrap());
+        [1, 3, 5].iter().fold("#".to_owned(), |mut mixed, &at| {
+            let value = channel(background, at) * (1. - share) + channel(tint, at) * share;
+            write!(mixed, "{:02x}", value.round() as u8).unwrap();
+            mixed
+        })
     }
 
     fn assert_contrast(foregrounds: &[&str], backgrounds: &[&str], least: f64) {
         for dark in [false, true] {
             for foreground in foregrounds {
                 for background in backgrounds {
-                    let ratio = contrast(foreground, background, dark);
+                    let ratio = contrast(color(foreground, dark), color(background, dark));
                     assert!(
                         ratio >= least,
                         "{foreground} on {background} (dark: {dark}) is {ratio:.2}, below {least}"
@@ -221,7 +233,35 @@ mod tests {
         assert_contrast(&["daily_ink"], &["accent", "accent_hover"], 4.5);
         assert_contrast(&["green"], &["added"], 4.5);
         assert_contrast(&["red"], &["removed"], 4.5);
-        let grounds = ["daily_frame", "daily_panel", "daily_surface"];
+        let grounds = ["daily_frame", "daily_panel", "daily_surface", "control"];
         assert_contrast(&["daily_border", "border"], &grounds, 3.);
+    }
+
+    // The tints the styles draw behind text: hovered buttons and rows, and the
+    // red of Allow and of destructive buttons.
+    #[test]
+    fn text_on_tints_meets_the_design_system_contrast() {
+        for dark in [false, true] {
+            for ground in ["daily_frame", "daily_panel", "daily_surface"] {
+                for (tint, share, foregrounds) in [
+                    (
+                        "accent",
+                        0.10,
+                        &["text", "secondary", "daily_dim", "accent"][..],
+                    ),
+                    ("red", 0.05, &["red"]),
+                    ("red", 0.10, &["red"]),
+                ] {
+                    let background = tinted(color(ground, dark), color(tint, dark), share);
+                    for foreground in foregrounds {
+                        let ratio = contrast(color(foreground, dark), &background);
+                        assert!(
+                            ratio >= 4.5,
+                            "{foreground} on {share} {tint} over {ground} (dark: {dark}) is {ratio:.2}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

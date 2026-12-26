@@ -35,9 +35,9 @@
 .daily .daily-index button.daily-item.suggested-action { border-left-color: @ryugu_accent; }
 .daily .daily-index button label.heading { font-weight: 600; }
 .daily .daily-index .change { margin: 0 16px; padding: 8px 0; border-bottom: 1px solid @ryugu_daily_rule; }
-.daily .daily-content button.suggested-action { background: @ryugu_accent; border-color: transparent; }
-.daily .daily-content button.suggested-action label { color: @ryugu_daily_ink; font-weight: bold; }
-.daily .daily-content button.suggested-action:hover { background: @ryugu_accent_hover; }
+.daily .daily-content button.suggested-action, .daily .pane-detail button.suggested-action { background: @ryugu_accent; border-color: transparent; }
+.daily .daily-content button.suggested-action label, .daily .pane-detail button.suggested-action label { color: @ryugu_daily_ink; font-weight: bold; }
+.daily .daily-content button.suggested-action:hover, .daily .pane-detail button.suggested-action:hover { background: @ryugu_accent_hover; }
 .daily .daily-content .facts { border-top: 1px solid @ryugu_daily_rule; border-bottom: 1px solid @ryugu_daily_rule; padding: 12px 0; margin: 4px 0; }
 .daily .daily-content .facts label { color: @ryugu_secondary; }
 .daily .daily-content .facts label.brief-head { color: @ryugu_accent; }
@@ -62,8 +62,9 @@
 .daily .daily-index button.todo-add { margin: 0; padding: 0 6px; }
 .daily .daily-nav button:hover, .daily .daily-index button:hover, .daily .daily-nav button.chat-start:hover,
 .daily expander > title:hover { background: alpha(@ryugu_accent,0.10); }
-.daily .daily-nav button.chat-start:checked, .daily button.suggested-action.daily-item:hover,
-.daily .daily-nav button.suggested-action:hover { background: alpha(@ryugu_accent,0.21); }
+.daily .daily-nav button.chat-start:checked { background: @ryugu_daily_selected; }
+.daily button.suggested-action.daily-item:hover,
+.daily .daily-nav button.suggested-action:hover { background: alpha(@ryugu_accent,0.10); }
 .daily expander > title { border-radius: 4px; padding: 3px 4px; }
 .daily button:disabled { opacity: 0.8; }
 .chat-grip { background: @ryugu_daily_frame; border-left: 1px solid @ryugu_daily_rule; }
@@ -88,11 +89,24 @@ button.compact-action, .daily button.compact-action, .daily menubutton.reminder-
 }
 .daily .daily-content button.handoff-link:hover { background: @ryugu_daily_selected; }
 
+/* Allowing is usually the riskier answer: red, the danger color. */
+.daily button.allow-action { background: alpha(@ryugu_red,0.05); border-color: @ryugu_red; }
+.daily button.allow-action label { color: @ryugu_red; }
+.daily button.allow-action:hover { background: alpha(@ryugu_red,0.10); }
+
 /* Keyboard focus is the design system's black and yellow ring, which must not
-   change. Lists clip their rows, so rows draw it inside. */
-button:focus-visible, .daily button:focus-visible {
+   change. GTK sets :focus-visible on every ancestor too, so buttons and rows
+   also need :focus. Scrolled lists clip what sticks out, so the ring goes
+   inside there. Diff rows are too low for it and keep a thin outline. */
+button:focus:focus-visible, .daily button:focus:focus-visible,
+entry:focus-visible, .text-area:focus-visible {
     outline: 4px solid #000000; outline-offset: 2px; box-shadow: 0 0 0 2px #ffd43d;
 }
-row:focus-visible, .daily .daily-nav button:focus-visible, .daily .daily-index button:focus-visible {
+row:focus:focus-visible, row button:focus:focus-visible, .daily row button:focus:focus-visible,
+.daily button.conversation-tool:focus:focus-visible,
+.daily .daily-nav button:focus:focus-visible, .daily .daily-index button:focus:focus-visible {
     outline: 4px solid #000000; outline-offset: -4px; box-shadow: inset 0 0 0 6px #ffd43d;
+}
+.diff-list row:focus:focus-visible {
+    outline: 2px solid @ryugu_accent; outline-offset: -2px; box-shadow: none;
 }

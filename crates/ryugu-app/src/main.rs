@@ -272,13 +272,12 @@ button:disabled { color: @ryugu_disabled; background-color: @ryugu_panel; }
 button.suggested-action {
     background-color: @ryugu_accent; color: @ryugu_daily_ink; border-color: @ryugu_accent;
 }
-button.suggested-action:hover { background-color: @ryugu_accent_hover; color: @ryugu_daily_ink; }
-/* Allowing is usually the riskier answer: red, the danger color. */
-button.allow-action, button.destructive-action {
-    background-color: alpha(@ryugu_red, 0.12); color: @ryugu_red;
+button.suggested-action:hover { background-color: @ryugu_accent_hover; }
+button.destructive-action {
+    background-color: alpha(@ryugu_red, 0.05); color: @ryugu_red;
     border-color: @ryugu_red;
 }
-button.allow-action:hover, button.destructive-action:hover { background-color: alpha(@ryugu_red, 0.2); }
+button.destructive-action:hover { background-color: alpha(@ryugu_red, 0.1); }
 paned > separator { background-color: @ryugu_rule; min-width: 1px; }
 scrollbar { background-color: transparent; }
 scrollbar slider { background-color: @ryugu_track; border-radius: 4px; min-width: 5px; }
@@ -453,6 +452,7 @@ button.pane-title-button:disabled { color: @ryugu_muted; background-color: trans
 .command-text { color: @ryugu_secondary; font-family: monospace; font-size: 11px; }
 .error-text { color: @ryugu_red; font-family: sans-serif; font-size: 13px; }
 .text-area { border: 1px solid @ryugu_border; border-radius: 4px; }
+.text-area:focus-within { border-color: @ryugu_accent; }
 .text-area textview, .text-area text { background-color: @ryugu_control; color: @ryugu_text; }
 .daily button.flat.conversation-tool {
     background-color: transparent; border-color: transparent; box-shadow: none;

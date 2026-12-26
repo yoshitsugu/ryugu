@@ -325,6 +325,8 @@ button.status-action {
 }
 notebook { background-color: transparent; border: none; }
 notebook stack { background-color: @ryugu_surface; border: none; }
+/* Worker rows hold a stack too; it must not hide the selection color. */
+notebook row stack { background-color: transparent; }
 notebook header { background-color: transparent; border: none; }
 notebook tab {
     background-color: transparent; color: @ryugu_muted; border: none;

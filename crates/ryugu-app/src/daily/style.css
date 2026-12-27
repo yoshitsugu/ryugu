@@ -35,19 +35,20 @@
 .daily .daily-index button.daily-item.suggested-action { border-left-color: @ryugu_accent; }
 .daily .daily-index button label.heading { font-weight: 600; }
 .daily .daily-index .change { margin: 0 16px; padding: 8px 0; border-bottom: 1px solid @ryugu_daily_rule; }
-.daily .daily-content button.suggested-action { background: @ryugu_accent; border-color: transparent; }
+.daily .daily-content button.suggested-action, .daily .pane-detail button.suggested-action { background: @ryugu_accent; border-color: transparent; }
 .daily .daily-content button.suggested-action label { color: @ryugu_daily_ink; font-weight: bold; }
-.daily .daily-content button.suggested-action:hover { background: shade(@ryugu_accent,1.1); }
+.daily .pane-detail button.suggested-action label { color: @ryugu_daily_ink; }
+.daily .daily-content button.suggested-action:hover, .daily .pane-detail button.suggested-action:hover { background: @ryugu_accent_hover; }
 .daily .daily-content .facts { border-top: 1px solid @ryugu_daily_rule; border-bottom: 1px solid @ryugu_daily_rule; padding: 12px 0; margin: 4px 0; }
 .daily .daily-content .facts label { color: @ryugu_secondary; }
 .daily .daily-content .facts label.brief-head { color: @ryugu_accent; }
 .daily .daily-content .facts label.warning { color: @ryugu_orange; }
-.daily .daily-content .comparison { background: @ryugu_daily_panel; border: 1px solid @ryugu_daily_border; padding: 10px; border-radius: 5px; }
+.daily .daily-content .comparison { background: @ryugu_daily_panel; border: 1px solid @ryugu_daily_rule; padding: 10px; border-radius: 5px; }
 .daily .daily-content expander > title label { color: @ryugu_secondary; }
 .daily .daily-content button.utility { border-color: transparent; background: transparent; }
 .daily .daily-content button.utility:hover { background: @ryugu_daily_control; }
 .daily .section { padding: 10px 0 2px; border-top: 1px solid @ryugu_daily_rule; }
-.daily .preview { background: @ryugu_daily_panel; border: 1px solid @ryugu_daily_border; border-radius: 5px; }
+.daily .preview { background: @ryugu_daily_panel; border: 1px solid @ryugu_daily_rule; border-radius: 5px; }
 .daily label.step-title { background: @ryugu_daily_control; font-weight: bold; padding: 6px 10px; }
 .daily .preview-row, .daily .steps { border-top: 1px solid @ryugu_daily_rule; padding: 5px 10px; }
 .daily .steps button { min-width: 24px; min-height: 22px; padding: 0; }
@@ -56,14 +57,14 @@
 .daily progressbar.elapsed progress { min-height: 6px; background: @ryugu_accent; border-radius: 3px; }
 .daily progressbar.elapsed.complete progress { background: @ryugu_green; }
 
-.daily .daily-nav button.chat-start { margin: 5px 6px; padding: 2px 9px; background: @ryugu_daily_control; }
+.daily .daily-nav button.chat-start { margin: 5px 6px; padding: 2px 9px; background: @ryugu_daily_surface; }
 .daily .daily-nav button.chat-start label, .daily .daily-index button.todo-add label { color: @ryugu_accent; font-weight: 600; }
 .daily .daily-nav button.chat-start image { color: @ryugu_accent; }
 .daily .daily-index button.todo-add { margin: 0; padding: 0 6px; }
 .daily .daily-nav button:hover, .daily .daily-index button:hover, .daily .daily-nav button.chat-start:hover,
 .daily expander > title:hover { background: alpha(@ryugu_accent,0.10); }
 .daily .daily-nav button.chat-start:checked, .daily button.suggested-action.daily-item:hover,
-.daily .daily-nav button.suggested-action:hover { background: alpha(@ryugu_accent,0.21); }
+.daily .daily-nav button.suggested-action:hover { background: @ryugu_daily_selected; }
 .daily expander > title { border-radius: 4px; padding: 3px 4px; }
 .daily button:disabled { opacity: 0.8; }
 .chat-grip { background: @ryugu_daily_frame; border-left: 1px solid @ryugu_daily_rule; }
@@ -87,3 +88,35 @@ button.compact-action, .daily button.compact-action, .daily menubutton.reminder-
     border-bottom: 1px solid @ryugu_daily_rule; padding: 6px 0;
 }
 .daily .daily-content button.handoff-link:hover { background: @ryugu_daily_selected; }
+
+/* Allowing is usually the riskier answer: red, the danger color. */
+.daily button.allow-action { background: alpha(@ryugu_red,0.05); border-color: @ryugu_red; }
+.daily button.allow-action label { color: @ryugu_red; }
+.daily button.allow-action:hover { background: alpha(@ryugu_red,0.10); }
+
+/* Keyboard focus is the design system's black and yellow ring, which must not
+   change. GTK sets :focus-visible on every ancestor too, so all but the text
+   entries also need :focus. The ring goes inside where the edge of a list, a
+   pane or the window would clip what sticks out; .edge-action marks single
+   buttons there. Diff rows are too low for it and keep a thin outline. */
+button:focus:focus-visible, checkbutton:focus:focus-visible,
+entry:focus-visible, spinbutton:focus-visible, .text-area:focus-visible {
+    outline: 4px solid #000000; outline-offset: 2px; box-shadow: 0 0 0 2px #ffd43d;
+}
+row:focus:focus-visible, row button:focus:focus-visible, row entry:focus-visible,
+row spinbutton:focus-visible, .daily button.conversation-tool:focus:focus-visible,
+.daily .daily-nav button:focus:focus-visible, .daily .daily-index button:focus:focus-visible,
+button.edge-action:focus:focus-visible, button.status-action:focus:focus-visible,
+button.connection-status:focus:focus-visible, button.space-btn:focus:focus-visible,
+notebook > header button:focus:focus-visible,
+expander-widget:focus:focus-visible > box > title,
+notebook:focus:focus-visible > header > tabs > tab:checked {
+    outline: 4px solid #000000; outline-offset: -4px; box-shadow: inset 0 0 0 6px #ffd43d;
+}
+.diff-list row:focus:focus-visible {
+    outline: 2px solid @ryugu_accent; outline-offset: -2px; box-shadow: none;
+}
+/* The chosen space color marks itself with a shadow too, so keep it inside. */
+button.space-swatch:checked:focus:focus-visible {
+    box-shadow: 0 0 0 2px #ffd43d, inset 0 0 0 2px @ryugu_strong;
+}

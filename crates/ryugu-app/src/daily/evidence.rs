@@ -29,7 +29,7 @@ pub(super) fn preview(parent: &Panel, value: &Value) {
     let panel = Panel::new(Vertical, 0);
     panel.add_css_class("preview");
     let stack = gtk4::Stack::new();
-    let controls = Panel::new(Horizontal, 4);
+    let controls = Panel::new(Horizontal, 6);
     let mut first = None;
     for (index, step) in steps.iter().enumerate() {
         let page = Panel::new(Vertical, 0);

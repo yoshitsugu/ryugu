@@ -510,7 +510,7 @@ cannot receive an old answer.
   disconnected or in first sync, state the freshness explicitly and
   stop change operations.
 - Inherit dimensions, fonts, line height, and theme from the UI
-  rules in [philosophy](philosophy.md). Purple is for selection and
+  rules in [philosophy](philosophy.md). Sea blue is for selection and
   recommendation, orange for time-related attention. Show state in
   text as well. Separate adopting the new SVG logo and updating
   distribution icons from functional changes.

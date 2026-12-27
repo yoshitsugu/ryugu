@@ -286,8 +286,12 @@ mod tests {
         // The line inside a focused entry has no text on it.
         const WITHOUT_TEXT: (&str, f64) = ("accent", 0.55);
         for css in [crate::CSS, include_str!("daily/style.css")] {
-            for part in css.split("alpha(@ryugu_").skip(1) {
+            for other in ["mix(", "shade(", "rgba("] {
+                assert!(!css.contains(other), "{other} is not checked, use alpha(");
+            }
+            for part in css.split("alpha(").skip(1) {
                 let (tint, rest) = part.split_once(',').unwrap();
+                let tint = tint.trim().strip_prefix("@ryugu_").expect(tint);
                 let share: f64 = rest.split(')').next().unwrap().trim().parse().unwrap();
                 let known = TINTS
                     .iter()

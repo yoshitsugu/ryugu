@@ -96,8 +96,9 @@ pub(super) struct Data {
     output_error: Option<String>,
     // The file the offsets count in, as the daemon named it.
     file: Value,
-    // Seconds by which the clock of the worker's host is ahead.
-    pub(super) clock_ahead: i64,
+    // Seconds by which the clock of the worker's host is ahead, at least: a
+    // read that took long says less.
+    pub(super) clock_ahead: Option<i64>,
     start: u64,
     end: u64,
     pub(super) entries: Vec<Value>,
@@ -217,7 +218,7 @@ impl Data {
             return changed;
         }
         self.file = value["file"].clone();
-        self.clock_ahead = value["clock_ahead"].as_i64().unwrap_or(0);
+        self.clock_ahead = self.clock_ahead.max(value["clock_ahead"].as_i64());
         let entries = value["entries"].as_array().cloned().unwrap_or_default();
         let start = value["start"].as_u64().unwrap_or(0);
         let end = value["end"].as_u64().unwrap_or(0);
@@ -1576,6 +1577,12 @@ mod tests {
         assert!(d.absorb(&moved, Read::Tail, None, true, 7));
         assert_eq!((d.output.as_str(), &d.output_error), ("", &None));
         assert_eq!(d.file, "b.jsonl");
+        // The quickest read tells the clock of the host best.
+        for (read, best) in [(-9, -9), (-2, -2), (-30, -2)] {
+            moved["clock_ahead"] = json!(read);
+            d.absorb(&moved, Read::Tail, None, true, 8);
+            assert_eq!(d.clock_ahead, Some(best));
+        }
     }
 
     #[test]

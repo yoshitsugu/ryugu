@@ -832,14 +832,11 @@ fn worker_transcript(
     // file.
     let news = !matches!(request, transcript::Request::After(_)) || context["reset"] == true;
     if let Some(at) = unreadable.filter(|_| news) {
-        let missed = format!(
-            "Could not look for the history in {}; a newer one may be there.",
-            at.display()
+        let at = at.display();
+        add_note(
+            &mut context,
+            &format!("Could not look for the history in {at}; a newer one may be there."),
         );
-        context["note"] = json!(match context["note"].as_str() {
-            Some(note) => format!("{note} {missed}"),
-            None => missed,
-        });
     }
     // Its own statement: as the condition of an `if let` it would keep the
     // store locked while the output is read, which locks it again.
@@ -859,9 +856,16 @@ fn worker_transcript(
         if context["output"].as_str().is_none_or(str::is_empty) {
             return Err(("internal", e));
         }
-        context["note"] = json!(format!("Could not read the history: {e}"));
+        add_note(&mut context, &format!("Could not read the history: {e}"));
     }
     Ok(context)
+}
+
+fn add_note(context: &mut Value, note: &str) {
+    context["note"] = json!(match context["note"].as_str() {
+        Some(before) => format!("{before} {note}"),
+        None => note.to_owned(),
+    });
 }
 
 /// At most the last `max_bytes` of `text`, starting at a whole character.

@@ -151,7 +151,7 @@ impl Peek {
         };
         let target = self.target.borrow();
         let data = self.data.borrow();
-        let mut lines: Vec<Row> = steps(&data.entries, target.since, data.clock_ahead)
+        let mut lines: Vec<Row> = steps(&data.entries, target.since, data.clock_ahead.unwrap_or(0))
             .into_iter()
             .map(|step| row(step, target.waiting, now_unix()))
             .collect();

@@ -12,8 +12,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 const ROWS: usize = 3;
-// Two clocks set over the network still differ a little.
-const PROMPT_SLACK: i64 = 5;
+// Both clocks are read in whole seconds, which can make a prompt look this
+// much older than its run.
+const PROMPT_SLACK: i64 = 1;
 
 #[derive(Default)]
 pub(super) struct Peek {
@@ -380,6 +381,8 @@ mod tests {
         assert_eq!(steps(&next, T0 + 70, 0), []);
         next.push(tool("last", "2026-01-01T00:01:39Z"));
         assert_eq!(steps(&next, T0 + 100, -10), []);
+        // So has the one after a run of four seconds.
+        assert_eq!(steps(&next[1..3], T0 + 64, 0), []);
         // A clock a second off does not hide the run.
         assert_eq!(steps(&next, T0 + 61, 0).len(), 2);
         // A call the next request cut off no longer runs.

@@ -2243,6 +2243,7 @@ fn handle_method(
                 .archive_finished(keep)
                 .map_err(store_err)
         }
+        // The entries go through `ryugu_core::transcript::settle` in the client.
         // `after` is an earlier response's `end` and `before` its `start`;
         // with neither, the end of the transcript is read. A response holds
         // `entries` from `start` to `end`, `reset` when the file was replaced

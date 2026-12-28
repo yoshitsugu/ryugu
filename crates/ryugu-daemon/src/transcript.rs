@@ -904,17 +904,26 @@ fn codex_text(parts: &[Value]) -> Value {
 /// as for a script that puts a command together.
 fn codex_script(input: &str) -> String {
     if input.trim_start().starts_with("*** Begin Patch") {
-        return patched_files(input).join(", ");
+        let files = patched_files(input);
+        return if files.is_empty() {
+            input.to_owned()
+        } else {
+            files.join(", ")
+        };
     }
     script_parts(input).map_or_else(|| input.to_owned(), |parts| parts.join(" · "))
 }
 
 fn patched_files(patch: &str) -> Vec<String> {
-    patch
-        .lines()
-        .filter_map(|line| line.strip_prefix("*** ")?.split_once(" File: "))
-        .map(|(_, file)| file.to_owned())
-        .collect()
+    let mut files: Vec<String> = Vec::new();
+    for line in patch.lines().filter_map(|line| line.strip_prefix("*** ")) {
+        if let Some((_, file)) = line.split_once(" File: ") {
+            files.push(file.to_owned());
+        } else if let (Some(to), Some(file)) = (line.strip_prefix("Move to: "), files.last_mut()) {
+            *file = format!("{file} → {to}");
+        }
+    }
+    files
 }
 
 /// `None` unless every command and every patch of the script is written out,
@@ -965,7 +974,8 @@ struct Script<'a> {
 }
 
 impl<'a> Script<'a> {
-    /// `None` when one of these does not end.
+    /// `None` when one of these does not end, or when a slash can be read in
+    /// two ways.
     fn read(text: &'a str) -> Option<Self> {
         let bytes = text.as_bytes();
         let mut code = bytes.to_vec();
@@ -991,7 +1001,7 @@ impl<'a> Script<'a> {
                     at += len + 4;
                     continue;
                 }
-                b'/' if !divides(&code[..at])? => {
+                b'/' if !divides(&code[..at], rest)? => {
                     let mut end = at + 1;
                     let mut in_class = false;
                     while in_class || *bytes.get(end)? != b'/' {
@@ -1220,21 +1230,40 @@ impl<'a> Script<'a> {
     }
 }
 
-/// Whether a slash after `code` divides, rather than starts a regular
-/// expression. `None` when that cannot be told.
-fn divides(code: &[u8]) -> Option<bool> {
+/// Whether the slash that `rest` starts with, after `code`, divides rather
+/// than starts a regular expression. `None` when that cannot be told.
+fn divides(code: &[u8], rest: &[u8]) -> Option<bool> {
+    let line = rest[1..].split(|&b| b == b'\n').next().unwrap_or_default();
+    if !line.contains(&b'/') {
+        return Some(true);
+    }
     let code = code.trim_ascii_end();
-    let word = code
+    let in_word = |b: u8| b.is_ascii_alphanumeric() || b"_$".contains(&b) || b >= 0x80;
+    let start = code
         .iter()
-        .rposition(|b| !b.is_ascii_alphanumeric())
-        .map_or(code, |at| &code[at + 1..]);
-    if [&b"return"[..], b"typeof", b"case", b"in", b"of", b"await"].contains(&word) {
-        return Some(false);
+        .rposition(|&b| !in_word(b))
+        .map_or(0, |at| at + 1);
+    let before = [
+        &b"return"[..],
+        b"typeof",
+        b"case",
+        b"in",
+        b"of",
+        b"await",
+        b"else",
+        b"do",
+    ];
+    if before.contains(&&code[start..]) {
+        // One of these words, unless it is the name of a property.
+        return Some(code[..start].ends_with(b"."));
+    }
+    if code.ends_with(b"++") || code.ends_with(b"--") {
+        return None;
     }
     match code.last() {
-        Some(b'}') => None,
-        Some(b')' | b']' | b'"' | b'\'' | b'`' | b'/' | b'_' | b'$' | 0x80..) => Some(true),
-        Some(b) => Some(b.is_ascii_alphanumeric()),
+        Some(b'}' | b')') => None,
+        Some(b']' | b'"' | b'\'' | b'`' | b'/') => Some(true),
+        Some(&b) => Some(in_word(b)),
         None => Some(false),
     }
 }
@@ -1848,6 +1877,11 @@ mod tests {
             r#"tools["exec_command"]({cmd}); exec_command({cmd: "ls"})"#,
             "const u = s.replace(/^https?:\\/\\//, ''); exec_command({cmd: u});\nexec_command({cmd: 'ls'})",
             "s.replace(/[/\"]/g, ''); exec_command({cmd}); s.replace(/\"/g, ''); exec_command({cmd: 'ls'})",
+            "i++ / 2; exec_command({cmd}); const y = 4 / 3; exec_command({cmd: 'ls'})",
+            "x.in / 2; exec_command({cmd}); const y = 4 / 3; exec_command({cmd: 'ls'})",
+            "my_in / 2; exec_command({cmd}); const y = 4 / 3; exec_command({cmd: 'ls'})",
+            "if (a) /'/.test(b); exec_command({cmd}); /'/.test(c); exec_command({cmd: 'ls'})",
+            "*** Begin Patch\n  *** Update File: a.rs",
             "if (a) {} /'/.test(exec_command({cmd})); exec_command({cmd: 'ls'}) //'",
             r#"apply_patch("*** Begin Patch\n  *** Update File: a.rs"); exec_command({cmd: "ls"})"#,
             "const {exec_command} = other; exec_command({cmd: 'ls'})",
@@ -1872,6 +1906,8 @@ mod tests {
         // A patch given as it is may itself hold escaped line ends.
         let own = "*** Begin Patch\n*** Update File: t.rs\n+\"\\n*** Update File: c.rs\\n\"";
         assert_eq!(codex_script(own), "t.rs");
+        let moved = "*** Begin Patch\n*** Update File: a.rs\n*** Move to: b.rs\n@@\n-x\n+y";
+        assert_eq!(codex_script(moved), "a.rs → b.rs");
         assert_eq!(
             codex_result(&json!([{"text":"a\n"},{"text":"b"},{"text":"c\n"}])),
             "a\nb\nc\n"

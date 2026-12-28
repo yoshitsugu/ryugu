@@ -542,8 +542,8 @@ fn fit(
 pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
     let mut out = Vec::new();
     let mut offset = base;
-    // Codex's calls of `apply_patch` itself, not from a script.
-    let mut patches = HashSet::new();
+    // Codex's calls whose result is yet to come and that did not do their work.
+    let mut failed = HashSet::new();
     for line in bytes.split_inclusive(|&b| b == b'\n') {
         let here = offset;
         offset += line.len() as u64;
@@ -557,12 +557,11 @@ pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
                 from_pi(&entry)
             }
             Ok(entry) if entry["payload"].is_object() => {
-                let call = &entry["payload"]["call_id"];
-                if entry["payload"]["name"] == "apply_patch" {
-                    patches.extend(call.as_str().map(str::to_owned));
-                }
-                let patch = call.as_str().is_some_and(|id| patches.contains(id));
-                match from_codex(&entry, patch) {
+                failed.extend(codex_failed(&entry).map(str::to_owned));
+                let call = entry["payload"]["call_id"].as_str();
+                let failed = entry["type"] == "response_item"
+                    && call.is_some_and(|call| failed.remove(call));
+                match from_codex(&entry, failed) {
                     Some(entry) => entry,
                     None => continue,
                 }
@@ -592,6 +591,11 @@ pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
             let text = content
                 .as_str()
                 .map_or_else(|| result_text(content), str::to_owned);
+            // Codex has the model write it as an answer first.
+            let said = |last: &mut Value| {
+                last["kind"] == "assistant" && last["text"] == clip(text.trim(), TEXT_LIMIT)
+            };
+            out.pop_if(said);
             out.push(json!({
                 "offset": here, "ts": ts, "kind": "compact",
                 "text": clip(text.trim(), COMPACT_LIMIT),
@@ -708,8 +712,9 @@ fn from_pi(entry: &Value) -> Value {
 /// as a field, but on a line of their own and not in every mode, so they are
 /// left out.
 ///
-/// `patch` says that the line is on a call of `apply_patch`.
-fn from_codex(entry: &Value, patch: bool) -> Option<Value> {
+/// `failed` is whether the line is the result of a call that [`codex_failed`]
+/// named.
+fn from_codex(entry: &Value, failed: bool) -> Option<Value> {
     let shaped = |role: &str, content: Value| {
         json!({
             "type": role, "timestamp": entry["timestamp"], "message": {"content": content},
@@ -749,6 +754,14 @@ fn from_codex(entry: &Value, patch: bool) -> Option<Value> {
             json!([{"type": "tool_use", "id": id, "name": name, "input": input}]),
         )
     };
+    // A tool the model has on its side: the call is over when it is written,
+    // and no result follows.
+    let over = |name: &str, input: Value| {
+        let mut call = call(&json!(name), input);
+        let done = json!({"type": "tool_result", "tool_use_id": id, "content": ""});
+        call["message"]["content"].as_array_mut()?.push(done);
+        Some(call)
+    };
     Some(match item["type"].as_str()? {
         "message" if item["role"] == "assistant" => {
             shaped("assistant", codex_text(item["content"].as_array()?))
@@ -762,6 +775,10 @@ fn from_codex(entry: &Value, patch: bool) -> Option<Value> {
                 _ => ![
                     "<environment_context>",
                     "<user_instructions>",
+                    "<turn_aborted>",
+                    "<user_shell_command>",
+                    "<subagent_notification>",
+                    "<skill>",
                     "# AGENTS.md instructions",
                 ]
                 .iter()
@@ -813,15 +830,16 @@ fn from_codex(entry: &Value, patch: bool) -> Option<Value> {
             let words: Vec<&str> = words.iter().filter_map(Value::as_str).collect();
             call(&json!("shell"), json!({"command": words.join(" ")}))
         }
-        "tool_search_call" => call(&json!("tool_search"), item["arguments"].clone()),
-        "web_search_call" => {
-            // The model's own tool: it is over when it is written, and no
-            // result follows.
-            let done = json!({"type": "tool_result", "tool_use_id": id, "content": ""});
-            let mut search = call(&json!("web_search"), item["action"].clone());
-            search["message"]["content"].as_array_mut()?.push(done);
-            search
+        "tool_search_call" if item["call_id"].is_string() => {
+            call(&json!("tool_search"), item["arguments"].clone())
         }
+        "tool_search_call" => over("tool_search", item["arguments"].clone())?,
+        "tool_search_output" if !item["call_id"].is_string() => return None,
+        "web_search_call" => over("web_search", item["action"].clone())?,
+        "image_generation_call" => over(
+            "image_generation",
+            json!({"prompt": item["revised_prompt"]}),
+        )?,
         "function_call_output" | "custom_tool_call_output" | "tool_search_output" => {
             let output = match item["tools"].as_array() {
                 Some(tools) => tools
@@ -831,12 +849,12 @@ fn from_codex(entry: &Value, patch: bool) -> Option<Value> {
                     .join("\n"),
                 None => codex_result(&item["output"]),
             };
-            let (failed, text) = codex_output(&output);
-            // One that was denied has only the words of the denial.
-            let applied = ["Exit code: ", "Success"]
-                .iter()
-                .any(|with| output.starts_with(with));
-            let failed = failed || patch && !applied;
+            let (wrong, text) = codex_output(&output);
+            // A denied patch has only the words of the denial.
+            let known = ["Exit code: ", "Success", "Script ", "{"];
+            let denied = item["type"] == "custom_tool_call_output"
+                && !known.iter().any(|with| output.starts_with(with));
+            let failed = failed || wrong || denied;
             shaped(
                 "user",
                 json!([{
@@ -847,6 +865,19 @@ fn from_codex(entry: &Value, patch: bool) -> Option<Value> {
         }
         _ => return None,
     })
+}
+
+/// The call that a line of Codex's says was denied or failed. It comes right
+/// before the call's result, whose words alone do not always tell.
+fn codex_failed(entry: &Value) -> Option<&str> {
+    let event = &entry["payload"];
+    let (end, call) = match event["type"].as_str()? {
+        "item_completed" => (&event["item"], &event["item"]["id"]),
+        "patch_apply_end" => (event, &event["call_id"]),
+        _ => return None,
+    };
+    let undone = end["status"] == "failed" || end["status"] == "declined";
+    call.as_str().filter(|_| undone)
 }
 
 /// The parts of a Codex message: its text, and a mark for anything else.
@@ -872,15 +903,19 @@ fn codex_script(input: &str) -> String {
             .map(|(_, file)| file.to_owned())
             .collect()
     };
-    let patched = files(input);
-    if !patched.is_empty() {
-        return patched.join(", ");
+    if input.trim_start().starts_with("*** Begin Patch") {
+        return files(input).join(", ");
     }
-    // In a script a patch is a string, with its line ends escaped.
+    // In a script a patch is a string, often with its line ends escaped.
     let patched = files(&input.replace("\\n", "\n"));
     let Some(mut parts) = script_commands(input) else {
         return input.to_owned();
     };
+    let untold = input.matches("exec_command(").count() > parts.len()
+        || input.contains("apply_patch(") && patched.is_empty();
+    if untold {
+        return input.to_owned();
+    }
     if !patched.is_empty() {
         parts.push(patched.join(", "));
     }
@@ -957,14 +992,19 @@ fn codex_output(output: &str) -> (bool, &str) {
     if starts(&[
         "exec_command failed: ",
         "write_stdin failed: ",
+        "write_stdin rejected: ",
+        "write_stdin approval failed: ",
         "apply_patch verification failed: ",
         "unsupported custom tool call: ",
         "unsupported call: ",
         "aborted by user after ",
-        "aborted before dispatch",
+        "aborted before ",
+        "Command blocked by PreToolUse hook",
+        "Tool call blocked by PreToolUse hook",
         "patch rejected",
         "execution error: ",
-    ]) || starts(&["Wall time: "]) && output.trim_end().ends_with("\naborted by user")
+    ]) || starts(&["Wall time: "])
+        && output.split_once('\n').map(|(_, rest)| rest.trim_end()) == Some("aborted by user")
     {
         return (true, output);
     }
@@ -1273,18 +1313,19 @@ mod tests {
             script("s7", "tools.exec_command({cmd: 'sleep 90'})"),
             item(json!({"type":"custom_tool_call_output","call_id":"s7",
                 "output":"Wall time: 27.7 seconds\naborted by user"})),
-            // Denied in the operator's own words.
-            item(json!({"type":"custom_tool_call","call_id":"c7","name":"apply_patch",
-                "input":"*** Begin Patch\n*** Update File: /etc/x\n+x\n*** End Patch"})),
-            item(json!({"type":"custom_tool_call_output","call_id":"c7","output":"Not there."})),
             item(json!({"type":"tool_search_output","call_id":"c8",
                 "tools":[{"name":"a"},{"name":"b"}]})),
+            item(json!({"type":"tool_search_output","id":"ts_2","tools":[]})),
+            item(json!({"type":"image_generation_call","id":"ig_1","status":"completed",
+                "revised_prompt":"a cat","result":"iVBO"})),
             item(json!({"type":"message","role":"assistant",
                 "content":[{"type":"refusal","refusal":"I will not."}]})),
             item(json!({"type":"function_call","name":"wait","call_id":"s5",
                 "arguments":r#"{"cell_id":"2"}"#})),
             item(json!({"type":"local_shell_call","call_id":"c6",
                 "action":{"type":"exec","command":["ls","-l"]}})),
+            item(json!({"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":"Earlier work"}]})),
             row("compacted", json!({"message":"Another language model started to solve this \
                 problem and produced a summary:\nEarlier work"})),
             row("compacted", json!({"message":""})),
@@ -1347,9 +1388,9 @@ mod tests {
                     "Wall time: 27.7 seconds\naborted by user",
                     true,
                 ),
-                ("tool_use", "/etc/x", false),
-                ("tool_result", "Not there.", true),
                 ("tool_result", "a\nb", false),
+                ("tool_use", "a cat", false),
+                ("tool_result", "", false),
                 ("assistant", "I will not.", false),
                 ("tool_use", "cell 2", false),
                 ("tool_use", "ls -l", false),
@@ -1364,6 +1405,66 @@ mod tests {
             assert_eq!(entries[search]["id"], entries[search + 1]["tool_use_id"]);
         }
         assert_eq!(entries[0]["ts"], "2026-12-28T10:17:21.303Z");
+    }
+
+    /// Seen in the files of Codex 0.180.0, where the operator answered "Not
+    /// there." or a tool failed. A log that is followed has the call in one
+    /// read and the rest in the next.
+    #[test]
+    fn a_codex_call_that_was_denied_reads_as_failed_without_its_call() {
+        let row = |kind: &str, payload: Value| {
+            line(&json!({"timestamp":"2026-12-28T16:25:58.180Z","type":kind,"payload":payload}))
+        };
+        let ended = |id: &str, kind: &str, status: &str| {
+            row(
+                "event_msg",
+                json!({"type":"item_completed","item":{"type":kind,"id":id,"status":status}}),
+            )
+        };
+        let result = |id: &str, kind: &str, output: Value| {
+            row(
+                "response_item",
+                json!({"type":kind,"call_id":id,"output":output}),
+            )
+        };
+        let mcp = |text: &str| {
+            json!([{"type":"input_text","text":"Wall time: 3.0 seconds\nOutput:"},
+                {"type":"input_text","text":text}])
+        };
+        let (own, function) = ("custom_tool_call_output", "function_call_output");
+        for (text, failed) in [
+            (result("a", own, json!("Not there.")), true),
+            (
+                ended("a", "FileChange", "declined") + &result("a", function, json!("Not there.")),
+                true,
+            ),
+            (
+                ended("a", "McpToolCall", "failed") + &result("a", function, mcp("it broke")),
+                true,
+            ),
+            (
+                ended("a", "McpToolCall", "completed") + &result("a", function, mcp("fine")),
+                false,
+            ),
+            // It says so of that call alone.
+            (
+                ended("b", "McpToolCall", "failed") + &result("a", function, mcp("fine")),
+                false,
+            ),
+            (
+                result(
+                    "a",
+                    function,
+                    json!("Command blocked by PreToolUse hook: No way"),
+                ),
+                true,
+            ),
+            (result("a", function, mcp("x\naborted by user")), false),
+        ] {
+            let entries = parse(text.as_bytes(), 0);
+            assert_eq!(entries.len(), 1, "{text}");
+            assert_eq!(entries[0]["is_error"], failed, "{text}");
+        }
     }
 
     #[test]
@@ -1383,6 +1484,12 @@ mod tests {
                 r#"echo '{"cmd": "no"}'"#,
             ),
             (r#"run({subcmd: "status", cmd: "git"})"#, "git"),
+            // A patch over several lines does not hide the command.
+            (
+                "const p = `*** Begin Patch\n*** Update File: a.rs\n+x\n*** End Patch`;\n\
+                 await tools.apply_patch(p); await tools.exec_command({cmd: \"make\"})",
+                "make · a.rs",
+            ),
         ] {
             assert_eq!(codex_script(script), shown);
         }
@@ -1391,6 +1498,8 @@ mod tests {
             r#"run({cmd: "ls " + dir})"#,
             r#"run({cmd: build}); run({cmd: "ls"})"#,
             r#"run({cmd: "ls"#,
+            r#"const cmd = "make"; exec_command({cmd}); exec_command({cmd: "ls"})"#,
+            r#"apply_patch(lines.join("\n")); exec_command({cmd: "ls"})"#,
             r#"run({cmd: "echo \u3042"})"#,
             "text(1)",
         ] {

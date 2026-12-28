@@ -72,6 +72,9 @@ tool() {
   python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("UPDATE attempts SET tool=? WHERE task_id IN (SELECT id FROM tasks WHERE worker_id=?)", (sys.argv[3], sys.argv[2])); c.commit()' \
     "$STATE/ryugu.db" "$WORKER" "$1"
 }
+# the simulated worker leaves none either, and is recorded when it starts
+$CLI transcript --worker "$WORKER" | grep -q 'the history is from earlier runs'
+tool unknown
 LOG="$($CLI transcript --worker "$WORKER" --json)"
 if grep -q '"output"' <<<"$LOG"; then
   echo "output of a run that has a transcript was returned" >&2; exit 1

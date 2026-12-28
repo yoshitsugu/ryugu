@@ -65,10 +65,13 @@ pub struct Chunk {
 }
 
 /// What a worker command leaves a transcript as, for [`reads`]: the tool's
-/// name, or that it was told to keep none.
+/// name, or that there is none.
 pub fn kept_by(argv: &[String]) -> &'static str {
     let none = ["--no-session-persistence", "--no-session", "--ephemeral"];
-    if argv.iter().any(|arg| none.contains(&arg.as_str())) {
+    // `ryugu-cli worker` takes it as `--arg=--flag`.
+    let told = |arg: &String| none.contains(&arg.strip_prefix("--arg=").unwrap_or(arg));
+    let simulated = argv.get(1).is_some_and(|arg| arg == "simulated-worker");
+    if simulated || argv.iter().any(told) {
         return "unsaved";
     }
     agents::identify(argv).map_or("unknown", |command| command.agent.name())
@@ -1358,6 +1361,9 @@ mod tests {
         assert!(read(&["my-wrapper"]) && reads(None));
         assert!(!read(&["ryugu-cli", "worker", "--agent", "vibe"]));
         assert!(!read(&["claude", "-p", "--no-session-persistence"]));
+        let told = "--arg=--no-session";
+        assert!(!read(&["ryugu-cli", "worker", "--agent", "pi", told]));
+        assert!(!read(&["ryugu-cli", "simulated-worker"]));
     }
 
     #[test]

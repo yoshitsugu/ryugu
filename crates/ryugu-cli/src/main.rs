@@ -583,7 +583,7 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             let mut printed = Value::Null;
             // Whether the last read was of the end of the file, not a follow-on.
             let mut from_tail = true;
-            let mut said = String::new();
+            let mut said: Vec<String> = Vec::new();
             loop {
                 let entries = v["entries"].as_array().cloned().unwrap_or_default();
                 if json_out {
@@ -593,21 +593,20 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
                     printed = follow_state(&v);
                 } else {
                     // A follow prints a notice once, not on every poll.
-                    let notice = [
+                    let notices = [
                         (v["available"] != true).then_some("(no transcript for this worker)"),
                         (from_tail && v["start"].as_u64().is_some_and(|s| s > 0))
                             .then_some("(earlier entries omitted)"),
                         (v["reset"] == true).then_some("(transcript replaced; showing its end)"),
                         v["note"].as_str(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|n| [n, "\n"])
-                    .collect::<String>();
-                    if notice != said {
-                        print!("{notice}");
-                        said = notice;
+                        v["notice"].as_str(),
+                    ];
+                    let notices: Vec<String> =
+                        notices.into_iter().flatten().map(str::to_owned).collect();
+                    for notice in notices.iter().filter(|notice| !said.contains(notice)) {
+                        println!("{notice}");
                     }
+                    said = notices;
                     for entry in &entries {
                         println!("{}", transcript_line(entry));
                     }
@@ -2128,6 +2127,7 @@ fn follow_state(v: &Value) -> Value {
     json!([
         v["available"],
         v["note"],
+        v["notice"],
         v["output_run"],
         v["output"],
         v["output_error"]
@@ -3078,6 +3078,7 @@ mod tests {
             ("entries", json!([{"kind": "user"}])),
             ("reset", json!(true)),
             ("note", json!("n")),
+            ("notice", json!("n")),
             ("output_run", json!("att_2")),
             ("output", json!("cannot exec pi")),
         ] {

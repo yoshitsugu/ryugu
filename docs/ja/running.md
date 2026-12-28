@@ -245,7 +245,8 @@ ryugu-cli transcript --worker WORKER_ID [--follow] [--json]
 一覧表示され、要約は 1,000 文字で切り取られ、JSON 全体で最大 3 MiB です。
 `tasks_omitted` と `requests_omitted` は、省略された古いものの数を数えます。
 
-`--json` では、上の場合に `output` が最後の実行の標準出力を持ちます。
+`--json` では、上の場合と履歴を読めなかった場合に、`output` が最後の実行の
+標準出力を持ちます。
 読めなかったときと、実行を始められなかったときは、`output_error` がその理由を
 持ちます。`output_run` はどの実行のものかを示します。
 

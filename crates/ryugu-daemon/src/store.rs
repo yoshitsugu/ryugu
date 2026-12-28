@@ -477,6 +477,15 @@ impl WorkerLimitSetting {
     }
 }
 
+/// The run a worker started last. `handle` is `None` before it is spawned
+/// and once its Rex block is closed.
+#[derive(Debug)]
+pub struct LastRun {
+    pub attempt_id: String,
+    pub failed: bool,
+    pub handle: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Claim {
     pub task_id: String,
@@ -4680,15 +4689,27 @@ impl Store {
         Ok(json!({"attempt_id": attempt_id, "handle": handle, "state": state}))
     }
 
-    /// The worker's latest attempt and its backend handle.
-    pub fn last_run(&self, worker_id: &str) -> StoreResult<Option<(String, Option<String>)>> {
+    /// The run the worker started last, which a retry of an older task can
+    /// be: the order of the queue does not tell.
+    pub fn last_run(&self, worker_id: &str) -> StoreResult<Option<LastRun>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT a.id, a.backend_handle FROM attempts a JOIN tasks t ON t.id=a.task_id
+                "SELECT a.id, t.status='failed',
+                        CASE WHEN EXISTS (SELECT 1 FROM worker_blocks b
+                                          WHERE b.attempt_id=a.id AND b.kind='agent'
+                                            AND b.state='closed')
+                             THEN NULL ELSE a.backend_handle END
+                 FROM attempts a JOIN tasks t ON t.id=a.task_id
                  WHERE t.worker_id=?1 ORDER BY a.started_at DESC, a.rowid DESC LIMIT 1",
                 [worker_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    Ok(LastRun {
+                        attempt_id: r.get(0)?,
+                        failed: r.get(1)?,
+                        handle: r.get(2)?,
+                    })
+                },
             )
             .optional()?)
     }
@@ -4764,8 +4785,8 @@ impl Store {
         }))
     }
 
-    /// What the conversation view needs besides the transcript itself:
-    /// where the worker runs and its Claude Code session, and with
+    /// What the work log needs besides the transcript itself: where the
+    /// worker runs and its tool's session, and with
     /// `history` the Ryugu side of its history (tasks and the questions and
     /// permissions they raised), oldest first as the conversation is read.
     pub fn worker_transcript_context(&self, worker_id: &str, history: bool) -> StoreResult<Value> {
@@ -8572,6 +8593,37 @@ mod tests {
         );
         s.end_standby(&c.task_id).unwrap();
         assert_eq!(s.finished_interactive_blocks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_last_run_has_no_handle_once_its_block_is_closed() {
+        let mut s = Store::open_in_memory().unwrap();
+        let c = kept_interactive_claim(&mut s);
+        let run = |s: &Store| s.last_run(&c.worker_id).unwrap().unwrap();
+        let first = run(&s);
+        assert_eq!(
+            (first.attempt_id.as_str(), first.failed),
+            (&*c.attempt_id, false)
+        );
+        assert!(first.handle.is_some());
+        s.conn
+            .execute("UPDATE worker_blocks SET state='closed'", [])
+            .unwrap();
+        assert_eq!(run(&s).handle, None);
+        // A retry is the last run, and says that the task failed.
+        s.conn
+            .execute_batch(&format!(
+                "UPDATE tasks SET status='failed';
+                 INSERT INTO attempts (id, task_id, attempt_no, state, capability_hash,
+                                       started_at, slot_released_at)
+                 SELECT 'att_later', task_id, 2, 'exited', 'x', started_at + 1, started_at + 2
+                 FROM attempts WHERE id='{}';",
+                c.attempt_id
+            ))
+            .unwrap();
+        let last = run(&s);
+        assert_eq!((last.attempt_id.as_str(), last.failed), ("att_later", true));
+        assert!(s.last_run("w_none").unwrap().is_none());
     }
 
     #[test]

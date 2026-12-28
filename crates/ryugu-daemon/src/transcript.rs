@@ -156,8 +156,8 @@ fn find(session_id: &str, dir: impl Fn(&str) -> Option<OsString>) -> Option<Path
             path.file_name()
                 .is_some_and(|name| name.to_string_lossy().ends_with(&pi_name))
         });
-    claude
-        .chain(pi)
+    // The last of equals wins; the remote script keeps the first.
+    pi.chain(claude)
         .filter(|path| path.is_file())
         .max_by_key(|path| path.metadata().and_then(|meta| meta.modified()).ok())
 }
@@ -380,7 +380,7 @@ fn fit(
     }
 }
 
-/// Normalize transcript lines into what the conversation view shows.
+/// Normalize transcript lines into what the work log shows.
 /// `base` is the file offset of the first byte, so each entry carries the
 /// offset of its line.
 pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
@@ -520,7 +520,7 @@ fn from_pi(entry: &Value) -> Value {
                 .collect();
             // A failed model call may leave nothing but this.
             if let Some(error) = message["errorMessage"].as_str() {
-                blocks.push(json!({"type": "text", "text": error}));
+                blocks.push(json!({"type": "text", "text": format!("Error: {error}")}));
             }
             shaped(&message["role"], json!(blocks))
         }
@@ -712,7 +712,7 @@ mod tests {
                 ("tool_use", "cargo test"),
                 ("tool_result", "FAILED"),
                 ("compact", "Earlier work"),
-                ("assistant", "429 rate limited"),
+                ("assistant", "Error: 429 rate limited"),
             ]
         );
         assert_eq!(entries[3]["id"], entries[4]["tool_use_id"]);

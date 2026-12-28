@@ -3798,10 +3798,14 @@ fn has_worker_terminal(snap: &Value, task: &Value) -> bool {
     snap["diagnostics"]["backend"] == "rex" && task["attempt"]["rex_terminal"] != false
 }
 
-/// Whether the worker takes input in its terminal. One that runs its prompt
-/// and exits only prints there. An older daemon does not say which it is.
+/// Whether the task's worker takes input in its terminal now. One that runs
+/// its prompt and exits only prints there. An older daemon does not say which
+/// it is.
 fn takes_input(snap: &Value, task: &Value) -> bool {
-    has_worker_terminal(snap, task) && task["attempt"]["interactive"] != false
+    has_worker_terminal(snap, task)
+        && task["status"] == "active"
+        && task["attempt"]["state"] == "running"
+        && task["attempt"]["interactive"] != false
 }
 
 #[test]
@@ -3819,15 +3823,17 @@ fn worker_output_uses_attempt_backend_and_current_capabilities() {
         &rex,
         &json!({"attempt":{"rex_terminal":true}})
     ));
-    assert!(takes_input(&rex, &old));
-    assert!(takes_input(&rex, &json!({"attempt":{"interactive":true}})));
+    let run = |interactive: Value| json!({"status":"active","attempt":{"state":"running","interactive":interactive}});
+    assert!(takes_input(&rex, &run(json!(true))));
+    assert!(takes_input(&rex, &run(Value::Null)));
+    assert!(!takes_input(&rex, &run(json!(false))));
+    assert!(!takes_input(&process, &run(json!(true))));
+    let mut done = run(json!(true));
+    done["status"] = json!("done");
+    assert!(!takes_input(&rex, &done));
     assert!(!takes_input(
         &rex,
-        &json!({"attempt":{"interactive":false}})
-    ));
-    assert!(!takes_input(
-        &process,
-        &json!({"attempt":{"interactive":true}})
+        &json!({"status":"queued","attempt":null})
     ));
 }
 
@@ -3915,13 +3921,13 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str) {
     row.append(&send_btn);
     let page = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     let output_only = kind == "log"
-        || (kind == "task" && {
-            let state = ui.state.borrow();
-            let tasks = state.snapshot["tasks"].as_array();
-            tasks
+        || (kind == "task"
+            && ui.state.borrow().snapshot["tasks"]
+                .as_array()
                 .and_then(|tasks| tasks.iter().find(|task| task["task_id"] == id))
-                .is_some_and(|task| !takes_input(&state.snapshot, task))
-        });
+                .is_some_and(|task| {
+                    task["attempt"]["state"] == "running" && task["attempt"]["interactive"] == false
+                }));
     if output_only {
         let note = language::tab(
             "標準出力（読み取り専用）　このワーカーは端末で操作できません。",
@@ -4784,11 +4790,7 @@ fn update_terminal_tabs(ui: &Rc<Ui>) {
                         })
                     })
                     .unwrap_or(&Value::Null);
-                tab.input.set_visible(
-                    task["status"] == "active"
-                        && task["attempt"]["state"] == "running"
-                        && takes_input(&state.snapshot, task),
-                );
+                tab.input.set_visible(takes_input(&state.snapshot, task));
                 tab.follow_up.set_visible(task["status"] == "done");
             }
             (

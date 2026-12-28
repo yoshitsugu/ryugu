@@ -1,17 +1,15 @@
 //! What a running worker is doing now: the last steps of its work log, in
 //! the work detail, so that a glance needs no tab. They are read as the work
 //! log is, while they are on screen, and stay out of the snapshot.
-use super::conversation::{
-    Data, Gate, Read, TIMEOUT, clock, permanent, plain, poll_interval, time_of,
-};
+use super::conversation::{Data, Gate, TIMEOUT, clock, plain, time_of};
 use super::{Ui, Value, call_async, mark_request_error, now_unix};
 use gtk4::glib;
 use gtk4::prelude::*;
+#[cfg(test)]
 use serde_json::json;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Instant;
 
 const ROWS: usize = 3;
 
@@ -51,8 +49,13 @@ struct Step {
     state: State,
 }
 
-/// One line as drawn: time, text, state and the state's style.
-type Row = (String, String, String, &'static str);
+/// One line as drawn. `state` is its words and their style.
+#[derive(PartialEq, Eq, Debug, Default)]
+struct Row {
+    at: String,
+    text: String,
+    state: Option<(String, &'static str)>,
+}
 
 /// Adds the steps of the task's worker to `parent`.
 pub(super) fn show(ui: &Ui, parent: &gtk4::Box, snap: &Value, task: &Value) {
@@ -64,6 +67,7 @@ pub(super) fn show(ui: &Ui, parent: &gtk4::Box, snap: &Value, task: &Value) {
         peek.generation.set(peek.generation.get() + 1);
         *peek.data.borrow_mut() = Data::default();
     }
+    peek.data.borrow_mut().stopped = false;
     *peek.target.borrow_mut() = Target {
         worker: worker.to_owned(),
         remote: snap["workers"].as_array().is_some_and(|workers| {
@@ -95,23 +99,19 @@ pub(super) fn poll(ui: &Rc<Ui>) {
     // A step runs on between reads.
     peek.draw();
     let connection = *ui.generation.borrow();
-    let mut data = peek.data.borrow_mut();
-    let interval = poll_interval(&data, peek.target.borrow().remote);
-    if data.stopped
-        || ui.state.borrow().transcript_read.busy(connection)
-        || data.last_poll.is_some_and(|at| at.elapsed() < interval)
-    {
+    if ui.state.borrow().transcript_read.busy(connection) {
         return;
     }
-    let mut params = json!({"worker_id": peek.target.borrow().worker, "history": false});
-    let read = if data.loaded && data.available == Some(true) {
-        params["after"] = json!(data.end);
-        Read::After
-    } else {
-        Read::Tail
+    let next = {
+        let target = peek.target.borrow();
+        let mut data = peek.data.borrow_mut();
+        data.next_read(&target.worker, target.remote)
     };
-    data.last_poll = Some(Instant::now());
-    drop(data);
+    let Some((read, mut params)) = next else {
+        return;
+    };
+    params["history"] = false.into();
+    params["output"] = false.into();
     ui.state.borrow_mut().transcript_read = Gate::sent_on(connection);
     let generation = peek.generation.get();
     let ui2 = Rc::clone(ui);
@@ -129,9 +129,7 @@ pub(super) fn poll(ui: &Rc<Ui>) {
             }
             Err(error) => {
                 mark_request_error(&ui2, &error);
-                let mut data = peek.data.borrow_mut();
-                data.error = Some(error.to_string());
-                data.stopped = !data.loaded && permanent(&error);
+                peek.data.borrow_mut().fail(&error);
             }
         }
         peek.draw();
@@ -149,39 +147,45 @@ impl Peek {
             .into_iter()
             .map(|step| row(step, target.waiting, now_unix()))
             .collect();
-        if lines.is_empty() {
-            let text = if data.loaded {
-                tr!("まだ途中経過はありません。", "Nothing to show yet.")
-            } else if data.error.is_some() {
-                tr!(
-                    "途中経過を読めませんでした。",
-                    "Could not read the progress."
-                )
-            } else {
-                tr!("途中経過を読み込み中…", "Loading progress…")
-            };
-            lines.push((String::new(), text.to_owned(), String::new(), ""));
-        }
+        let note = if data.error.is_some() {
+            Some(tr!(
+                "途中経過を読めませんでした。",
+                "Could not read the progress."
+            ))
+        } else if !lines.is_empty() {
+            None
+        } else if !data.loaded {
+            Some(tr!("途中経過を読み込み中…", "Loading progress…"))
+        } else if data.available == Some(true) {
+            Some(tr!("まだ途中経過はありません。", "Nothing to show yet."))
+        } else {
+            Some(tr!(
+                "ワーカーの履歴はありません。標準出力は作業ログに出ます。",
+                "This worker has no history. The work log shows its output."
+            ))
+        };
+        lines.extend(note.map(|note| Row {
+            text: note.to_owned(),
+            ..Row::default()
+        }));
         if *self.drawn.borrow() == lines {
             return;
         }
         while let Some(child) = rows.first_child() {
             rows.remove(&child);
         }
-        for (at, text, state, style) in &lines {
+        for Row { at, text, state } in &lines {
             let line = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
             if !at.is_empty() {
-                line.append(&label(at, "command-text"));
+                line.append(&label(at));
             }
-            let step = label(text, "command-text");
+            let step = label(text);
             step.set_hexpand(true);
             step.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             step.set_tooltip_text(Some(text));
             line.append(&step);
-            if !state.is_empty() {
-                line.append(&label(state, "command-text"));
-            }
-            if !style.is_empty() {
+            if let Some((words, style)) = state {
+                line.append(&label(words));
                 line.add_css_class(style);
             }
             rows.append(&line);
@@ -190,18 +194,19 @@ impl Peek {
     }
 }
 
-fn label(text: &str, class: &str) -> gtk4::Label {
+fn label(text: &str) -> gtk4::Label {
     let label = gtk4::Label::new(Some(&plain(text)));
     label.set_xalign(0.);
     label.set_single_line_mode(true);
-    label.add_css_class(class);
+    label.add_css_class("command-text");
     label
 }
 
 /// The last steps since `since`, oldest first: what the worker said and the
 /// tools it called.
 fn steps(entries: &[Value], since: i64) -> Vec<Step> {
-    let failed: HashMap<&str, bool> = entries
+    // By call, whether its result is an error.
+    let results: HashMap<&str, bool> = entries
         .iter()
         .filter(|e| e["kind"] == "tool_result")
         .filter_map(|e| Some((e["tool_use_id"].as_str()?, e["is_error"] == true)))
@@ -216,7 +221,7 @@ fn steps(entries: &[Value], since: i64) -> Vec<Step> {
             let text = e["text"].as_str().unwrap_or_default();
             let (text, state) = match e["kind"].as_str()? {
                 "tool_use" => {
-                    let state = match e["id"].as_str().and_then(|id| failed.get(id)) {
+                    let state = match e["id"].as_str().and_then(|id| results.get(id)) {
                         Some(true) => State::Failed,
                         None if !later => State::Open,
                         _ => State::Settled,
@@ -252,10 +257,10 @@ fn row(step: Step, waiting: bool, now: i64) -> Row {
         .at
         .and_then(|at| clock(at, "%H:%M"))
         .unwrap_or_default();
-    let (state, style) = match step.state {
-        State::Settled => (String::new(), ""),
-        State::Failed => (tr!("失敗", "Failed").to_owned(), "failed"),
-        State::Open if waiting => (tr!("確認待ち", "Waiting").to_owned(), "waiting"),
+    let state = match step.state {
+        State::Settled => None,
+        State::Failed => Some((tr!("失敗", "Failed").to_owned(), "failed")),
+        State::Open if waiting => Some((tr!("確認待ち", "Waiting").to_owned(), "waiting")),
         State::Open => {
             let minutes = step.at.map_or(0, |at| (now - at) / 60);
             let state = if minutes > 0 {
@@ -263,10 +268,14 @@ fn row(step: Step, waiting: bool, now: i64) -> Row {
             } else {
                 tr!("実行中", "Running").to_owned()
             };
-            (state, "running")
+            Some((state, "running"))
         }
     };
-    (at, step.text, state, style)
+    Row {
+        at,
+        text: step.text,
+        state,
+    }
 }
 
 #[cfg(test)]
@@ -339,8 +348,9 @@ mod tests {
             text: "x".into(),
             state: State::Open,
         };
-        assert_eq!(row(open(), false, T0 + 59).3, "running");
-        assert!(row(open(), false, T0 + 125).2.contains('2'));
-        assert_eq!(row(open(), true, T0 + 125).3, "waiting");
+        let state = |waiting, now| row(open(), waiting, now).state.unwrap();
+        assert_eq!(state(false, T0 + 59).1, "running");
+        assert!(state(false, T0 + 125).0.contains('2'));
+        assert_eq!(state(true, T0 + 125).1, "waiting");
     }
 }

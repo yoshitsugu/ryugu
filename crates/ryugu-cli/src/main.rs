@@ -577,18 +577,18 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
                 &json!({"worker_id": worker, "history": json_out}),
             )?;
             let mut first = true;
-            // `available` as last printed, so a follow reports a change.
-            let mut printed_available = Value::Null;
+            // The state as last printed, so a follow reports a change.
+            let mut printed = Value::Null;
             // Whether the last read was of the end of the file, not a follow-on.
             let mut from_tail = true;
             let mut said = String::new();
             loop {
                 let entries = v["entries"].as_array().cloned().unwrap_or_default();
                 if json_out {
-                    if first || json_follow_has_news(&v, &printed_available) {
+                    if first || json_follow_has_news(&v, &printed) {
                         println!("{v}");
-                        printed_available = v["available"].clone();
                     }
+                    printed = follow_state(&v);
                 } else {
                     // A follow prints a notice once, not on every poll.
                     let notice = [
@@ -2119,13 +2119,18 @@ fn hook_decision(answer: &Value) -> Option<Value> {
     }
 }
 
-/// Whether a followed transcript read in JSON says anything new: entries, a
-/// reset, a note, or a change in whether the transcript can be read.
-fn json_follow_has_news(v: &Value, printed_available: &Value) -> bool {
+/// What stays the same from read to read while nothing happens: whether the
+/// transcript can be read, the note, and what a run without one printed.
+fn follow_state(v: &Value) -> Value {
+    json!([v["available"], v["note"], v["output"]])
+}
+
+/// Whether a followed transcript read in JSON says anything new since
+/// `printed`, the state of the read before.
+fn json_follow_has_news(v: &Value, printed: &Value) -> bool {
     v["entries"].as_array().is_some_and(|e| !e.is_empty())
         || v["reset"] == true
-        || !v["note"].is_null()
-        || v["available"] != *printed_available
+        || follow_state(v) != *printed
 }
 
 /// One transcript entry as plain text for `ryugu-cli transcript`. Control
@@ -3057,20 +3062,23 @@ mod tests {
     #[test]
     fn a_json_follow_prints_only_news() {
         let quiet = json!({"available": true, "entries": [], "reset": false, "note": null});
-        assert!(!json_follow_has_news(&quiet, &json!(true)));
-        assert!(json_follow_has_news(&quiet, &json!(false)));
-        let gone = json!({"available": false, "entries": [], "reset": false, "note": null});
-        assert!(json_follow_has_news(&gone, &json!(true)));
-        assert!(!json_follow_has_news(&gone, &json!(false)));
-        let mut news = quiet.clone();
-        news["entries"] = json!([{"kind": "user"}]);
-        assert!(json_follow_has_news(&news, &json!(true)));
-        let mut news = quiet.clone();
-        news["reset"] = json!(true);
-        assert!(json_follow_has_news(&news, &json!(true)));
-        let mut news = quiet;
-        news["note"] = json!("n");
-        assert!(json_follow_has_news(&news, &json!(true)));
+        let printed = follow_state(&quiet);
+        assert!(!json_follow_has_news(&quiet, &printed));
+        for (key, value) in [
+            ("available", json!(false)),
+            ("entries", json!([{"kind": "user"}])),
+            ("reset", json!(true)),
+            ("note", json!("n")),
+            ("output", json!("cannot exec pi")),
+        ] {
+            let mut news = quiet.clone();
+            news[key] = value;
+            assert!(json_follow_has_news(&news, &printed), "{key}");
+        }
+        // A note that stays, as while a worker has no transcript, is said once.
+        let mut noted = quiet;
+        noted["note"] = json!("n");
+        assert!(!json_follow_has_news(&noted, &follow_state(&noted)));
     }
 
     #[test]

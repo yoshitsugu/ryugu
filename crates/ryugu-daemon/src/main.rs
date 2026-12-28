@@ -746,13 +746,16 @@ fn attempt_log_tail(
 /// where the worker runs. `history` adds the Ryugu side of the worker's
 /// history from the store; a view polling for new lines leaves it out.
 /// `available` is false when no transcript can be read, as for simulated,
-/// Codex, Vibe and adopted workers and for a tool that failed to start;
-/// `output` then holds the end of what the worker's last run printed.
+/// Codex, Vibe and adopted workers and for a tool that failed to start.
+/// `output`, unless the caller leaves it out, then holds the end of what the
+/// worker's last run printed; so it does when that run failed, whatever the
+/// transcript has from earlier ones.
 fn worker_transcript(
     daemon: &Daemon,
     worker_id: &str,
     request: transcript::Request,
     history: bool,
+    output: bool,
 ) -> Result<Value, (&'static str, String)> {
     let mut context = daemon
         .lock_store()
@@ -789,37 +792,37 @@ fn worker_transcript(
         })
         .map_err(|e| ("internal", e))?
     };
-    context["available"] = json!(loaded.is_some());
-    match loaded {
-        Some(Value::Object(window)) => {
-            for (key, value) in window {
-                context[key] = value;
-            }
+    let available = loaded.is_some();
+    context["available"] = json!(available);
+    if let Some(Value::Object(window)) = loaded {
+        for (key, value) in window {
+            context[key] = value;
         }
-        _ => match last_run_output(daemon, worker_id) {
+    }
+    if output
+        && let Some(run) = daemon.lock_store().last_run(worker_id).map_err(store_err)?
+        && (!available || run.failed)
+    {
+        match run_output(daemon, &run) {
             Ok(output) => context["output"] = json!(output),
             Err((_, error)) => {
                 context["note"] = json!(format!("The worker's output could not be read: {error}"));
             }
-        },
+        }
     }
     Ok(context)
 }
 
-/// The end of what the worker's last run printed: its Rex screen, or its log
-/// file. Empty when it has not run or printed nothing.
-fn last_run_output(daemon: &Daemon, worker_id: &str) -> Result<String, (&'static str, String)> {
+/// The end of what a run printed: its Rex screen, or its log file.
+fn run_output(daemon: &Daemon, run: &store::LastRun) -> Result<String, (&'static str, String)> {
     const MAX_BYTES: usize = 16 * 1024;
-    let run = daemon.lock_store().last_run(worker_id).map_err(store_err)?;
-    let Some((attempt_id, handle)) = run else {
-        return Ok(String::new());
-    };
-    match handle {
+    match run.handle.as_deref() {
+        None => Ok(String::new()),
         Some(handle) if daemon.cfg.backend_kind == "rex" && handle.starts_with("rex:") => daemon
             .backend
-            .capture_block(&handle)
+            .capture_block(handle)
             .map_err(|e| ("internal", e)),
-        _ => attempt_log_tail(daemon, &attempt_id, MAX_BYTES)
+        Some(_) => attempt_log_tail(daemon, &run.attempt_id, MAX_BYTES)
             .map(|v| v["log"].as_str().unwrap_or_default().to_owned()),
     }
 }
@@ -2148,7 +2151,8 @@ fn handle_method(
         // with neither, the end of the transcript is read. A response holds
         // `entries` from `start` to `end`, `reset` when the file was replaced
         // and `history` (tasks and requests) unless `history` is false.
-        // With no transcript it holds `output`, what the last run printed.
+        // With no transcript, or after a failed run, it holds `output`, what
+        // the last run printed, unless `output` is false.
         // A replaced file is noticed only when it is shorter than `after` or
         // `before`, and then its end is read; one that has already grown
         // past it is read on (or back) from that offset.
@@ -2170,7 +2174,14 @@ fn handle_method(
                 (None, None) => transcript::Request::Tail,
             };
             let history = param_opt_bool(params, "history")?.unwrap_or(true);
-            worker_transcript(daemon, param_str(params, "worker_id")?, request, history)
+            let output = param_opt_bool(params, "output")?.unwrap_or(true);
+            worker_transcript(
+                daemon,
+                param_str(params, "worker_id")?,
+                request,
+                history,
+                output,
+            )
         }
         "worker_diff" => {
             require(role, &[Role::Operator])?;

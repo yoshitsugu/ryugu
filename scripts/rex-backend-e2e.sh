@@ -46,6 +46,9 @@ $CLI enqueue --title "rex follow-up" --brief "same worker" --worker "$WORKER" >/
 answer_all
 wait_done_count 2
 
+# Without a transcript the work log has what the last run printed.
+$CLI transcript --worker "$WORKER" --json | grep -q '"output":"fake screen for'
+
 # Sidecar lifecycle.
 BLOCK="$($CLI sidecar --worker "$WORKER" --name tests --command 'echo sidecar-tests; sleep 30')"
 $CLI sidecar-capture --block "$BLOCK" | grep -q 'sidecar-tests'

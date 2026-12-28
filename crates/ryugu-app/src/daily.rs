@@ -1538,13 +1538,7 @@ fn work_log(ui: &Rc<Ui>, p: &Panel, s: &Value, row: &Value) {
     let slot = action_group(p);
     // One main action at a time: a request waiting for an answer comes first.
     open_log(ui, &slot(), row, running && !asked);
-    let standby = items(&s["workers"])
-        .iter()
-        .any(|w| w["latest_task_id"] == row["task_id"] && w["standby"] == true);
-    if (running || standby)
-        && super::takes_input(s, row)
-        && row["attempt"]["attempt_id"].is_string()
-    {
+    if super::takes_input(s, row) {
         let id = field(row, "task_id").to_owned();
         let name = field(row, "title").to_owned();
         let caption = tr!("端末で操作する", "Use terminal");

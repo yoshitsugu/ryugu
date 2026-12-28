@@ -38,6 +38,9 @@ pub(super) struct View {
     list: gtk4::Box,
     scroll: gtk4::ScrolledWindow,
     footer: gtk4::Label,
+    // The standard output as drawn. Its text changes in place: a screen can
+    // change with every read, and drawing the list again drops a selection.
+    output: RefCell<Option<gtk4::Label>>,
     follow_up: gtk4::Button,
     follow_up_task: RefCell<Option<String>>,
     data: RefCell<Data>,
@@ -80,13 +83,13 @@ pub(super) struct Data {
     // A failure that asking again will not fix, such as a daemon without
     // the method; polling waits for the tab to be opened again.
     pub(super) stopped: bool,
-    pub(super) last_poll: Option<Instant>,
+    last_poll: Option<Instant>,
     history_key: String,
     pub(super) available: Option<bool>,
-    // What the last run printed, while there is no transcript.
+    // What the last run printed, without a transcript or after it failed.
     output: String,
     start: u64,
-    pub(super) end: u64,
+    end: u64,
     pub(super) entries: Vec<Value>,
     tasks: Vec<Value>,
     requests: Vec<Value>,
@@ -105,6 +108,36 @@ pub(super) enum Read {
 }
 
 impl Data {
+    /// The next read when one is due, and its parameters. The reply names the
+    /// host; `remote`, from the snapshot, is only a guess before it and lacks
+    /// workers of other spaces.
+    pub(super) fn next_read(&mut self, worker: &str, remote: bool) -> Option<(Read, Value)> {
+        let remote = if self.loaded {
+            self.host != "local"
+        } else {
+            remote
+        };
+        let interval = if remote { REMOTE_POLL } else { LOCAL_POLL };
+        if self.stopped || self.last_poll.is_some_and(|at| at.elapsed() < interval) {
+            return None;
+        }
+        self.last_poll = Some(Instant::now());
+        let mut params = json!({"worker_id": worker});
+        if self.loaded && self.available == Some(true) {
+            params["after"] = json!(self.end);
+            Some((Read::After, params))
+        } else {
+            Some((Read::Tail, params))
+        }
+    }
+
+    /// Takes a failed read in. Once loaded, a failure only waits for the next
+    /// poll.
+    pub(super) fn fail(&mut self, error: &ClientError) {
+        self.error = Some(error.to_string());
+        self.stopped = !self.loaded && permanent(error);
+    }
+
     /// Takes a reply in; true when there is something new to draw.
     /// `following` is false while the reader is up in the history, which
     /// then must not be trimmed away.
@@ -143,8 +176,9 @@ impl Data {
         self.available = Some(available);
         let output = value["output"].as_str().unwrap_or_default().trim_end();
         if output != self.output {
+            // New text goes into the label drawn already.
+            changed |= output.is_empty() || self.output.is_empty();
             output.clone_into(&mut self.output);
-            changed = true;
         }
         // A note on a skipped line comes once; the next reads say nothing.
         let note = value["note"].as_str().map(str::to_owned);
@@ -304,23 +338,14 @@ pub(super) fn poll(ui: &Rc<Ui>) {
         // A report drawn before may be for an earlier finish of the task.
         view.reported.borrow_mut().clear();
     }
-    let interval = poll_interval(&data, facts.remote);
-    if ui.state.borrow().transcript_read.busy(connection)
-        || data.last_poll.is_some_and(|at| at.elapsed() < interval)
-    {
+    if ui.state.borrow().transcript_read.busy(connection) {
         return;
     }
-    let read = if data.loaded && data.available == Some(true) {
-        Read::After
-    } else {
-        Read::Tail
-    };
     let history = !data.loaded || data.history_key != facts.history_key;
-    let mut params = json!({"worker_id": worker, "history": history});
-    if read == Read::After {
-        params["after"] = json!(data.end);
-    }
-    data.last_poll = Some(Instant::now());
+    let Some((read, mut params)) = data.next_read(&worker, facts.remote) else {
+        return;
+    };
+    params["history"] = json!(history);
     drop(data);
     request(
         ui,
@@ -329,17 +354,6 @@ pub(super) fn poll(ui: &Rc<Ui>) {
         read,
         history.then_some(facts.history_key),
     );
-}
-
-/// How often to read. The reply names the host; `remote`, from the snapshot,
-/// is only a guess before it and lacks workers of other spaces.
-pub(super) fn poll_interval(data: &Data, remote: bool) -> Duration {
-    let remote = if data.loaded {
-        data.host != "local"
-    } else {
-        remote
-    };
-    if remote { REMOTE_POLL } else { LOCAL_POLL }
 }
 
 /// Sends one read. Only one is under way at a time, for whichever view or
@@ -387,6 +401,12 @@ fn request(ui: &Rc<Ui>, view: &Rc<View>, params: Value, read: Read, history: Opt
                     view2.render(&ui2, read == Read::Before);
                 } else {
                     view2.update_footer(&ui2);
+                    if let Some(label) = &*view2.output.borrow() {
+                        let output = plain(&view2.data.borrow().output).into_owned();
+                        if label.text() != output {
+                            label.set_text(&output);
+                        }
+                    }
                 }
                 if view2.want_earlier.take() {
                     let weak = Rc::downgrade(&view2);
@@ -403,9 +423,7 @@ fn request(ui: &Rc<Ui>, view: &Rc<View>, params: Value, read: Read, history: Opt
                 view2.want_earlier.set(false);
                 let loaded = {
                     let mut data = view2.data.borrow_mut();
-                    data.error = Some(error.to_string());
-                    // Once loaded, a failure only waits for the next poll.
-                    data.stopped = !data.loaded && permanent(&error);
+                    data.fail(&error);
                     data.loaded
                 };
                 if loaded {
@@ -422,7 +440,7 @@ fn request(ui: &Rc<Ui>, view: &Rc<View>, params: Value, read: Read, history: Opt
 /// that is gone, a role that may not read. A failed read of the file, as
 /// over SSH to a host that is briefly out of reach, comes back `internal`
 /// and is asked again at the next poll.
-pub(super) fn permanent(error: &ClientError) -> bool {
+fn permanent(error: &ClientError) -> bool {
     !error.is_transport() && error.code() != Some("internal")
 }
 
@@ -580,6 +598,7 @@ impl View {
             list,
             scroll,
             footer,
+            output: RefCell::default(),
             follow_up,
             follow_up_task: RefCell::default(),
             data: RefCell::default(),
@@ -815,13 +834,13 @@ impl View {
         for item in items.into_iter().skip(hidden) {
             self.item(ui, &item);
         }
-        if !d.output.is_empty() {
+        *self.output.borrow_mut() = (!d.output.is_empty()).then(|| {
             self.block(
                 tr!("標準出力", "Standard output"),
                 &d.output,
                 Some("command-text"),
-            );
-        }
+            )
+        });
         drop(d);
         self.update_footer(ui);
         // A result report may be on screen now; the operator can leave the
@@ -920,7 +939,7 @@ impl View {
         }
     }
 
-    fn block(&self, who: &str, text: &str, class: Option<&str>) {
+    fn block(&self, who: &str, text: &str, class: Option<&str>) -> gtk4::Label {
         let head = text_label(who);
         head.add_css_class("brief-note");
         let body = text_label(text);
@@ -932,6 +951,7 @@ impl View {
         block.append(&head);
         block.append(&body);
         self.list.append(&block);
+        body
     }
 
     /// One line per tool call; the result opens under it.
@@ -1486,6 +1506,9 @@ mod tests {
         assert!(d.absorb(&printed, Read::Tail, None, true, 3));
         assert!(!d.absorb(&printed, Read::Tail, None, true, 4));
         assert_eq!(d.output, "cannot exec pi");
+        printed["output"] = json!("cannot exec pi\nretrying");
+        assert!(!d.absorb(&printed, Read::Tail, None, true, 4));
+        assert_eq!(d.output, "cannot exec pi\nretrying");
         assert!(d.absorb(&reply(&[], 0, 0, false), Read::Tail, None, true, 5));
         assert_eq!(d.output, "");
     }

@@ -5,9 +5,9 @@ cd "$(dirname "$0")/.."
 BIN="$PWD/target/debug"
 STATE="$(mktemp -d /tmp/ryugu-rex-remote.XXXXXX)"
 export HOME="$STATE/home"
-# The transcript reader looks under $CLAUDE_CONFIG_DIR when it is set; the
-# fixture below is planted under $HOME/.claude.
-unset CLAUDE_CONFIG_DIR
+# The transcript reader looks where these point when they are set; the
+# fixtures below are planted under $HOME.
+unset CLAUDE_CONFIG_DIR PI_CODING_AGENT_DIR PI_CODING_AGENT_SESSION_DIR
 export RYUGU_STATE_DIR="$STATE" RYUGU_SOCKET="$STATE/ryugu.sock"
 export FAKE_REX_STATE="$STATE/fake-rex" FAKE_REX_LOG="$STATE/fake-rex.log"
 mkdir -p "$HOME/.config/ryugu" "$STATE/bin" "$STATE/remote-state" "$STATE/remote-work" "$STATE/remote-src"
@@ -59,6 +59,12 @@ mkdir -p "$HOME/.claude/projects/-remote-work"
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"remote hello"}]}}' \
   > "$HOME/.claude/projects/-remote-work/$SESSION.jsonl"
 $CLI transcript --worker "$WORKER" | grep -q '^worker: remote hello$'
+# a follow-up on pi keeps the session ID; the newer transcript is read
+mkdir -p "$HOME/.pi/agent/sessions/--remote-work--"
+printf '%s\n' '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"remote pi"}]}}' \
+  > "$HOME/.pi/agent/sessions/--remote-work--/2026-12-28T00-00-00-000Z_$SESSION.jsonl"
+touch -d '+1 minute' "$HOME/.pi/agent/sessions/--remote-work--"/*.jsonl
+$CLI transcript --worker "$WORKER" | grep -q '^worker: remote pi$'
 # remote repo_path: checked on the host against its allowed_roots
 git init -q "$STATE/remote-src/app"
 if $CLI enqueue --title "outside root" --brief "x" --host build --repo "$STATE/remote-work" >/dev/null 2>&1; then

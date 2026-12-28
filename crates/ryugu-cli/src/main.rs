@@ -201,8 +201,9 @@ fn op_timeout(method: &str) -> Duration {
         // A remote repo_path is resolved over SSH (up to 30s) before the
         // daemon answers.
         "enqueue" | "create_space" | "update_space" => Duration::from_secs(40),
-        // Up to two SSH reads of up to 30s each for a remote transcript.
-        "worker_transcript" => Duration::from_secs(70),
+        // Up to four SSH reads for a remote transcript and one for the run's
+        // output, of up to 30s each.
+        "worker_transcript" => Duration::from_secs(160),
         "adopt_rex_session" => Duration::from_secs(60),
         _ => Duration::from_secs(10),
     }
@@ -3053,10 +3054,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_transcript_call_outlasts_two_ssh_reads() {
+    fn a_transcript_call_outlasts_five_ssh_reads() {
         // The daemon gives each SSH read up to 30s, and a call makes at
-        // most two.
-        assert!(op_timeout("worker_transcript").as_secs() > 2 * 30);
+        // most four of the transcript and one of the output.
+        assert!(op_timeout("worker_transcript").as_secs() > 5 * 30);
     }
 
     #[test]

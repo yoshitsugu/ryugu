@@ -18,6 +18,7 @@
 //! prompt.
 use ryugu_core::agents::Agent;
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -118,17 +119,33 @@ pub fn complete_lines(chunk: &Chunk) -> (u64, u64, &[u8]) {
 }
 
 /// The transcript file of a session on this machine, if its tool has
-/// written one.
-pub fn find_local(session_id: &str) -> Option<PathBuf> {
+/// written one, and a place that could not be searched for it.
+pub fn find_local(session_id: &str) -> (Option<PathBuf>, Option<PathBuf>) {
     let dir = |name: &str| std::env::var_os(name).filter(|d| !d.is_empty());
     find(session_id, dir)
 }
 
 /// The newest of the session's files, since a worker's follow-up can run on
-/// another tool under the same ID. `dir` looks up an environment variable.
-fn find(session_id: &str, dir: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+/// another tool under the same ID. `dir` looks up an environment variable. A
+/// place that cannot be read is passed over, since it need not have to do
+/// with this session, but the last one is returned too: a newer file may be
+/// there.
+fn find(
+    session_id: &str,
+    dir: impl Fn(&str) -> Option<OsString>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let unreadable = RefCell::new(None);
+    let note = |at: &Path, e: &std::io::Error| {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        if !matches!(e.kind(), NotFound | NotADirectory) {
+            unreadable.replace(Some(at.to_path_buf()));
+        }
+    };
     let home = || dir("HOME").map(PathBuf::from);
-    let list = |at: &Path| std::fs::read_dir(at).into_iter().flatten().flatten();
+    let list = |at: &Path| {
+        let entries = std::fs::read_dir(at).inspect_err(|e| note(at, e));
+        entries.into_iter().flatten().flatten()
+    };
     let claude = dir("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .or_else(|| Some(home()?.join(".claude")));
@@ -190,11 +207,16 @@ fn find(session_id: &str, dir: impl Fn(&str) -> Option<OsString>) -> Option<Path
         })
     });
     // Between tools the last of equals wins; the remote script keeps the first.
-    codex
+    let newest = codex
         .chain(pi)
         .chain(claude)
-        .filter(|path| path.is_file())
-        .max_by_key(|path| path.metadata().and_then(|meta| meta.modified()).ok())
+        .filter_map(|path| {
+            let meta = path.metadata().inspect_err(|e| note(&path, e)).ok()?;
+            meta.is_file().then(|| (meta.modified().ok(), path))
+        })
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, path)| path);
+    (newest, unreadable.into_inner())
 }
 
 /// `None` when the file is gone, as after the tool's cleanup.
@@ -223,9 +245,11 @@ pub fn read_local(
 }
 
 /// A POSIX shell script that prints a marker line with `<size> <start>
-/// <reset> <file name>` and then the window's bytes, or the marker and `MISSING` when
-/// the host has no transcript for the session. It looks in the same places as
-/// [`find_local`] and takes the newest file. The marker lets output from
+/// <reset> <file name> <time> <unreadable>` and then the window's bytes. The
+/// size is `MISSING` when the host has no transcript for the session. The
+/// time is the host's clock, and what comes last is a directory that could
+/// not be searched, if any. It looks in the same places as [`find_local`] and
+/// takes the newest file. The marker lets output from
 /// shell startup files come first. Run it with `sh -c`: a login shell such as
 /// zsh fails on a glob that matches nothing. The session ID must pass
 /// [`valid_session_id`]; it is the only value put in. Codex's own ID is read
@@ -241,14 +265,19 @@ pub fn remote_script(session_id: &str, request: Request, len: u64) -> String {
     let n = n.min(u64::MAX >> 1);
     let note = Agent::Codex.session_note(session_id);
     format!(
-        r#"f=; p=${{PI_CODING_AGENT_SESSION_DIR:-${{PI_CODING_AGENT_DIR:-$HOME/.pi/agent}}/sessions}}
+        r#"f=; u=; p=${{PI_CODING_AGENT_SESSION_DIR:-${{PI_CODING_AGENT_DIR:-$HOME/.pi/agent}}/sessions}}
+a=${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/projects
 x=$(cat "$HOME/{note}" 2>/dev/null)
 case $x in *[!A-Za-z0-9_-]*) x= ;; esac
 r=${{CODEX_HOME:-$HOME/.codex}}/sessions
-for c in "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"/projects/*/{session_id}.jsonl "$p"/*_{session_id}.jsonl "$p"/*/*_{session_id}.jsonl ${{x:+"$r"/*/*/*/rollout-*-"$x".jsonl "$r"/*/*/*/rollout-*-"$x"_*.jsonl}}; do
+for d in "$a" "$a"/* "$p" "$p"/* ${{x:+"$r" "$r"/* "$r"/*/* "$r"/*/*/*}}; do
+  if [ -d "$d" ] && ! {{ [ -r "$d" ] && [ -x "$d" ]; }}; then u=$(printf %s "$d" | tr '\n' ' '); fi
+done
+now=$(date +%s)
+for c in "$a"/*/{session_id}.jsonl "$p"/*_{session_id}.jsonl "$p"/*/*_{session_id}.jsonl ${{x:+"$r"/*/*/*/rollout-*-"$x".jsonl "$r"/*/*/*/rollout-*-"$x"_*.jsonl}}; do
   if [ -f "$c" ] && {{ [ -z "$f" ] || [ "$c" -nt "$f" ]; }}; then f=$c; fi
 done
-if [ -z "$f" ]; then printf 'RYUGU-TRANSCRIPT MISSING\n'; exit 0; fi
+if [ -z "$f" ]; then printf 'RYUGU-TRANSCRIPT MISSING 0 0 - %s %s\n' "$now" "$u"; exit 0; fi
 size=$(wc -c < "$f" | tr -d ' '); mode={mode}; n={n}; len={len}; reset=0
 if [ "$mode" != tail ] && [ "$n" -gt "$size" ]; then mode=tail; reset=1; fi
 case $mode in
@@ -256,23 +285,41 @@ case $mode in
   before) end=$n; start=$((n > len ? n - len : 0)) ;;
   *) end=$size; start=$((size > len ? size - len : 0)) ;;
 esac
-printf 'RYUGU-TRANSCRIPT %s %s %s %s\n' "$size" "$start" "$reset" "${{f##*/}}"
+printf 'RYUGU-TRANSCRIPT %s %s %s %s %s %s\n' "$size" "$start" "$reset" "${{f##*/}}" "$now" "$u"
 if [ "$end" -gt "$start" ]; then tail -c +$((start + 1)) "$f" | head -c $((end - start)); fi"#
     )
 }
 
-/// The name of the file that the output of [`remote_script`] is from.
-pub fn remote_file(output: &[u8]) -> String {
+/// What the output of [`remote_script`] says besides the window.
+#[derive(Default)]
+pub struct Remote {
+    /// The name of the file it is from.
+    pub file: String,
+    /// The host's clock when it was read.
+    pub now: Option<i64>,
+    /// As in [`find_local`].
+    pub unreadable: Option<PathBuf>,
+}
+
+pub fn remote_info(output: &[u8]) -> Remote {
     let header = output
         .split(|&b| b == b'\n')
         .find_map(|line| line.strip_prefix(MARKER))
         .unwrap_or_default();
     let header = String::from_utf8_lossy(header);
-    header
-        .split_whitespace()
-        .nth(3)
-        .unwrap_or_default()
-        .to_owned()
+    let mut fields = header.splitn(6, ' ').skip(3);
+    Remote {
+        file: fields.next().unwrap_or_default().to_owned(),
+        now: fields.next().and_then(|now| now.parse().ok()),
+        unreadable: fields.next().filter(|at| !at.is_empty()).map(PathBuf::from),
+    }
+}
+
+/// How far a host's clock is ahead of this machine's, when it read `there`
+/// between `before` and `after` here. A difference that the time in between
+/// explains is none.
+pub fn clock_ahead(there: i64, before: i64, after: i64) -> i64 {
+    there - there.clamp(before, after.max(before))
 }
 
 /// Parse the output of [`remote_script`] run with the same `request` and
@@ -296,7 +343,7 @@ pub fn parse_remote(
         .position(|&b| b == b'\n')
         .ok_or("transcript read printed no header")?;
     let header = String::from_utf8_lossy(&after_marker[..newline]);
-    if header == "MISSING" {
+    if header.split(' ').next() == Some("MISSING") {
         return Ok(None);
     }
     let bad = || format!("unexpected transcript header {header:?}");
@@ -1289,7 +1336,7 @@ mod tests {
                 "CODEX_HOME" if codex_home.get() => Some(home.join("cx").into()),
                 _ => None,
             };
-            let local = find("s1", vars);
+            let local = find("s1", vars).0;
             let mut sh = std::process::Command::new("sh");
             sh.args(["-c", &remote_script("s1", Request::Tail, 12)]);
             for name in [
@@ -1309,7 +1356,7 @@ mod tests {
             assert_eq!(remote.is_some(), local.is_some());
             if let (Some((chunk, _)), Some(path)) = (remote, &local) {
                 assert_eq!(chunk.bytes, std::fs::read(path).unwrap());
-                assert_eq!(*path.file_name().unwrap(), *remote_file(&out));
+                assert_eq!(*path.file_name().unwrap(), *remote_info(&out).file);
             }
             local
         };
@@ -1800,7 +1847,7 @@ mod tests {
         assert!(parse_remote(b"RYUGU-TRANSCRIPT 10 20 0\n", Request::Tail, 3).is_err());
         assert!(parse_remote(b"RYUGU-TRANSCRIPT 10 2 2\n", Request::Tail, 3).is_err());
         assert!(
-            parse_remote(b"RYUGU-TRANSCRIPT MISSING\n", Request::Tail, 3)
+            parse_remote(b"RYUGU-TRANSCRIPT MISSING 0 0 - 5 \n", Request::Tail, 3)
                 .unwrap()
                 .is_none()
         );
@@ -1809,6 +1856,74 @@ mod tests {
         assert!(!valid_session_id("a b"));
         assert!(!valid_session_id("x;rm"));
         assert!(!valid_session_id(""));
+    }
+
+    #[test]
+    fn a_place_that_cannot_be_searched_is_named_and_passed_over() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let home = std::env::temp_dir().join(format!("ryugu-closed-{}", std::process::id()));
+        let sessions = home.join(".pi/agent/sessions");
+        let project = home.join(".claude/projects/-w");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("s1.jsonl"), "{}\n").unwrap();
+        let local = |id| find(id, |name| (name == "HOME").then(|| home.clone().into()));
+        let remote = |id| {
+            let out = std::process::Command::new("sh")
+                .args(["-c", &remote_script(id, Request::Tail, 12)])
+                .env("HOME", &home)
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .env_remove("PI_CODING_AGENT_DIR")
+                .env_remove("PI_CODING_AGENT_SESSION_DIR")
+                .output()
+                .unwrap()
+                .stdout;
+            let found = parse_remote(&out, Request::Tail, 12).unwrap().is_some();
+            (found, remote_info(&out))
+        };
+        // A stray file beside the directories is not one of them.
+        std::fs::write(sessions.join("notes.txt"), "").unwrap();
+        assert_eq!(local("s1"), (Some(project.join("s1.jsonl")), None));
+        let (found, info) = remote("s1");
+        assert!(found && info.unreadable.is_none());
+        assert_eq!(info.file, "s1.jsonl");
+        assert!(info.now.is_some());
+
+        // Every user, root too, fails to open a link to itself.
+        let turning = sessions.join("turning");
+        symlink(&turning, &turning).unwrap();
+        assert_eq!(
+            local("s1"),
+            (Some(project.join("s1.jsonl")), Some(turning.clone()))
+        );
+        assert_eq!(local("s2"), (None, Some(turning.clone())));
+        std::fs::remove_file(&turning).unwrap();
+
+        let closed = sessions.join("--a b--");
+        std::fs::create_dir(&closed).unwrap();
+        let set =
+            |mode| std::fs::set_permissions(&closed, PermissionsExt::from_mode(mode)).unwrap();
+        set(0o000);
+        // Root can read it all the same.
+        if std::fs::read_dir(&closed).is_err() {
+            assert_eq!(local("s1").1.as_ref(), Some(&closed));
+            for (id, there) in [("s1", true), ("s2", false)] {
+                let (found, info) = remote(id);
+                assert_eq!((found, info.unreadable.as_ref()), (there, Some(&closed)));
+                assert!(info.now.is_some());
+            }
+        }
+        set(0o700);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_clock_is_ahead_only_by_what_the_read_does_not_explain() {
+        assert_eq!(clock_ahead(100, 98, 103), 0);
+        assert_eq!(clock_ahead(40, 98, 103), -58);
+        assert_eq!(clock_ahead(163, 98, 103), 60);
+        // The clock here was set back in between.
+        assert_eq!(clock_ahead(98, 98, 90), 0);
     }
 
     #[test]

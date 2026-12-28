@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 const LOCAL_POLL: Duration = Duration::from_millis(900);
 // Each read of a remote transcript is an SSH round trip.
 const REMOTE_POLL: Duration = Duration::from_millis(2900);
-// A remote read can make two SSH reads of up to 30 s each, as in the CLI.
-pub(super) const TIMEOUT: Duration = Duration::from_secs(70);
+// A remote read can make four SSH reads of the transcript and one of the
+// output, of up to 30 s each, as in the CLI.
+pub(super) const TIMEOUT: Duration = Duration::from_secs(160);
 // A long follow drops the oldest lines; scrolling back reads them again.
 const KEEP: usize = 2000;
 // Rows drawn at once; each redraw builds them all again.
@@ -93,6 +94,8 @@ pub(super) struct Data {
     output_error: Option<String>,
     // The file the offsets count in, as the daemon named it.
     file: Value,
+    // Seconds by which the clock of the worker's host is ahead.
+    pub(super) clock_ahead: i64,
     start: u64,
     end: u64,
     pub(super) entries: Vec<Value>,
@@ -205,6 +208,7 @@ impl Data {
             return changed;
         }
         self.file = value["file"].clone();
+        self.clock_ahead = value["clock_ahead"].as_i64().unwrap_or(0);
         let entries = value["entries"].as_array().cloned().unwrap_or_default();
         let start = value["start"].as_u64().unwrap_or(0);
         let end = value["end"].as_u64().unwrap_or(0);
@@ -212,13 +216,12 @@ impl Data {
         match read {
             Read::Before if reset => {
                 // The file was replaced while scrolling back: read it anew.
-                let (title, host) = (
-                    std::mem::take(&mut self.title),
-                    std::mem::take(&mut self.host),
-                );
+                let old = std::mem::take(self);
                 *self = Self {
-                    title,
-                    host,
+                    title: old.title,
+                    host: old.host,
+                    output: old.output,
+                    output_error: old.output_error,
                     ..Self::default()
                 };
                 return true;
@@ -1548,6 +1551,11 @@ mod tests {
         moved["file"] = json!("b.jsonl");
         assert!(d.absorb(&moved, Read::Before, None, true, 6));
         assert_eq!(d.output, "cannot exec pi\nretrying");
+        moved["reset"] = json!(true);
+        assert!(d.absorb(&moved, Read::Before, None, true, 6));
+        assert!(!d.loaded);
+        assert_eq!(d.output, "cannot exec pi\nretrying");
+        assert_eq!(d.output_error.as_deref(), Some("rex is gone"));
         assert!(d.absorb(&moved, Read::Tail, None, true, 7));
         assert_eq!((d.output.as_str(), &d.output_error), ("", &None));
         assert_eq!(d.file, "b.jsonl");

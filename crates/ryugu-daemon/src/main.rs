@@ -666,6 +666,20 @@ fn worker_diff_value(daemon: &Daemon, worker_id: &str) -> Result<Value, (&'stati
     }))
 }
 
+/// The end of a worker's local log; `None` when there is no log yet.
+fn read_log_tail(path: &Path, max_bytes: usize) -> std::io::Result<Option<String>> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let start = file.metadata()?.len().saturating_sub(max_bytes as u64);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64).read_to_end(&mut bytes)?;
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
 fn attempt_log_tail(
     daemon: &Daemon,
     attempt_id: &str,
@@ -682,23 +696,18 @@ fn attempt_log_tail(
             .state_dir
             .join("logs")
             .join(format!("{attempt_id}.log"));
-        match std::fs::File::open(&path) {
-            Ok(mut file) => {
-                let len = file.metadata().map_or(0, |meta| meta.len());
-                let start = len.saturating_sub(max_bytes as u64);
-                let _ = file.seek(SeekFrom::Start(start));
-                let mut bytes = Vec::new();
-                let _ = file.take(max_bytes as u64).read_to_end(&mut bytes);
-                (
-                    String::from_utf8_lossy(&bytes).into_owned(),
-                    if daemon.cfg.backend_kind == "rex" {
-                        "Rex capture is available in the terminal tab; this is the daemon worker log."
-                    } else {
-                        ""
-                    },
-                )
-            }
-            Err(_) => (
+        let log = read_log_tail(&path, max_bytes)
+            .map_err(|e| ("internal", format!("read worker log: {e}")))?;
+        match log {
+            Some(log) => (
+                log,
+                if daemon.cfg.backend_kind == "rex" {
+                    "Rex capture is available in the terminal tab; this is the daemon worker log."
+                } else {
+                    ""
+                },
+            ),
+            None => (
                 String::new(),
                 if daemon.cfg.backend_kind == "rex" {
                     "No daemon log file for this Rex attempt; use the terminal tab capture."
@@ -768,10 +777,13 @@ fn worker_transcript(
         .to_owned();
     let host_name = context["host"].as_str().unwrap_or("local").to_owned();
     let window = transcript::DEFAULT_WINDOW;
+    let mut unreadable = None;
     let loaded = if !transcript::valid_session_id(&session) {
         None
     } else if host_name == "local" {
-        match transcript::find_local(&session) {
+        let (path, skipped) = transcript::find_local(&session);
+        unreadable = skipped;
+        match path {
             Some(path) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 transcript::load_file(request, file, window, |request, len| {
@@ -782,21 +794,29 @@ fn worker_transcript(
             }
             None => None,
         }
-    } else {
-        let Some(host) = rex_host(daemon, &host_name).filter(|h| h.ssh.is_some()) else {
-            context["available"] = json!(false);
-            context["note"] = json!(format!(
-                "Host {host_name} is not configured with an ssh target to read transcripts with."
-            ));
-            return Ok(context);
-        };
+    } else if let Some(host) = rex_host(daemon, &host_name).filter(|h| h.ssh.is_some()) {
         transcript::load_file(request, file, window, |request, len| {
             let script = transcript::remote_script(&session, request, len);
+            let before = store::now_secs();
             let out = run_ssh_bytes(host, &format!("sh -c {}", shell_quote(&script)), None)?;
             let read = transcript::parse_remote(&out, request, len)?;
-            Ok(read.map(|read| (read, transcript::remote_file(&out))))
+            let info = transcript::remote_info(&out);
+            unreadable = info.unreadable;
+            // The entries carry the host's time, the run that of this clock.
+            context["clock_ahead"] = json!(info.now.map_or(0, |now| transcript::clock_ahead(
+                now,
+                before,
+                store::now_secs()
+            )));
+            Ok(read.map(|read| (read, info.file)))
         })
         .map_err(|e| ("internal", e))?
+    } else {
+        // Rex may still reach the host by its server for the output below.
+        context["note"] = json!(format!(
+            "Host {host_name} is not configured with an ssh target to read transcripts with."
+        ));
+        None
     };
     let available = loaded.is_some();
     context["available"] = json!(available);
@@ -804,6 +824,17 @@ fn worker_transcript(
         for (key, value) in window {
             context[key] = value;
         }
+    }
+    // Once per view, as a poll for new lines would only repeat it.
+    if let Some(at) = unreadable.filter(|_| !matches!(request, transcript::Request::After(_))) {
+        let missed = format!(
+            "Could not look for the history in {}; a newer one may be there.",
+            at.display()
+        );
+        context["note"] = json!(match context["note"].as_str() {
+            Some(note) => format!("{note} {missed}"),
+            None => missed,
+        });
     }
     // Its own statement: as the condition of an `if let` it would keep the
     // store locked while the output is read, which locks it again.
@@ -821,6 +852,12 @@ fn worker_transcript(
     Ok(context)
 }
 
+/// At most the last `max_bytes` of `text`, starting at a whole character.
+fn text_tail(text: &str, max_bytes: usize) -> &str {
+    let start = text.len().saturating_sub(max_bytes);
+    &text[text.ceil_char_boundary(start)..]
+}
+
 /// The end of what a run printed: its Rex screen, or its log file.
 fn run_output(daemon: &Daemon, run: &store::LastRun) -> Result<String, (&'static str, String)> {
     const MAX_BYTES: usize = 16 * 1024;
@@ -829,6 +866,7 @@ fn run_output(daemon: &Daemon, run: &store::LastRun) -> Result<String, (&'static
         Some(handle) if daemon.cfg.backend_kind == "rex" && handle.starts_with("rex:") => daemon
             .backend
             .capture_block(handle)
+            .map(|screen| text_tail(&screen, MAX_BYTES).to_owned())
             .map_err(|e| ("internal", e)),
         Some(_) => attempt_log_tail(daemon, &run.attempt_id, MAX_BYTES)
             .map(|v| v["log"].as_str().unwrap_or_default().to_owned()),
@@ -4708,6 +4746,29 @@ mod tests {
         );
         assert_eq!(flagged_paths(""), Vec::<String>::new());
         assert_eq!(flagged_paths("H only.rs\n"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn only_a_missing_worker_log_reads_as_none() {
+        let dir = std::env::temp_dir().join(format!("ryugu-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("a.log");
+        assert_eq!(read_log_tail(&log, 4).unwrap(), None);
+        std::fs::write(&log, "started\nend\n").unwrap();
+        assert_eq!(read_log_tail(&log, 4).unwrap().as_deref(), Some("end\n"));
+        // A directory opens but does not read; a path below a file does not
+        // open.
+        assert!(read_log_tail(&dir, 4).is_err());
+        assert!(read_log_tail(&log.join("b.log"), 4).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_text_tail_starts_at_a_whole_character() {
+        assert_eq!(text_tail("竜宮", 6), "竜宮");
+        assert_eq!(text_tail("竜宮", 5), "宮");
+        assert_eq!(text_tail("竜宮", 2), "");
+        assert_eq!(text_tail("ab", 16), "ab");
     }
 
     #[test]

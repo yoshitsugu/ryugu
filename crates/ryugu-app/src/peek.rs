@@ -148,7 +148,7 @@ impl Peek {
         };
         let target = self.target.borrow();
         let data = self.data.borrow();
-        let mut lines: Vec<Row> = steps(&data.entries, target.since)
+        let mut lines: Vec<Row> = steps(&data.entries, target.since, data.clock_ahead)
             .into_iter()
             .map(|step| row(step, target.waiting, now_unix()))
             .collect();
@@ -208,8 +208,9 @@ fn label(text: &str) -> gtk4::Label {
 }
 
 /// The last steps since `since`, oldest first: what the worker said and the
-/// tools it called.
-fn steps(entries: &[Value], since: i64) -> Vec<Step> {
+/// tools it called. The worker's clock is `ahead` of the one `since` is from.
+fn steps(entries: &[Value], since: i64, ahead: i64) -> Vec<Step> {
+    let time_of = |e: &Value| time_of(e).map(|at| at - ahead);
     // By call, whether its result is an error.
     let results: HashMap<&str, bool> = entries
         .iter()
@@ -318,7 +319,7 @@ mod tests {
             result("b", "2026-01-01T00:00:05Z", true),
         ];
         assert_eq!(
-            texts(&steps(&entries, T0)),
+            texts(&steps(&entries, T0, 0)),
             [
                 ("▸ bash  a", State::Settled),
                 ("▸ bash  b", State::Failed),
@@ -326,7 +327,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            texts(&steps(&entries[..1], T0)),
+            texts(&steps(&entries[..1], T0, 0)),
             [("Reading.", State::Settled)]
         );
     }
@@ -339,11 +340,19 @@ mod tests {
             tool("new", "2026-01-01T00:01:01Z"),
         ];
         assert_eq!(
-            texts(&steps(&entries, T0 + 60)),
+            texts(&steps(&entries, T0 + 60, 0)),
             [("▸ bash  new", State::Open)]
         );
+        // The worker's clock is a minute behind, then ahead.
+        assert_eq!(steps(&entries, T0 + 120, 0), []);
+        assert_eq!(
+            texts(&steps(&entries, T0 + 120, -60)),
+            [("▸ bash  new", State::Open)]
+        );
+        assert_eq!(steps(&entries, T0 + 120, -60)[0].at, Some(T0 + 121));
+        assert_eq!(steps(&entries, T0, 60).len(), 1);
         // A call the next request cut off no longer runs.
-        assert_eq!(steps(&entries, T0)[0].state, State::Settled);
+        assert_eq!(steps(&entries, T0, 0)[0].state, State::Settled);
     }
 
     #[test]

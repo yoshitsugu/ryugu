@@ -4762,7 +4762,7 @@ fn show_sidecar_popover(ui: &Rc<Ui>, anchor: &gtk4::Button, worker_id: Option<&s
 
 fn update_terminal_tabs(ui: &Rc<Ui>) {
     // The peek and the work log share one read at a time. They are never on
-    // screen together, so neither keeps the other waiting for long.
+    // screen together, or the first of them would take every turn.
     peek::poll(ui);
     if !ui.daily.tools_visible() {
         return;

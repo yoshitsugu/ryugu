@@ -89,7 +89,9 @@ pub(super) struct Data {
     pub(super) available: Option<bool>,
     // What the last run printed, without a transcript or after it failed.
     output: String,
-    // The file the offsets count in.
+    // Why the output could not be read.
+    output_error: Option<String>,
+    // The file the offsets count in, as the daemon named it.
     file: Value,
     start: u64,
     end: u64,
@@ -179,25 +181,17 @@ impl Data {
         changed |= self.available != Some(available);
         self.available = Some(available);
         // Reading back does not ask for the output.
-        let kept = self.output.clone();
-        let unread = value["output_error"].as_str().map(|error| {
-            tr_format!(
-                "標準出力を読めませんでした: {error}",
-                "Could not read the standard output: {error}"
-            )
-        });
-        let output = match read {
-            Read::Before => kept.as_str(),
-            Read::Tail | Read::After => unread
-                .as_deref()
-                .or(value["output"].as_str())
-                .unwrap_or_default()
-                .trim_end(),
-        };
-        if output != self.output {
-            // New text goes into the label drawn already.
-            changed |= output.is_empty() || self.output.is_empty();
-            output.clone_into(&mut self.output);
+        if read != Read::Before {
+            let error = value["output_error"].as_str();
+            changed |= error != self.output_error.as_deref();
+            self.output_error = error.map(str::to_owned);
+            let output = value["output"].as_str().unwrap_or_default().trim_end();
+            // What was read last stays when it cannot be read again.
+            if error.is_none() && output != self.output {
+                // New text goes into the label drawn already.
+                changed |= output.is_empty() || self.output.is_empty();
+                output.clone_into(&mut self.output);
+            }
         }
         // A note on a skipped line comes once; the next reads say nothing.
         let note = value["note"].as_str().map(str::to_owned);
@@ -821,6 +815,12 @@ impl View {
             }));
         } else if let Some(note) = &d.note {
             self.note(note);
+        }
+        if let Some(error) = &d.output_error {
+            self.note(&tr_format!(
+                "標準出力を読めませんでした: {error}",
+                "Could not read the standard output: {error}"
+            ));
         }
         let mut items = timeline(&d.entries, &d.tasks, &d.requests, d.start > 0);
         if !self.thinking.is_active() {
@@ -1537,8 +1537,20 @@ mod tests {
         printed["output"] = json!("cannot exec pi\nretrying");
         assert!(!d.absorb(&printed, Read::Tail, None, true, 4));
         assert_eq!(d.output, "cannot exec pi\nretrying");
-        assert!(d.absorb(&reply(&[], 0, 0, false), Read::Tail, None, true, 5));
-        assert_eq!(d.output, "");
+        // Neither a failed read of it nor reading back clears it.
+        let mut unread = gone.clone();
+        unread["output_error"] = json!("rex is gone");
+        assert!(d.absorb(&unread, Read::Tail, None, true, 5));
+        assert!(!d.absorb(&unread, Read::Tail, None, true, 5));
+        assert_eq!(d.output_error.as_deref(), Some("rex is gone"));
+        assert_eq!(d.output, "cannot exec pi\nretrying");
+        let mut moved = reply(&[], 0, 0, false);
+        moved["file"] = json!("b.jsonl");
+        assert!(d.absorb(&moved, Read::Before, None, true, 6));
+        assert_eq!(d.output, "cannot exec pi\nretrying");
+        assert!(d.absorb(&moved, Read::Tail, None, true, 7));
+        assert_eq!((d.output.as_str(), &d.output_error), ("", &None));
+        assert_eq!(d.file, "b.jsonl");
     }
 
     #[test]

@@ -805,8 +805,8 @@ fn worker_transcript(
             context[key] = value;
         }
     }
-    // On its own line, so that the store is free again while the output is
-    // read.
+    // Its own statement: as the condition of an `if let` it would keep the
+    // store locked while the output is read, which locks it again.
     let run = if output {
         daemon.lock_store().last_run(worker_id).map_err(store_err)?
     } else {
@@ -2164,9 +2164,10 @@ fn handle_method(
         // why that could not be read. `file` names the file read; given back
         // with an offset, it makes a read of another file start over with
         // `reset`, as after a follow-up on another tool.
-        // A replaced file is noticed only when it is shorter than `after` or
-        // `before`, and then its end is read; one that has already grown
-        // past it is read on (or back) from that offset.
+        // A file replaced under the same name is noticed only when it is
+        // shorter than `after` or `before`, and then its end is read; one
+        // that has already grown past it is read on (or back) from that
+        // offset.
         "worker_transcript" => {
             require(role, &[Role::Operator])?;
             let offset = |key: &str| match params.get(key) {
@@ -2186,11 +2187,12 @@ fn handle_method(
             };
             let history = param_opt_bool(params, "history")?.unwrap_or(true);
             let output = param_opt_bool(params, "output")?.unwrap_or(true);
+            let file = param_opt_str(params, "file")?;
             worker_transcript(
                 daemon,
                 param_str(params, "worker_id")?,
                 request,
-                params["file"].as_str(),
+                file,
                 history,
                 output,
             )

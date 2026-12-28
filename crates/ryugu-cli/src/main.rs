@@ -631,9 +631,6 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
                         let mut same = v.clone();
                         same["entries"] = json!([]);
                         same["reset"] = json!(false);
-                        if !json_out {
-                            same["note"] = Value::Null;
-                        }
                         from_tail = false;
                         same
                     }

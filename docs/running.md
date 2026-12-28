@@ -217,16 +217,18 @@ so entries Ryugu does not recognize are skipped.
 ryugu-cli transcript --worker WORKER_ID [--follow] [--json]
 ```
 
-A view that follows a transcript, such as `--follow`, notices that the file
-was replaced only when the new file is shorter than what was already read;
-the view then shows the new file's end. A replacement that has already grown past that
-point is read on from the same byte offset.
+When the worker moves to another file, as in a follow-up on another tool, a
+view that follows the transcript, such as `--follow`, shows the new file's
+end. A file replaced under the same name is noticed only when it is shorter
+than what was already read; one that has already grown past that point is
+read on from the same byte offset.
 
 With `--json`, the worker's history lists its newest 200 tasks and 500
 requests, with summaries cut at 1,000 characters and at most 3 MiB of JSON in
 all; `tasks_omitted` and `requests_omitted` count any older ones left out.
 
-With `--json`, `output` holds what the last run printed in the cases above.
+With `--json`, `output` holds what the last run printed in the cases above,
+or `output_error` why it could not be read.
 
 Tool output in a transcript can contain secrets. Only the operator reads it,
 and it is not sent to Chief.
@@ -263,7 +265,8 @@ Select the worker's task and press **Use terminal** to open its terminal in
 the details area. The button is there only for interactive workers; others
 print to a terminal but take no input, and their raw output is under
 **Standard output** in the worker's menu. If such a run stops at a prompt,
-as for a passphrase, cancel it, or run the command with `--interactive`.
+as for a passphrase, cancel the task and start it again on an interactive
+command.
 Click the terminal output or the input field to focus it. When the
 field is empty, arrow keys, Enter and Esc go to the running worker. While
 editing a message or composing with an IME, the field keeps those keys.

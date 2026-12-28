@@ -66,8 +66,10 @@ pub(super) fn show(ui: &Ui, parent: &gtk4::Box, snap: &Value, task: &Value) {
     };
     let peek = &ui.peek;
     let connection = *ui.generation.borrow();
-    if peek.target.borrow().worker != worker || peek.connection.get() != connection {
-        peek.connection.set(connection);
+    if peek.connection.replace(connection) != connection {
+        peek.data.borrow_mut().stopped = false;
+    }
+    if peek.target.borrow().worker != worker {
         peek.generation.set(peek.generation.get() + 1);
         *peek.data.borrow_mut() = Data::default();
     }
@@ -163,8 +165,8 @@ impl Peek {
             Some(tr!("まだ途中経過はありません。", "Nothing to show yet."))
         } else {
             Some(tr!(
-                "ワーカーの履歴はまだありません。標準出力は作業ログで確かめられます。",
-                "This worker has no history yet. See its output in the work log."
+                "ワーカーの履歴はありません。作業ログを見てください。",
+                "This worker has no history. See the work log."
             ))
         };
         lines.extend(note.map(|note| Row {

@@ -1573,9 +1573,6 @@ fn build_ui(app: &adw::Application) {
                 return;
             }
             let id = row.map(|r| r.widget_name().to_string());
-            if already_shown(&ui2, id.as_deref()) {
-                return;
-            }
             if id.is_some() {
                 ui2.daily.show_tools();
                 // A selected inbox item would keep the detail pane, so the
@@ -2375,16 +2372,6 @@ fn clipped_lines(
     lines
 }
 
-/// Whether a worker row was selected again without a click. GTK does this when
-/// the focus comes back to the row, as after its menu closes. Opening the work
-/// log again would then cover the tab that the menu item opened.
-fn already_shown(ui: &Ui, worker_id: Option<&str>) -> bool {
-    let st = ui.state.borrow();
-    worker_id.is_some()
-        && st.selected_request.is_none()
-        && st.selected_worker.as_deref() == worker_id
-}
-
 /// Selects a clicked row. GTK emits row-selected only when the selection
 /// changes, so a click on the row that is already selected emits it here:
 /// the row must still show, for example after an inbox item took the
@@ -2624,10 +2611,7 @@ fn add_worker_row(
         let list = ui.task_list.clone();
         let row2 = row.clone();
         let start_rename = Rc::clone(&start_rename);
-        let ui2 = Rc::clone(ui);
         gesture.connect_pressed(move |_, n_press, x, _| {
-            // A click opens the work log even of the worker shown already.
-            ui2.state.borrow_mut().selected_worker = None;
             press_row(&list, &row2);
             // The ⋮ button occupies the right edge; double-clicking
             // it should open the menu, not rename.
@@ -2721,6 +2705,8 @@ fn rebuild_chat(ui: &Rc<Ui>, snap: &Value) {
 
 fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
     ui.state.borrow_mut().rebuilding = true;
+    let focused = gtk4::prelude::GtkWindowExt::focus(&ui.window)
+        .is_some_and(|widget| widget.is_ancestor(&ui.task_list));
     // Rebuild the chat only when its messages changed, so that other state
     // updates don't move a reader who scrolled up to older messages.
     let chat = &snap["reception_messages"];
@@ -2939,6 +2925,15 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
     select_row(&ui.inbox_list, req.as_ref());
     select_row(&ui.task_list, worker.as_ref());
     select_row(&ui.queue_list, task.as_ref());
+    // The row with the focus is gone. Left to itself, GTK focuses and selects
+    // another one later, which would open that worker over the current tab.
+    let selected = ui.task_list.selected_row();
+    if focused && let Some(row) = selected.clone().or_else(|| ui.task_list.row_at_index(0)) {
+        row.grab_focus();
+        // The focus selects the row, also the first one in place of a worker
+        // that left the list.
+        ui.task_list.select_row(selected.as_ref());
+    }
     ui.state.borrow_mut().rebuilding = false;
 }
 

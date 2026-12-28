@@ -84,9 +84,6 @@ button.compact-action, .daily button.compact-action, .daily menubutton.reminder-
     min-width: 72px; min-height: 26px;
     padding: 2px 11px; border-width: 1px; border-style: solid;
 }
-.daily flowbox.action-group > flowboxchild {
-    padding: 0; margin: 0; background: transparent; border: none;
-}
 .daily .daily-content button.handoff-link {
     background: transparent; border: none; border-radius: 0;
     border-bottom: 1px solid @ryugu_daily_rule; padding: 6px 0;

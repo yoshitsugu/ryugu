@@ -8,6 +8,7 @@ mod reminder;
 mod report;
 pub(super) mod resize;
 mod todo;
+mod wrap;
 use super::{
     MUTATION_TIMEOUT, Rc, RefCell, Ui, Value, adw, attention, call_async, force_refresh, glib,
     json, mark_request_error, now_unix, select_row, select_task, set_status, spaces, update_detail,
@@ -480,18 +481,12 @@ fn section(p: &Panel, name: &str, v: &Value) {
 // Keep actions a single line at the user's font size. Wrap whole buttons
 // when a group no longer fits, leaving navigation rows full-width.
 fn action_group(parent: &Panel) -> impl Fn() -> Panel + use<> {
-    let flow = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .min_children_per_line(1)
-        .column_spacing(8)
-        .row_spacing(8)
-        .halign(gtk4::Align::Start)
-        .build();
-    flow.add_css_class("action-group");
-    parent.append(&flow);
+    let group = Panel::new(Vertical, 0);
+    group.set_layout_manager(Some(wrap::Wrap::new()));
+    parent.append(&group);
     move || {
         let slot = Panel::new(Vertical, 0);
-        flow.append(&slot);
+        group.append(&slot);
         slot
     }
 }

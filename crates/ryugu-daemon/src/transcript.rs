@@ -785,7 +785,13 @@ fn from_codex(entry: &Value) -> Option<Value> {
                     "<user_shell_command>",
                     "<subagent_notification>",
                     "<skill>",
+                    "<recommended_plugins>",
+                    "<codex_internal_context",
+                    "<goal_context>",
                     "# AGENTS.md instructions",
+                    "Warning: apply_patch was requested via ",
+                    "Warning: The maximum number of unified exec processes ",
+                    "Warning: Your account was flagged for ",
                 ]
                 .iter()
                 .any(|start| text.starts_with(start)),
@@ -819,6 +825,11 @@ fn from_codex(entry: &Value) -> Option<Value> {
                 Some("wait") => input["cell_id"].as_str().map(|cell| {
                     let end = input["terminate"] == true;
                     format!("{}cell {cell}", if end { "stop " } else { "" })
+                }),
+                // An older Codex gives the words of the command.
+                Some("shell") => input["command"].as_array().map(|words| {
+                    let words: Vec<&str> = words.iter().filter_map(Value::as_str).collect();
+                    words.join(" ")
                 }),
                 _ => input["cmd"].as_str().map(str::to_owned),
             };
@@ -915,6 +926,13 @@ fn codex_script(input: &str) -> String {
 }
 
 fn patched_files(patch: &str) -> Vec<String> {
+    // Codex takes a header with blanks before it too, but not everywhere.
+    let kinds = ["*** Add File: ", "*** Update File: ", "*** Delete File: "];
+    let blank = |line: &str| line.starts_with(char::is_whitespace);
+    let header = |line: &str| kinds.iter().any(|kind| line.trim_start().starts_with(kind));
+    if patch.lines().any(|line| blank(line) && header(line)) {
+        return Vec::new();
+    }
     let mut files: Vec<String> = Vec::new();
     for line in patch.lines().filter_map(|line| line.strip_prefix("*** ")) {
         if let Some((_, file)) = line.split_once(" File: ") {
@@ -980,6 +998,9 @@ impl<'a> Script<'a> {
     /// `None` when one of these does not end, or when a slash can be read in
     /// two ways.
     fn read(text: &'a str) -> Option<Self> {
+        if text.starts_with("#!") {
+            return None;
+        }
         let bytes = text.as_bytes();
         let mut code = bytes.to_vec();
         let mut strings = Vec::new();
@@ -992,7 +1013,7 @@ impl<'a> Script<'a> {
             let mut template = None;
             match bytes[at] {
                 b'/' if rest.starts_with(b"//") => {
-                    let len = rest.iter().position(|&b| b == b'\n');
+                    let len = text[at..].find(['\n', '\r', '\u{2028}', '\u{2029}']);
                     let end = at + len.unwrap_or(rest.len());
                     code[at..end].fill(b' ');
                     at = end;
@@ -1088,7 +1109,7 @@ impl<'a> Script<'a> {
     /// Whether every tool that the code uses is there by its name: `tools` is
     /// nothing but what comes before a dot or what names are taken out of.
     fn names_its_tools(&self) -> bool {
-        let by_other_ways = ["eval", "Function", "globalThis", "import"];
+        let by_other_ways = ["eval", "Function", "constructor", "globalThis", "import"];
         if self.code.contains('\\') || by_other_ways.iter().any(|w| self.words(w).next().is_some())
         {
             return false;
@@ -1121,7 +1142,8 @@ impl<'a> Script<'a> {
             let taken = |rest: &str| {
                 let (names, rest) = rest.split_once('}')?;
                 let from = rest.trim_start().strip_prefix('=')?.trim_start();
-                Some(!names.contains(['(', ':', '=', ';']) && from.starts_with("tools"))
+                let plain = |c: char| in_word(c) || c == ',' || c.is_whitespace();
+                Some(names.chars().all(plain) && from.starts_with("tools"))
             };
             !(self.code[..at].trim_end().ends_with(['{', ','])
                 && self.says(at + name.len(), &[',', '}'])
@@ -1186,9 +1208,8 @@ impl<'a> Script<'a> {
             }
             if name == "cmd" {
                 let value = self.says(past, &[':']).then(|| self.next(past) + 1)?;
-                let value = self.string(self.next(value))?;
-                self.says(value.end, &[',', '}']).then_some(())?;
-                let value = unescaped(self.inside(value))?;
+                let (value, end) = self.plain(self.next(value))?;
+                self.says(end, &[',', '}']).then_some(())?;
                 cmd = Some(value.replace(['\n', '\r', '\t'], " "));
             }
         }
@@ -1229,17 +1250,20 @@ impl<'a> Script<'a> {
 
     /// The patch that the string at `at` holds, and where the string ends.
     fn patch_string(&self, at: usize) -> Option<(String, usize)> {
+        self.plain(at)
+            .filter(|(patch, _)| patch.trim_start().starts_with("*** Begin Patch"))
+    }
+
+    /// What the string at `at` holds, and where the string ends.
+    fn plain(&self, at: usize) -> Option<(String, usize)> {
         let raw = self.code[at..].strip_prefix("String.raw");
         let at = raw.map_or(at, |rest| self.code.len() - rest.len());
         let string = self.string(at)?;
-        let patch = match raw {
+        let plain = match raw {
             Some(_) => self.inside(string).to_owned(),
             None => unescaped(self.inside(string))?,
         };
-        patch
-            .trim_start()
-            .starts_with("*** Begin Patch")
-            .then_some((patch, string.end))
+        Some((plain, string.end))
     }
 
     /// The word at `at`, empty when there is none, and where it ends.
@@ -1268,21 +1292,36 @@ fn divides(code: &[u8], rest: &[u8]) -> Option<bool> {
         b"typeof",
         b"case",
         b"in",
-        b"of",
         b"await",
         b"else",
         b"do",
+        b"void",
+        b"delete",
+        b"new",
+        b"throw",
+        b"yield",
+        b"instanceof",
+        b"default",
+        b"extends",
+        b"break",
+        b"continue",
+        b"debugger",
     ];
+    // `of` can be a name too, and letters may be blanks here.
+    if &code[start..] == b"of" || !code[start..].is_ascii() {
+        return None;
+    }
     if before.contains(&&code[start..]) {
         // One of these words, unless it is the name of a property.
-        return Some(code[..start].ends_with(b"."));
+        let before = code[..start].trim_ascii_end();
+        return Some(before.ends_with(b".") && !before.ends_with(b"..."));
     }
     if code.ends_with(b"++") || code.ends_with(b"--") {
         return None;
     }
     match code.last() {
-        Some(b'}' | b')') => None,
-        Some(b']' | b'"' | b'\'' | b'`' | b'/') => Some(true),
+        Some(b'}' | b')' | b'/' | b'.') => None,
+        Some(b']' | b'"' | b'\'' | b'`') => Some(true),
         Some(&b) => Some(in_word(b)),
         None => Some(false),
     }
@@ -1371,6 +1410,7 @@ fn codex_output(output: &str) -> (bool, &str) {
         "apply_patch verification failed: ",
         "unsupported custom tool call: ",
         "unsupported call: ",
+        "failed to parse function arguments: ",
         "aborted by user after ",
         "aborted before ",
         "Command blocked by PreToolUse hook",
@@ -1645,7 +1685,7 @@ mod tests {
                 "content":[{"type":"input_text","text":"<permissions instructions>"}]})),
             user(
                 json!(["agents_md.instructions", "environments.environment_context"]),
-                &["# AGENTS.md instructions for /w", "<environment_context>"],
+                &["# AGENTS.md instructions for /w", "<environment_context>", "<goal_context>\nx"],
             ),
             // An older Codex does not name the parts.
             user(Value::Null, &["<environment_context>", "Add tests"]),
@@ -1834,6 +1874,14 @@ mod tests {
                 true,
             ),
             (result("a", function, mcp("x\naborted by user")), false),
+            (
+                result(
+                    "a",
+                    function,
+                    json!("failed to parse function arguments: missing field `cmd`"),
+                ),
+                true,
+            ),
         ] {
             let mut entries = parse(text.as_bytes(), 0);
             settle(&mut entries, &mut Vec::new());
@@ -1854,6 +1902,16 @@ mod tests {
         settle(&mut entries, &mut Vec::new());
         let errors: Vec<bool> = entries.iter().map(|e| e["is_error"] == true).collect();
         assert_eq!(errors, [false, true]);
+    }
+
+    #[test]
+    fn an_older_codex_gives_a_command_as_words() {
+        let arguments = json!({"command": ["bash", "-lc", "cargo test"], "workdir": "/w"});
+        let entry = json!({"type": "response_item", "payload": {
+            "type": "function_call", "name": "shell", "call_id": "a",
+            "arguments": arguments.to_string()}});
+        let entries = parse(line(&entry).as_bytes(), 0);
+        assert_eq!(entries[0]["summary"], "bash -lc cargo test");
     }
 
     #[test]
@@ -1891,6 +1949,10 @@ mod tests {
                 r#"exec_command({cmd: "\u3042 \x41 \ud83d\ude00 \u{1F600} \"\\n\" \d\
 "})"#,
                 "あ A 😀 😀 \"\\n\" d",
+            ),
+            (
+                r#"tools.exec_command({cmd: String.raw`rg -n "\bfoo\b" src`})"#,
+                r#"rg -n "\bfoo\b" src"#,
             ),
             // Neither a comment nor the text of a patch is a call.
             (
@@ -1963,6 +2025,19 @@ mod tests {
             r#"const {[n]: run} = tools; run({cmd}); tools.exec_command({cmd: "ls"})"#,
             r#"tools?.[n]({cmd}); tools.exec_command({cmd: "ls"})"#,
             r#"tools.ex\u0065c_command({cmd}); tools.exec_command({cmd: "ls"})"#,
+            "void /'/.test(a); exec_command({cmd}); void /'/.test(b); exec_command({cmd: 'ls'})",
+            "1 / /'/.x; exec_command({cmd}); 1 / /'/.x; exec_command({cmd: 'ls'})",
+            "of / 2; exec_command({cmd}); const y = 4 / 3; exec_command({cmd: 'ls'})",
+            "x. in / 2; exec_command({cmd}); const y = 4 / 3; exec_command({cmd: 'ls'})",
+            "[...typeof /'/]; exec_command({cmd}); [...typeof /'/]; exec_command({cmd: 'ls'})",
+            "1. / 2; exec_command({cmd}); const y = 4 / 3; exec_command({cmd: 'ls'})",
+            "y =\u{3000}/'/.test(a); exec_command({cmd}); y =\u{3000}/'/.test(b); exec_command({cmd: 'ls'})",
+            "// a\u{2028}exec_command({cmd});\nexec_command({cmd: 'ls'})",
+            "// a\rexec_command({cmd});\nexec_command({cmd: 'ls'})",
+            "#!'\nexec_command({cmd})\n//'\nexec_command({cmd: 'ls'})",
+            "[0, exec_command, 1]\nconst {apply_patch} = tools\nexec_command({cmd: 'ls'})",
+            "(async()=>{}).constructor('x' + 'y')(); exec_command({cmd: 'ls'})",
+            "*** Begin Patch\n*** Add File: a.rs\n+x\n *** Delete File: b.rs\n*** End Patch",
             r#"eval(code); tools.exec_command({cmd: "ls"})"#,
             r#"exec_command({cmd: "no", get cmd() { return more }})"#,
             "text(1)",

@@ -186,19 +186,31 @@ Chief on Codex can read files the daemon's user can read. Vibe keeps
 whatever tools its connectors add; calls that need approval are denied,
 and each Chief turn is saved as a Vibe session.
 
-## Worker conversations
+## Work log
 
-Ryugu reads a Claude Code worker's conversation from the transcript that
-Claude Code keeps for the worker's session on the host where the worker
-runs: `$CLAUDE_CONFIG_DIR/projects/*/<session-id>.jsonl`, or under
-`~/.claude` without that variable, as set for the daemon on this machine and
-for the SSH login on a remote host. Remote transcripts are read over SSH.
-A local Rex worker runs in the Rex server's environment, so give the Rex
-server and the daemon the same `HOME` and `CLAUDE_CONFIG_DIR`.
-Print and interactive workers both have one; simulated, Codex and adopted
-workers do not. Claude Code deletes transcripts after 30 days by default
-(`cleanupPeriodDays`), and its transcript format can change between
-releases, so entries Ryugu does not recognize are skipped.
+**View work log** shows what a worker said and ran, also while it runs. A
+running task's detail shows its last three steps without opening anything.
+Ryugu reads them from the transcript the worker's tool keeps on the host
+where the worker runs:
+
+| Tool | Transcript | Moved by |
+|---|---|---|
+| Claude Code | `~/.claude/projects/*/<session-id>.jsonl` | `CLAUDE_CONFIG_DIR` |
+| pi | `~/.pi/agent/sessions/*/*_<session-id>.jsonl` | `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` |
+
+The variables count as set for the daemon on this machine and for the SSH
+login on a remote host, whose transcripts are read over SSH. A local Rex
+worker runs in the Rex server's environment, so give the Rex server and the
+daemon the same `HOME` and variables. pi's `sessionDir` setting is not read.
+
+Print and interactive workers both have a transcript. Codex, Mistral Vibe,
+simulated and adopted workers, and a tool that failed to start, have none
+that Ryugu reads: the work log then shows what the last run printed. The
+output of a command still running is in neither.
+
+Claude Code deletes transcripts after 30 days by default
+(`cleanupPeriodDays`), and transcript formats can change between releases,
+so entries Ryugu does not recognize are skipped.
 
 ```bash
 ryugu-cli transcript --worker WORKER_ID [--follow] [--json]
@@ -244,8 +256,10 @@ Chief picks the interactive command only for work the user will
 intervene in midway or wants to follow in the terminal. Code changes,
 investigation, review and unattended work stay on the default.
 
-Click a running worker in the sidebar to open its terminal in the details
-area. Click the terminal output or the input field to focus it. When the
+Select the worker's task and press **Use terminal** to open its terminal in
+the details area. The button is there only for interactive workers; others
+print to a terminal but take no input, and their raw output is under
+**Standard output** in the worker's menu. Click the terminal output or the input field to focus it. When the
 field is empty, arrow keys, Enter and Esc go to the running worker. While
 editing a message or composing with an IME, the field keeps those keys.
 Press Enter after typing to submit the message. The on-screen buttons

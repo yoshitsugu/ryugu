@@ -1,5 +1,6 @@
-//! The 会話 tab: what a worker said and ran, read from its Claude Code
-//! transcript while the tab is shown. Like terminal content, the transcript
+//! The 作業ログ tab: what a worker said and ran, read from its tool's
+//! transcript while the tab is shown, or what its last run printed when there
+//! is none. Like terminal content, the transcript
 //! may hold secrets, so it stays in this tab and never enters the snapshot
 //! or Chief. One tab follows the worker last opened.
 use super::{Ui, Value, attention, call_async, daily, language, mark_request_error, spaces};
@@ -18,7 +19,7 @@ const LOCAL_POLL: Duration = Duration::from_millis(900);
 // Each read of a remote transcript is an SSH round trip.
 const REMOTE_POLL: Duration = Duration::from_millis(2900);
 // A remote read can make two SSH reads of up to 30 s each, as in the CLI.
-const TIMEOUT: Duration = Duration::from_secs(70);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(70);
 // A long follow drops the oldest lines; scrolling back reads them again.
 const KEEP: usize = 2000;
 // Rows drawn at once; each redraw builds them all again.
@@ -64,38 +65,40 @@ pub(super) struct View {
 pub(super) struct Gate(Option<u64>);
 
 impl Gate {
-    fn sent_on(connection: u64) -> Self {
+    pub(super) fn sent_on(connection: u64) -> Self {
         Self(Some(connection))
     }
 
-    fn busy(self, connection: u64) -> bool {
+    pub(super) fn busy(self, connection: u64) -> bool {
         self.0 == Some(connection)
     }
 }
 
 #[derive(Default)]
-struct Data {
-    loaded: bool,
+pub(super) struct Data {
+    pub(super) loaded: bool,
     // A failure that asking again will not fix, such as a daemon without
     // the method; polling waits for the tab to be opened again.
-    stopped: bool,
-    last_poll: Option<Instant>,
+    pub(super) stopped: bool,
+    pub(super) last_poll: Option<Instant>,
     history_key: String,
-    available: Option<bool>,
+    pub(super) available: Option<bool>,
+    // What the last run printed, while there is no transcript.
+    output: String,
     start: u64,
-    end: u64,
-    entries: Vec<Value>,
+    pub(super) end: u64,
+    pub(super) entries: Vec<Value>,
     tasks: Vec<Value>,
     requests: Vec<Value>,
     title: String,
     host: String,
     note: Option<String>,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     read_at: Option<i64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Read {
+pub(super) enum Read {
     Tail,
     After,
     Before,
@@ -105,7 +108,7 @@ impl Data {
     /// Takes a reply in; true when there is something new to draw.
     /// `following` is false while the reader is up in the history, which
     /// then must not be trimmed away.
-    fn absorb(
+    pub(super) fn absorb(
         &mut self,
         value: &Value,
         read: Read,
@@ -138,6 +141,11 @@ impl Data {
         let available = value["available"] == true;
         changed |= self.available != Some(available);
         self.available = Some(available);
+        let output = value["output"].as_str().unwrap_or_default().trim_end();
+        if output != self.output {
+            output.clone_into(&mut self.output);
+            changed = true;
+        }
         // A note on a skipped line comes once; the next reads say nothing.
         let note = value["note"].as_str().map(str::to_owned);
         if note.is_some() || read != Read::After || value["reset"] == true {
@@ -296,14 +304,7 @@ pub(super) fn poll(ui: &Rc<Ui>) {
         // A report drawn before may be for an earlier finish of the task.
         view.reported.borrow_mut().clear();
     }
-    // The reply names the host; the snapshot is only a guess before it,
-    // and lacks workers of other spaces.
-    let remote = if data.loaded {
-        data.host != "local"
-    } else {
-        facts.remote
-    };
-    let interval = if remote { REMOTE_POLL } else { LOCAL_POLL };
+    let interval = poll_interval(&data, facts.remote);
     if ui.state.borrow().transcript_read.busy(connection)
         || data.last_poll.is_some_and(|at| at.elapsed() < interval)
     {
@@ -328,6 +329,17 @@ pub(super) fn poll(ui: &Rc<Ui>) {
         read,
         history.then_some(facts.history_key),
     );
+}
+
+/// How often to read. The reply names the host; `remote`, from the snapshot,
+/// is only a guess before it and lacks workers of other spaces.
+pub(super) fn poll_interval(data: &Data, remote: bool) -> Duration {
+    let remote = if data.loaded {
+        data.host != "local"
+    } else {
+        remote
+    };
+    if remote { REMOTE_POLL } else { LOCAL_POLL }
 }
 
 /// Sends one read. Only one is under way at a time, for whichever view or
@@ -410,7 +422,7 @@ fn request(ui: &Rc<Ui>, view: &Rc<View>, params: Value, read: Read, history: Opt
 /// that is gone, a role that may not read. A failed read of the file, as
 /// over SSH to a host that is briefly out of reach, comes back `internal`
 /// and is asked again at the next poll.
-fn permanent(error: &ClientError) -> bool {
+pub(super) fn permanent(error: &ClientError) -> bool {
     !error.is_transport() && error.code() != Some("internal")
 }
 
@@ -489,7 +501,7 @@ fn worker_title(ui: &Ui, worker_id: &str) -> String {
 
 fn tab_text(title: &str) -> String {
     let short: String = title.chars().take(18).collect();
-    format!("💬 {short}")
+    tr_format!("作業ログ {short}", "Log {short}")
 }
 
 impl View {
@@ -709,8 +721,8 @@ impl View {
         let mut text = parts.join(" · ");
         if let Some(error) = &d.error {
             text = tr_format!(
-                "{text}\n会話記録を読めませんでした: {error}",
-                "{text}\nCould not read the conversation: {error}"
+                "{text}\n作業ログを読めませんでした: {error}",
+                "{text}\nCould not read the work log: {error}"
             );
         }
         self.footer.set_text(text.trim());
@@ -749,16 +761,23 @@ impl View {
         if !d.loaded {
             match &d.error {
                 Some(error) => self.note(&tr_format!(
-                    "会話記録を読めませんでした: {error}",
-                    "Could not read the conversation: {error}"
+                    "作業ログを読めませんでした: {error}",
+                    "Could not read the work log: {error}"
                 )),
-                None => self.note(tr!("会話記録を読み込み中…", "Loading conversation…")),
+                None => self.note(tr!("作業ログを読み込み中…", "Loading work log…")),
             }
         } else if d.available == Some(false) {
-            self.note(d.note.as_deref().unwrap_or(tr!(
-                "会話記録が見つかりません。作業を始める前か、Codex・デモ・取り込んだセッションのワーカーです。Ryugu の記録だけを出します。",
-                "No conversation record found. The work has not started, or the worker is Codex, a demo or an adopted session. Only Ryugu's records are shown."
-            )));
+            self.note(d.note.as_deref().unwrap_or(if d.output.is_empty() {
+                tr!(
+                    "ワーカーの履歴はありません。作業を始める前か、履歴を読めない種類のワーカーです。Ryugu の記録だけを出します。",
+                    "This worker has no history. The work has not started, or Ryugu cannot read this kind of worker's history. Only Ryugu's records are shown."
+                )
+            } else {
+                tr!(
+                    "ワーカーの履歴はありません。代わりに標準出力を表示しています。",
+                    "This worker has no history. Its standard output is shown instead."
+                )
+            }));
         } else if let Some(note) = &d.note {
             self.note(note);
         }
@@ -791,10 +810,17 @@ impl View {
             self.list.append(&more);
         }
         if d.loaded && items.is_empty() && d.available == Some(true) {
-            self.note(tr!("まだ会話はありません。", "No conversation yet."));
+            self.note(tr!("まだ何も記録されていません。", "Nothing recorded yet."));
         }
         for item in items.into_iter().skip(hidden) {
             self.item(ui, &item);
+        }
+        if !d.output.is_empty() {
+            self.block(
+                tr!("標準出力", "Standard output"),
+                &d.output,
+                Some("command-text"),
+            );
         }
         drop(d);
         self.update_footer(ui);
@@ -1044,7 +1070,7 @@ fn on_today(snap: &Value, request_id: &str) -> bool {
 }
 
 /// Transcript text can hold NUL, which GTK's C strings cannot.
-fn plain(text: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn plain(text: &str) -> std::borrow::Cow<'_, str> {
     if text.contains('\0') {
         text.replace('\0', "\u{FFFD}").into()
     } else {
@@ -1076,7 +1102,7 @@ fn result_label(result: &Value) -> gtk4::Label {
     label
 }
 
-fn clock(unix: i64, format: &str) -> Option<String> {
+pub(super) fn clock(unix: i64, format: &str) -> Option<String> {
     glib::DateTime::from_unix_local(unix)
         .ok()?
         .format(format)
@@ -1084,7 +1110,7 @@ fn clock(unix: i64, format: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-fn time_of(entry: &Value) -> Option<i64> {
+pub(super) fn time_of(entry: &Value) -> Option<i64> {
     glib::DateTime::from_iso8601(entry["ts"].as_str()?, None)
         .ok()
         .map(|t| t.to_unix())
@@ -1454,6 +1480,14 @@ mod tests {
         assert!(d.absorb(&gone, Read::After, Some("k2".into()), true, 2));
         assert_eq!(d.entries, Vec::<Value>::new());
         assert_eq!((d.tasks.len(), d.history_key.as_str()), (1, "k2"));
+        // What the worker printed shows until there is a transcript.
+        let mut printed = gone.clone();
+        printed["output"] = json!("cannot exec pi\n");
+        assert!(d.absorb(&printed, Read::Tail, None, true, 3));
+        assert!(!d.absorb(&printed, Read::Tail, None, true, 4));
+        assert_eq!(d.output, "cannot exec pi");
+        assert!(d.absorb(&reply(&[], 0, 0, false), Read::Tail, None, true, 5));
+        assert_eq!(d.output, "");
     }
 
     #[test]

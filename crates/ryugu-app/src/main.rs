@@ -13,6 +13,7 @@ use language::Language;
 mod attention;
 mod conversation;
 mod daily;
+mod peek;
 mod provider;
 mod spaces;
 mod terminal;
@@ -107,8 +108,9 @@ struct State {
     chat_restore: Option<spaces::ChatAt>,
     /// The space and message of a `mark_space_read` call in flight.
     read_inflight: Option<(String, i64)>,
-    /// The `worker_transcript` read in flight, which the conversation tab
-    /// sends one at a time, also across closing and reopening it.
+    /// The `worker_transcript` read in flight. The work log tab and the last
+    /// steps in the work detail send one at a time between them, also across
+    /// closing and reopening the tab.
     transcript_read: conversation::Gate,
     /// The space whose default host the placement selector was set from.
     placement_space: Option<String>,
@@ -174,6 +176,8 @@ struct Ui {
     notebook: gtk4::Notebook,
     terminal_tabs: RefCell<Vec<TerminalTab>>,
     conversation: RefCell<Option<Rc<conversation::View>>>,
+    /// The running worker's last steps in the work detail.
+    peek: peek::Peek,
     queue_list: gtk4::ListBox,
     wq_notebook: gtk4::Notebook,
     workers_page: gtk4::Box,
@@ -1295,8 +1299,8 @@ fn build_ui(app: &adw::Application) {
     add_tab_btn.set_width_request(28);
     crate::language::bind(&add_tab_btn, |w| {
         w.set_tooltip_text(Some(tr!(
-            "選択した作業の端末または実行ログを開く",
-            "Open the terminal or log for this task"
+            "選択した作業の端末または標準出力を開く",
+            "Open the terminal or output for this task"
         )));
     });
     let diff_btn = gtk4::Button::with_label("±");
@@ -1526,6 +1530,7 @@ fn build_ui(app: &adw::Application) {
         notebook: notebook.clone(),
         terminal_tabs: RefCell::new(Vec::new()),
         conversation: RefCell::new(None),
+        peek: peek::Peek::default(),
         queue_list,
         wq_notebook,
         workers_page,
@@ -1597,7 +1602,7 @@ fn build_ui(app: &adw::Application) {
                 st.selected_task = latest;
             }
             update_detail(&ui2);
-            // A worker opens on its conversation; the details stay a tab away.
+            // A worker opens on its work log; the details stay a tab away.
             if let Some(id) = id {
                 conversation::open(&ui2, &id);
             }
@@ -3793,6 +3798,12 @@ fn has_worker_terminal(snap: &Value, task: &Value) -> bool {
     snap["diagnostics"]["backend"] == "rex" && task["attempt"]["rex_terminal"] != false
 }
 
+/// Whether the worker takes input in its terminal. One that runs its prompt
+/// and exits only prints there. An older daemon does not say which it is.
+fn takes_input(snap: &Value, task: &Value) -> bool {
+    has_worker_terminal(snap, task) && task["attempt"]["interactive"] != false
+}
+
 #[test]
 fn worker_output_uses_attempt_backend_and_current_capabilities() {
     let rex = json!({"diagnostics":{"backend":"rex"}});
@@ -3807,6 +3818,16 @@ fn worker_output_uses_attempt_backend_and_current_capabilities() {
     assert!(has_worker_terminal(
         &rex,
         &json!({"attempt":{"rex_terminal":true}})
+    ));
+    assert!(takes_input(&rex, &old));
+    assert!(takes_input(&rex, &json!({"attempt":{"interactive":true}})));
+    assert!(!takes_input(
+        &rex,
+        &json!({"attempt":{"interactive":false}})
+    ));
+    assert!(!takes_input(
+        &process,
+        &json!({"attempt":{"interactive":true}})
     ));
 }
 
@@ -3827,8 +3848,8 @@ fn add_terminal_tab(ui: &Rc<Ui>, task_id: &str, title: &str) {
             set_status(
                 ui,
                 tr!(
-                    "実行ログは作業開始後に開けます。",
-                    "The log will be available when work starts."
+                    "標準出力は作業開始後に開けます。",
+                    "The output will be available when work starts."
                 ),
             );
             return;
@@ -3893,16 +3914,24 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str) {
     row.append(&entry);
     row.append(&send_btn);
     let page = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    if kind == "log" {
+    let output_only = kind == "log"
+        || (kind == "task" && {
+            let state = ui.state.borrow();
+            let tasks = state.snapshot["tasks"].as_array();
+            tasks
+                .and_then(|tasks| tasks.iter().find(|task| task["task_id"] == id))
+                .is_some_and(|task| !takes_input(&state.snapshot, task))
+        });
+    if output_only {
         let note = language::tab(
-            "実行ログ（読み取り専用）　この作業には対話端末がありません。",
-            "Read-only log · This task has no interactive terminal.",
+            "標準出力（読み取り専用）　このワーカーは端末で操作できません。",
+            "Read-only output · This worker takes no input.",
         );
         note.set_xalign(0.);
         note.set_wrap(true);
         note.add_css_class("dim-label");
         page.append(&note);
-        label.set_text(tr!("実行ログを取得中…", "Loading log…"));
+        label.set_text(tr!("標準出力を取得中…", "Loading output…"));
     }
     {
         let follow = Rc::new(std::cell::Cell::new(true));
@@ -3949,7 +3978,7 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str) {
     let tab_label = gtk4::Label::new(None);
     language::bind(&tab_label, move |l| {
         let prefix = match kind {
-            "log" => tr!("ログ", "Log"),
+            _ if output_only => tr!("標準出力", "Output"),
             "block" => "▦",
             _ => "⌨",
         };
@@ -4126,7 +4155,19 @@ fn show_worker_menu(
     content.set_margin_bottom(4);
     content.set_width_request(220);
 
-    let rex_enabled = ui.state.borrow().snapshot["diagnostics"]["backend"] == "rex";
+    let (rex_enabled, operable) = {
+        let state = ui.state.borrow();
+        let snap = &state.snapshot;
+        let task = snap["tasks"].as_array().and_then(|tasks| {
+            tasks
+                .iter()
+                .find(|t| t["task_id"].as_str() == latest_task_id)
+        });
+        (
+            snap["diagnostics"]["backend"] == "rex",
+            takes_input(snap, task.unwrap_or(&Value::Null)),
+        )
+    };
     let add_item = |label: &str, sensitive: bool| {
         let btn = gtk4::Button::with_label(label);
         btn.add_css_class("menu-item");
@@ -4171,9 +4212,9 @@ fn show_worker_menu(
             });
         });
     }
-    // Also reopens the conversation after its tab was closed: clicking the
-    // row that is still selected does not.
-    let chat = add_item(tr!("💬 会話", "💬 Conversation"), true);
+    // Also reopens the work log after its tab was closed: clicking the row
+    // that is still selected does not.
+    let chat = add_item(tr!("≡ 作業ログ", "≡ Work log"), true);
     {
         let ui2 = Rc::clone(ui);
         let popover2 = popover.clone();
@@ -4195,10 +4236,10 @@ fn show_worker_menu(
         });
     }
     let terminal = add_item(
-        if rex_enabled {
-            tr!("⌨ 端末", "⌨ Terminal")
+        if operable {
+            tr!("⌨ 端末で操作", "⌨ Use terminal")
         } else {
-            tr!("実行ログ", "Run log")
+            tr!("▤ 標準出力", "▤ Standard output")
         },
         latest_task_id.is_some(),
     );
@@ -4716,6 +4757,7 @@ fn show_sidecar_popover(ui: &Rc<Ui>, anchor: &gtk4::Button, worker_id: Option<&s
 }
 
 fn update_terminal_tabs(ui: &Rc<Ui>) {
+    peek::poll(ui);
     if !ui.daily.tools_visible() {
         return;
     }
@@ -4743,7 +4785,9 @@ fn update_terminal_tabs(ui: &Rc<Ui>) {
                     })
                     .unwrap_or(&Value::Null);
                 tab.input.set_visible(
-                    task["status"] == "active" && task["attempt"]["state"] == "running",
+                    task["status"] == "active"
+                        && task["attempt"]["state"] == "running"
+                        && takes_input(&state.snapshot, task),
                 );
                 tab.follow_up.set_visible(task["status"] == "done");
             }

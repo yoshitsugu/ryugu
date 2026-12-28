@@ -224,7 +224,7 @@ pub(super) fn work(p: &Panel, s: &Value, row: &Value) {
         }
         p.append(&chart);
     }
-    label(p, tr!("作業の記録", "Task history"), "heading");
+    label(p, tr!("これまでの流れ", "Timeline"), "heading");
     pair(p, &time(&row["created_at"]), tr!("キューに登録", "Queued"));
     if a["started_at"].is_number() {
         pair(p, &time(&a["started_at"]), tr!("実行開始", "Started"));

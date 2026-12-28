@@ -592,8 +592,7 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
                 } else {
                     // A follow prints a notice once, not on every poll.
                     let notice = [
-                        (v["available"] != true)
-                            .then_some("(no Claude Code transcript for this worker)"),
+                        (v["available"] != true).then_some("(no transcript for this worker)"),
                         (from_tail && v["start"].as_u64().is_some_and(|s| s > 0))
                             .then_some("(earlier entries omitted)"),
                         (v["reset"] == true).then_some("(transcript replaced; showing its end)"),

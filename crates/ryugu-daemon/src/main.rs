@@ -742,11 +742,12 @@ fn attempt_log_tail(
     }))
 }
 
-/// The worker's Claude Code conversation for the operator's view. The
-/// window is read where the worker runs. `history` adds the Ryugu side of
-/// the worker's history from the store; a view polling for new lines leaves
-/// it out. `available` is false when no transcript can be read, as for
-/// simulated, Codex and adopted workers.
+/// The worker's conversation for the operator's view. The window is read
+/// where the worker runs. `history` adds the Ryugu side of the worker's
+/// history from the store; a view polling for new lines leaves it out.
+/// `available` is false when no transcript can be read, as for simulated,
+/// Codex, Vibe and adopted workers and for a tool that failed to start;
+/// `output` then holds the end of what the worker's last run printed.
 fn worker_transcript(
     daemon: &Daemon,
     worker_id: &str,
@@ -789,12 +790,38 @@ fn worker_transcript(
         .map_err(|e| ("internal", e))?
     };
     context["available"] = json!(loaded.is_some());
-    if let Some(Value::Object(window)) = loaded {
-        for (key, value) in window {
-            context[key] = value;
+    match loaded {
+        Some(Value::Object(window)) => {
+            for (key, value) in window {
+                context[key] = value;
+            }
         }
+        _ => match last_run_output(daemon, worker_id) {
+            Ok(output) => context["output"] = json!(output),
+            Err((_, error)) => {
+                context["note"] = json!(format!("The worker's output could not be read: {error}"));
+            }
+        },
     }
     Ok(context)
+}
+
+/// The end of what the worker's last run printed: its Rex screen, or its log
+/// file. Empty when it has not run or printed nothing.
+fn last_run_output(daemon: &Daemon, worker_id: &str) -> Result<String, (&'static str, String)> {
+    const MAX_BYTES: usize = 16 * 1024;
+    let run = daemon.lock_store().last_run(worker_id).map_err(store_err)?;
+    let Some((attempt_id, handle)) = run else {
+        return Ok(String::new());
+    };
+    match handle {
+        Some(handle) if daemon.cfg.backend_kind == "rex" && handle.starts_with("rex:") => daemon
+            .backend
+            .capture_block(&handle)
+            .map_err(|e| ("internal", e)),
+        _ => attempt_log_tail(daemon, &attempt_id, MAX_BYTES)
+            .map(|v| v["log"].as_str().unwrap_or_default().to_owned()),
+    }
 }
 
 fn handoff_info(daemon: &Daemon, worker_id: &str) -> Result<Value, (&'static str, String)> {
@@ -2121,6 +2148,7 @@ fn handle_method(
         // with neither, the end of the transcript is read. A response holds
         // `entries` from `start` to `end`, `reset` when the file was replaced
         // and `history` (tasks and requests) unless `history` is false.
+        // With no transcript it holds `output`, what the last run printed.
         // A replaced file is noticed only when it is shorter than `after` or
         // `before`, and then its end is read; one that has already grown
         // past it is read on (or back) from that offset.

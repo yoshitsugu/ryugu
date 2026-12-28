@@ -1,10 +1,11 @@
-//! A worker's Claude Code conversation, read from the transcript Claude Code
-//! keeps at `<config>/projects/<project>/<session-id>.jsonl` on the host the
-//! worker runs on. Ryugu starts every Claude Code worker with its own session
-//! ID (`--session-id`, then `--resume`, which keeps the ID), so the file is
+//! A worker's conversation, read from the transcript its tool keeps on the
+//! host the worker runs on: Claude Code at
+//! `<config>/projects/<project>/<session-id>.jsonl`, pi at
+//! `<agent dir>/sessions/<directory>/<time>_<session-id>.jsonl`. Ryugu starts
+//! both with its own session ID, and a follow-up keeps it, so the file is
 //! found by that name alone.
 //!
-//! The entry format is internal to Claude Code and changes between releases:
+//! The entry formats belong to the tools and change between releases:
 //! unknown entries are skipped and a line that is not JSON is shown raw.
 //! Reads go by byte offset, so a long transcript is read a window at a time
 //! and an open view only reads what was appended since.
@@ -13,6 +14,7 @@
 //! operator who opens it and is never put into the snapshot or a manager
 //! prompt.
 use serde_json::{Value, json};
+use std::ffi::OsString;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -94,7 +96,7 @@ pub fn window(request: Request, size: u64, len: u64) -> (u64, u64, bool) {
 /// A chunk that does not start the file drops everything up to its first
 /// newline: a partial line, or for a read that starts one byte early on
 /// purpose, just that byte. The last line counts only once its newline is
-/// written, since Claude Code may still be writing it.
+/// written, since the tool may still be writing it.
 pub fn complete_lines(chunk: &Chunk) -> (u64, u64, &[u8]) {
     let mut from = 0;
     if chunk.start > 0 {
@@ -111,22 +113,56 @@ pub fn complete_lines(chunk: &Chunk) -> (u64, u64, &[u8]) {
     (start, chunk.start + to as u64, &chunk.bytes[from..to])
 }
 
-/// The transcript file of a session on this machine, if Claude Code has
+/// The transcript file of a session on this machine, if its tool has
 /// written one.
 pub fn find_local(session_id: &str) -> Option<PathBuf> {
-    let root = match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => Path::new(&std::env::var_os("HOME")?).join(".claude"),
-    };
-    let name = format!("{session_id}.jsonl");
-    std::fs::read_dir(root.join("projects"))
-        .ok()?
-        .flatten()
-        .map(|project| project.path().join(&name))
-        .find(|path| path.is_file())
+    let dir = |name: &str| std::env::var_os(name).filter(|d| !d.is_empty());
+    find(session_id, dir)
 }
 
-/// `None` when the file is gone, as after Claude Code's cleanup.
+/// The newest of the session's files, since a worker's follow-up can run on
+/// another tool under the same ID. `dir` looks up an environment variable.
+fn find(session_id: &str, dir: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let home = || dir("HOME").map(PathBuf::from);
+    let list = |at: &Path| std::fs::read_dir(at).into_iter().flatten().flatten();
+    let claude = dir("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| Some(home()?.join(".claude")));
+    let claude = claude
+        .iter()
+        .flat_map(|root| list(&root.join("projects")))
+        .map(|project| project.path().join(format!("{session_id}.jsonl")));
+    // With a session directory of its own, pi keeps the files right in it.
+    let pi = dir("PI_CODING_AGENT_SESSION_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let agent = dir("PI_CODING_AGENT_DIR").map(PathBuf::from);
+            Some(
+                agent
+                    .or_else(|| Some(home()?.join(".pi/agent")))?
+                    .join("sessions"),
+            )
+        });
+    let pi_name = format!("_{session_id}.jsonl");
+    let pi = pi
+        .iter()
+        .flat_map(|root| list(root))
+        .flat_map(|entry| {
+            let path = entry.path();
+            let inside: Vec<PathBuf> = list(&path).map(|file| file.path()).collect();
+            std::iter::once(path).chain(inside)
+        })
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with(&pi_name))
+        });
+    claude
+        .chain(pi)
+        .filter(|path| path.is_file())
+        .max_by_key(|path| path.metadata().and_then(|meta| meta.modified()).ok())
+}
+
+/// `None` when the file is gone, as after the tool's cleanup.
 pub fn read_local(
     path: &Path,
     request: Request,
@@ -153,7 +189,8 @@ pub fn read_local(
 
 /// A POSIX shell script that prints a marker line with `<size> <start>
 /// <reset>` and then the window's bytes, or the marker and `MISSING` when
-/// the host has no transcript for the session. The marker lets output from
+/// the host has no transcript for the session. It looks in the same places as
+/// [`find_local`] and takes the newest file. The marker lets output from
 /// shell startup files come first. Run it with `sh -c`: a login shell such as
 /// zsh fails on a glob that matches nothing. The session ID must pass
 /// [`valid_session_id`]; it is the only value taken from outside.
@@ -167,7 +204,10 @@ pub fn remote_script(session_id: &str, request: Request, len: u64) -> String {
     // of every file anyway.
     let n = n.min(u64::MAX >> 1);
     format!(
-        r#"f=; for c in "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"/projects/*/{session_id}.jsonl; do if [ -f "$c" ]; then f=$c; break; fi; done
+        r#"f=; p=${{PI_CODING_AGENT_SESSION_DIR:-${{PI_CODING_AGENT_DIR:-$HOME/.pi/agent}}/sessions}}
+for c in "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"/projects/*/{session_id}.jsonl "$p"/*_{session_id}.jsonl "$p"/*/*_{session_id}.jsonl; do
+  if [ -f "$c" ] && {{ [ -z "$f" ] || [ "$c" -nt "$f" ]; }}; then f=$c; fi
+done
 if [ -z "$f" ]; then printf 'RYUGU-TRANSCRIPT MISSING\n'; exit 0; fi
 size=$(wc -c < "$f" | tr -d ' '); mode={mode}; n={n}; len={len}; reset=0
 if [ "$mode" != tail ] && [ "$n" -gt "$size" ]; then mode=tail; reset=1; fi
@@ -355,6 +395,9 @@ pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
             continue;
         }
         let entry = match serde_json::from_str::<Value>(text) {
+            Ok(entry) if entry["type"] == "message" || entry["type"] == "compaction" => {
+                from_pi(&entry)
+            }
             Ok(entry) if entry.is_object() => entry,
             _ => {
                 out.push(
@@ -438,6 +481,51 @@ pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
         }
     }
     out
+}
+
+/// A pi entry in the shape Claude Code writes, so that both are read alike.
+fn from_pi(entry: &Value) -> Value {
+    let shaped = |role: &Value, content: Value| {
+        json!({
+            "type": role, "timestamp": entry["timestamp"], "message": {"content": content},
+        })
+    };
+    if entry["type"] == "compaction" {
+        let mut summary = shaped(&json!("user"), entry["summary"].clone());
+        summary["isCompactSummary"] = json!(true);
+        return summary;
+    }
+    let message = &entry["message"];
+    let content = &message["content"];
+    match message["role"].as_str().unwrap_or_default() {
+        "toolResult" => shaped(
+            &json!("user"),
+            json!([{
+                "type": "tool_result", "tool_use_id": message["toolCallId"],
+                "is_error": message["isError"], "content": content,
+            }]),
+        ),
+        "assistant" => {
+            let mut blocks: Vec<Value> = content
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|block| match block["type"].as_str() {
+                    Some("toolCall") => json!({
+                        "type": "tool_use", "id": block["id"],
+                        "name": block["name"], "input": block["arguments"],
+                    }),
+                    _ => block.clone(),
+                })
+                .collect();
+            // A failed model call may leave nothing but this.
+            if let Some(error) = message["errorMessage"].as_str() {
+                blocks.push(json!({"type": "text", "text": error}));
+            }
+            shaped(&message["role"], json!(blocks))
+        }
+        _ => shaped(&message["role"], content.clone()),
+    }
 }
 
 fn push_text(out: &mut Vec<Value>, offset: u64, ts: Option<&str>, role: &str, text: &str) {
@@ -579,6 +667,116 @@ mod tests {
         assert_eq!(entries[5]["text"], "Earlier work, summarized");
         let last_offset = usize::try_from(entries[6]["offset"].as_u64().unwrap() - 100).unwrap();
         assert_eq!(&text[last_offset..], "not json\n");
+    }
+
+    #[test]
+    fn a_pi_session_reads_like_a_claude_code_one() {
+        let message = |message: Value| {
+            line(
+                &json!({"type":"message","id":"a","timestamp":"2026-12-28T07:22:12.149Z",
+                "message":message}),
+            )
+        };
+        let text = [
+            line(&json!({"type":"session","version":3,"id":"s","cwd":"/w"})),
+            line(&json!({"type":"model_change","modelId":"m"})),
+            message(json!({"role":"system","content":"","sections":{"preamble":"You are"}})),
+            message(json!({"role":"user","content":[{"type":"text","text":"Add tests"}]})),
+            message(json!({"role":"assistant","content":[
+                {"type":"thinking","thinking":"plan"},
+                {"type":"text","text":"Running them."},
+                {"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"cargo test"}}]})),
+            message(json!({"role":"toolResult","toolCallId":"c1","toolName":"bash",
+                "isError":true,"content":[{"type":"text","text":"FAILED"}]})),
+            line(&json!({"type":"compaction","summary":"Earlier work"})),
+            message(json!({"role":"assistant","content":[],"stopReason":"error",
+                "errorMessage":"429 rate limited"})),
+        ]
+        .concat();
+        let entries = parse(text.as_bytes(), 0);
+        let shown: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|e| {
+                (
+                    e["kind"].as_str().unwrap(),
+                    e["text"].as_str().or(e["summary"].as_str()).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("user", "Add tests"),
+                ("thinking", "plan"),
+                ("assistant", "Running them."),
+                ("tool_use", "cargo test"),
+                ("tool_result", "FAILED"),
+                ("compact", "Earlier work"),
+                ("assistant", "429 rate limited"),
+            ]
+        );
+        assert_eq!(entries[3]["id"], entries[4]["tool_use_id"]);
+        assert_eq!(entries[4]["is_error"], true);
+        assert_eq!(entries[0]["ts"], "2026-12-28T07:22:12.149Z");
+    }
+
+    #[test]
+    fn a_session_is_found_where_either_tool_keeps_it() {
+        let home = std::env::temp_dir().join(format!("ryugu-find-{}", std::process::id()));
+        let claude = home.join(".claude/projects/-w/s1.jsonl");
+        let pi = home.join(".pi/agent/sessions/--w--/2026-12-28T07-22-12-105Z_s1.jsonl");
+        let own = home.join("own/2026-12-28T07-22-12-105Z_s1.jsonl");
+        // Another session whose ID ends the same way.
+        let other = home.join(".pi/agent/sessions/--w--/2026-12-28T07-22-12-105Z_xs1.jsonl");
+        let write = |path: &Path, body: &str, age: u64| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+            let at = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(at).unwrap();
+        };
+        // What the local lookup finds, checked against the remote script.
+        let found = |own_dir: bool| {
+            let vars = |name: &str| match name {
+                "HOME" => Some(home.clone().into_os_string()),
+                "PI_CODING_AGENT_SESSION_DIR" if own_dir => Some(home.join("own").into()),
+                _ => None,
+            };
+            let local = find("s1", vars);
+            let mut sh = std::process::Command::new("sh");
+            sh.args(["-c", &remote_script("s1", Request::Tail, 12)]);
+            for name in [
+                "HOME",
+                "CLAUDE_CONFIG_DIR",
+                "PI_CODING_AGENT_DIR",
+                "PI_CODING_AGENT_SESSION_DIR",
+            ] {
+                match vars(name) {
+                    Some(value) => sh.env(name, value),
+                    None => sh.env_remove(name),
+                };
+            }
+            let out = sh.output().unwrap().stdout;
+            let remote = parse_remote(&out, Request::Tail, 12).unwrap();
+            assert_eq!(remote.is_some(), local.is_some());
+            if let (Some((chunk, _)), Some(path)) = (remote, &local) {
+                assert_eq!(chunk.bytes, std::fs::read(path).unwrap());
+            }
+            local
+        };
+        write(&other, "other\n", 0);
+        assert_eq!(found(false), None);
+        write(&pi, "pi\n", 20);
+        assert_eq!(found(false), Some(pi.clone()));
+        write(&claude, "claude\n", 30);
+        assert_eq!(found(false), Some(pi));
+        // The follow-up ran on Claude Code.
+        write(&claude, "claude\n", 0);
+        assert_eq!(found(false), Some(claude));
+        write(&own, "own\n", 0);
+        std::fs::remove_dir_all(home.join(".claude")).unwrap();
+        assert_eq!(found(true), Some(own));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

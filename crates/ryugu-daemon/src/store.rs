@@ -4680,6 +4680,19 @@ impl Store {
         Ok(json!({"attempt_id": attempt_id, "handle": handle, "state": state}))
     }
 
+    /// The worker's latest attempt and its backend handle.
+    pub fn last_run(&self, worker_id: &str) -> StoreResult<Option<(String, Option<String>)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT a.id, a.backend_handle FROM attempts a JOIN tasks t ON t.id=a.task_id
+                 WHERE t.worker_id=?1 ORDER BY a.started_at DESC, a.rowid DESC LIMIT 1",
+                [worker_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
     pub fn worker_diff_context(&self, worker_id: &str) -> StoreResult<Value> {
         let context = self.worker_context(worker_id)?;
         let row = self
@@ -5804,7 +5817,8 @@ impl Store {
                     a.branch, a.base_commit, t.worker_id,
                     t.seen_revision >= t.revision, a.started_at, a.ended_at,
                     i.request_id,json_extract(i.payload_json,'$.summary'),json_extract(i.answer_json,'$.text'),d.expected,
-                    a.backend_handle GLOB 'rex:*', (SELECT body FROM manager_digests WHERE attempt_id=a.id)
+                    a.backend_handle GLOB 'rex:*', (SELECT body FROM manager_digests WHERE attempt_id=a.id),
+                    a.interactive
              FROM tasks t
              LEFT JOIN attempts a ON a.task_id = t.id
                   AND a.attempt_no = (SELECT MAX(attempt_no) FROM attempts WHERE task_id = t.id)
@@ -5842,6 +5856,7 @@ impl Store {
                         Some(id) => json!({
                             "attempt_id": id,
                             "rex_terminal":r.get::<_,Option<bool>>(26)?,
+                            "interactive":r.get::<_,bool>(28)?,
                             "started_at":r.get::<_,i64>(20)?,
                             "ended_at":r.get::<_,Option<i64>>(21)?,
                             "attempt_no": r.get::<_, Option<i64>>(12)?,
@@ -8547,6 +8562,7 @@ mod tests {
         let c = standby(&mut s);
         let snap = s.snapshot(&d()).unwrap();
         assert_eq!(snap["tasks"][0]["attempt"]["rex_terminal"], true);
+        assert_eq!(snap["tasks"][0]["attempt"]["interactive"], true);
         assert_eq!(snap["reserved_slots"], 0);
         assert_eq!(snap["workers"][0]["standby"], true);
         assert_eq!(

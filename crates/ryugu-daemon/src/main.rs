@@ -756,7 +756,7 @@ fn attempt_log_tail(
 /// history from the store; a view polling for new lines leaves it out.
 /// `available` is false when no transcript can be read, as for simulated,
 /// Codex, Vibe and adopted workers and for a tool that failed to start.
-/// `output`, unless the caller leaves it out, then holds the end of what the
+/// `output`, when it is asked for, then holds the end of what the
 /// worker's last run printed; so it does when that run failed, whatever the
 /// transcript has from earlier ones.
 fn worker_transcript(
@@ -779,7 +779,7 @@ fn worker_transcript(
     let window = transcript::DEFAULT_WINDOW;
     let mut unreadable = None;
     let loaded = if !transcript::valid_session_id(&session) {
-        None
+        Ok(None)
     } else if host_name == "local" {
         let (path, skipped) = transcript::find_local(&session);
         unreadable = skipped;
@@ -790,9 +790,8 @@ fn worker_transcript(
                     let read = transcript::read_local(&path, request, len)?;
                     Ok(read.map(|read| (read, name.to_string())))
                 })
-                .map_err(|e| ("internal", e))?
             }
-            None => None,
+            None => Ok(None),
         }
     } else if let Some(host) = rex_host(daemon, &host_name).filter(|h| h.ssh.is_some()) {
         transcript::load_file(request, file, window, |request, len| {
@@ -808,13 +807,19 @@ fn worker_transcript(
             context["clock_ahead"] = json!(info.now.map_or(0, |now| now - store::now_secs()));
             Ok(read.map(|read| (read, info.file)))
         })
-        .map_err(|e| ("internal", e))?
     } else {
         // Rex may still reach the host by its server for the output below.
         context["note"] = json!(format!(
             "Host {host_name} is not configured with an ssh target to read transcripts with."
         ));
-        None
+        Ok(None)
+    };
+    // The first read can still give what the last run printed. A later one
+    // fails, and the view keeps what it has.
+    let (loaded, failed) = match loaded {
+        Ok(loaded) => (loaded, None),
+        Err(e) if output && matches!(request, transcript::Request::Tail) => (None, Some(e)),
+        Err(e) => return Err(("internal", e)),
     };
     let available = loaded.is_some();
     context["available"] = json!(available);
@@ -844,10 +849,17 @@ fn worker_transcript(
         None
     };
     if let Some(run) = run.filter(|run| !available || run.failed) {
+        context["output_run"] = json!(run.attempt_id);
         match run_output(daemon, &run) {
             Ok(output) => context["output"] = json!(output),
             Err((_, error)) => context["output_error"] = json!(error),
         }
+    }
+    if let Some(e) = failed {
+        if context["output"].as_str().is_none_or(str::is_empty) {
+            return Err(("internal", e));
+        }
+        context["note"] = json!(format!("Could not read the history: {e}"));
     }
     Ok(context)
 }
@@ -862,6 +874,7 @@ fn text_tail(text: &str, max_bytes: usize) -> &str {
 fn run_output(daemon: &Daemon, run: &store::LastRun) -> Result<String, (&'static str, String)> {
     const MAX_BYTES: usize = 16 * 1024;
     match run.handle.as_deref() {
+        _ if run.closed => Err(("not_found", "the terminal it ran in has been closed".into())),
         None => Ok(String::new()),
         Some(handle) if daemon.cfg.backend_kind == "rex" && handle.starts_with("rex:") => daemon
             .backend
@@ -2224,7 +2237,7 @@ fn handle_method(
                 (None, None) => transcript::Request::Tail,
             };
             let history = param_opt_bool(params, "history")?.unwrap_or(true);
-            let output = param_opt_bool(params, "output")?.unwrap_or(true);
+            let output = param_opt_bool(params, "output")?.unwrap_or(false);
             let file = param_opt_str(params, "file")?;
             worker_transcript(
                 daemon,

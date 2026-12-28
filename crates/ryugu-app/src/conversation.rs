@@ -90,6 +90,8 @@ pub(super) struct Data {
     pub(super) available: Option<bool>,
     // What the last run printed, without a transcript or after it failed.
     output: String,
+    // The run that printed it.
+    output_run: Value,
     // Why the output could not be read.
     output_error: Option<String>,
     // The file the offsets count in, as the daemon named it.
@@ -130,7 +132,7 @@ impl Data {
             return None;
         }
         self.last_poll = Some(Instant::now());
-        let mut params = json!({"worker_id": worker});
+        let mut params = json!({"worker_id": worker, "output": true});
         if self.loaded && self.available == Some(true) {
             params["after"] = json!(self.end);
             params["file"] = self.file.clone();
@@ -189,6 +191,13 @@ impl Data {
             changed |= error != self.output_error.as_deref();
             self.output_error = error.map(str::to_owned);
             let output = value["output"].as_str().unwrap_or_default().trim_end();
+            // What another run printed is not this one's.
+            let another = self.output_run != value["output_run"];
+            if another && !self.output.is_empty() {
+                changed = true;
+                self.output.clear();
+            }
+            self.output_run = value["output_run"].clone();
             // What was read last stays when it cannot be read again.
             if error.is_none() && output != self.output {
                 // New text goes into the label drawn already.
@@ -221,6 +230,7 @@ impl Data {
                     title: old.title,
                     host: old.host,
                     output: old.output,
+                    output_run: old.output_run,
                     output_error: old.output_error,
                     ..Self::default()
                 };
@@ -1540,6 +1550,13 @@ mod tests {
         printed["output"] = json!("cannot exec pi\nretrying");
         assert!(!d.absorb(&printed, Read::Tail, None, true, 4));
         assert_eq!(d.output, "cannot exec pi\nretrying");
+        // Another run that cannot be read does not go by its words.
+        let mut next = gone.clone();
+        next["output_run"] = json!("att_2");
+        next["output_error"] = json!("closed");
+        assert!(d.absorb(&next, Read::Tail, None, true, 4));
+        assert_eq!(d.output, "");
+        assert!(d.absorb(&printed, Read::Tail, None, true, 4));
         // Neither a failed read of it nor reading back clears it.
         let mut unread = gone.clone();
         unread["output_error"] = json!("rex is gone");

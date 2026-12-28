@@ -116,6 +116,10 @@ Chief とワーカーは Claude Code、Codex、pi、Mistral Vibe の上で動き
   ついて `ryugu-cli` に尋ねる小さな拡張を読み込みます。下記の Vibe の
   プラグインと同じです。すでに別の方法で pi を制限している場合は、
   `--no-inbox-approvals` で尋ねることを省略できます。
+  どちらの設定でも、拡張が pi の応答から質問と完了報告を Ryugu に送ります。
+  拡張はホスト側で CLI を実行するため、sandbox 内のシェルにデーモンの
+  ソケットや認証情報を渡す必要はありません。Inbox で質問に答えると、
+  同じセッションで作業が続きます。他の拡張が出す権限確認には pi の端末で答えます。
 - **Vibe** は、Vibe がすべてのセッションで読み込むプラグインを通じて
   尋ねます。`ryugu-cli install-skills --agent vibe` でインストールして
   ください。これは `~/.vibe/plugins/ryugu` を書き込みます（`VIBE_HOME` が

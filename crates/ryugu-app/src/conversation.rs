@@ -107,6 +107,8 @@ pub(super) struct Data {
     title: String,
     host: String,
     note: Option<String>,
+    // What the daemon says of the history as of the last read.
+    notice: Option<String>,
     pub(super) error: Option<String>,
     read_at: Option<i64>,
 }
@@ -205,6 +207,11 @@ impl Data {
                 changed |= output.is_empty() || self.output.is_empty();
                 output.clone_into(&mut self.output);
             }
+        }
+        if read != Read::Before {
+            let notice = value["notice"].as_str();
+            changed |= notice != self.notice.as_deref();
+            self.notice = notice.map(str::to_owned);
         }
         // A note on a skipped line comes once; the next reads say nothing.
         let note = value["note"].as_str().map(str::to_owned);
@@ -820,7 +827,7 @@ impl View {
                 )),
                 None => self.note(tr!("作業ログを読み込み中…", "Loading work log…")),
             }
-        } else if d.available == Some(false) {
+        } else if d.available == Some(false) && d.notice.is_none() {
             self.note(d.note.as_deref().unwrap_or(if d.output.is_empty() {
                 tr!(
                     "ワーカーの履歴はありません。作業を始める前か、履歴を読めない種類のワーカーです。Ryugu の記録だけを出します。",
@@ -832,8 +839,10 @@ impl View {
                     "This worker has no history. Its standard output is shown instead."
                 )
             }));
-        } else if let Some(note) = &d.note {
-            self.note(note);
+        } else {
+            for note in [&d.note, &d.notice].into_iter().flatten() {
+                self.note(note);
+            }
         }
         let mut items = timeline(&d.entries, &d.tasks, &d.requests, d.start > 0);
         if !self.thinking.is_active() {
@@ -1672,6 +1681,16 @@ mod tests {
         assert!(d.absorb(&noted, Read::After, None, true, 2));
         assert!(!d.absorb(&reply(&[], 9, 9, false), Read::After, None, true, 3));
         assert_eq!(d.note.as_deref(), Some("skipped a long line"));
+        // What holds as of now goes when it no longer does, but reading back
+        // does not say.
+        noted["notice"] = json!("a folder is closed");
+        assert!(d.absorb(&noted, Read::After, None, true, 3));
+        d.absorb(&reply(&[], 9, 9, false), Read::Before, None, true, 3);
+        assert!(d.notice.is_some());
+        noted["notice"] = Value::Null;
+        noted["note"] = Value::Null;
+        assert!(d.absorb(&noted, Read::After, None, true, 3));
+        assert_eq!(d.notice, None);
         // A read of the tail starts the notes over.
         assert!(d.absorb(&reply(&[(0, "a")], 0, 9, false), Read::Tail, None, true, 4));
         assert_eq!(d.note, None);

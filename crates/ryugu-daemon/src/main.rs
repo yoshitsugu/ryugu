@@ -773,8 +773,8 @@ fn attempt_log_tail(
 /// `available` is false when no transcript can be read, as for simulated,
 /// Vibe and adopted workers and for a tool that failed to start.
 /// `output`, when it is asked for, then holds the end of what the
-/// worker's last run printed; so it does when that run failed, whatever the
-/// transcript has from earlier ones.
+/// worker's last run printed; so it does when that run failed or left no
+/// transcript, whatever there is from earlier ones.
 fn worker_transcript(
     daemon: &Daemon,
     worker_id: &str,
@@ -849,32 +849,32 @@ fn worker_transcript(
             context[key] = value;
         }
     }
-    if let Some(at) = unreadable {
-        let at = at.display();
-        add_note(
-            &mut context,
-            &format!("Could not look for the history in {at}; a newer one may be there."),
-        );
-    }
     // Its own statement: as the condition of an `if let` it would keep the
     // store locked while the output is read, which locks it again.
-    let run = if output {
-        daemon.lock_store().last_run(worker_id).map_err(store_err)?
-    } else {
-        None
-    };
+    let run = daemon.lock_store().last_run(worker_id).map_err(store_err)?;
     // Then what there is comes from an earlier run.
     let unread = available
         && run
             .as_ref()
             .is_some_and(|run| !transcript::reads(run.tool.as_deref()));
-    if unread {
-        add_note(
-            &mut context,
-            "The last run left no history that Ryugu can read; the history is from earlier runs.",
-        );
+    // What holds as of this read, unlike the note, which is on what it read.
+    let notice: Vec<String> = [
+        unreadable.map(|at| {
+            let at = at.display();
+            format!("Could not look for the history in {at}; a newer one may be there.")
+        }),
+        unread.then(|| {
+            "The last run left no history that Ryugu can read; the history is from earlier runs."
+                .to_owned()
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !notice.is_empty() {
+        context["notice"] = json!(notice.join(" "));
     }
-    if let Some(run) = run.filter(|run| !available || run.failed || unread) {
+    if let Some(run) = run.filter(|run| output && (!available || run.failed || unread)) {
         context["output_run"] = json!(run.attempt_id);
         match run_output(daemon, &run) {
             Ok(output) => context["output"] = json!(output),
@@ -885,16 +885,9 @@ fn worker_transcript(
         if context["output_run"].is_null() {
             return Err(("internal", e));
         }
-        add_note(&mut context, &format!("Could not read the history: {e}"));
+        context["note"] = json!(format!("Could not read the history: {e}"));
     }
     Ok(context)
-}
-
-fn add_note(context: &mut Value, note: &str) {
-    context["note"] = json!(match context["note"].as_str() {
-        Some(before) => format!("{before} {note}"),
-        None => note.to_owned(),
-    });
 }
 
 /// At most the last `max_bytes` of `text`, starting at a whole character.

@@ -8,9 +8,9 @@ use serde_json::Value;
 /// characters. A mark follows one that is cut there.
 pub const SUMMARY_LIMIT: usize = 400;
 
-/// How many failed calls are kept until their result comes. It is on one of
-/// the next lines, if it comes at all.
-const FAILED_KEPT: usize = 64;
+/// How many failed calls are kept until their result comes, if it does at
+/// all. It follows once the calls made together with it have ended.
+const FAILED_KEPT: usize = 256;
 
 /// Settles `entries`, in the order of the file. A `tool_failed` entry says
 /// that the next result of its call is a failure; it goes to `failed` until

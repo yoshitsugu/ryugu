@@ -37,6 +37,7 @@ const SUMMARY_LIMIT: usize = 200;
 const RESULT_HEAD_LINES: usize = 10;
 const RESULT_TAIL_LINES: usize = 30;
 const RESULT_LINE_LIMIT: usize = 400;
+const SCRIPT_LIMIT: usize = 64 * 1024;
 const SKIPPED: &str = "A transcript line is longer than 6 MiB and is not shown.";
 const TOO_LARGE: &str = "A transcript line is too large to show; it was skipped.";
 /// Entries in one response stay under this, below the 8 MiB a client takes.
@@ -899,7 +900,7 @@ fn codex_text(parts: &[Value]) -> Value {
 }
 
 /// What the input of a freeform tool does: the commands a script runs and the
-/// files a patch changes. The input itself when that cannot be told in full,
+/// files a patch changes. The input itself when one of these cannot be told,
 /// as for a script that puts a command together.
 fn codex_script(input: &str) -> String {
     if input.trim_start().starts_with("*** Begin Patch") {
@@ -916,8 +917,12 @@ fn patched_files(patch: &str) -> Vec<String> {
         .collect()
 }
 
-/// `None` unless every command and every patch of the script is written out.
+/// `None` unless every command and every patch of the script is written out,
+/// and for a script so long that telling would take a while.
 fn script_parts(script: &str) -> Option<Vec<String>> {
+    if script.len() > SCRIPT_LIMIT {
+        return None;
+    }
     let script = Script::read(script)?;
     let (run, patch) = ("exec_command", "apply_patch");
     let by_name = |string: &ScriptString| [run, patch].contains(&script.inside(string));
@@ -925,14 +930,16 @@ fn script_parts(script: &str) -> Option<Vec<String>> {
         return None;
     }
     let mut parts = Vec::new();
-    for at in script.words(run) {
+    for at in script.calls(run) {
         parts.push(script.command(script.given(at + run.len())?)?);
     }
     let mut files = Vec::new();
-    for at in script.words(patch) {
-        // In a script a patch is a string, often with its line ends escaped.
-        let patch = script.patch(script.given(at + patch.len())?)?;
-        files.append(&mut patched_files(&patch.replace("\\n", "\n")));
+    for at in script.calls(patch) {
+        let mut patched = patched_files(&script.patch(script.given(at + patch.len())?)?);
+        if patched.is_empty() {
+            return None;
+        }
+        files.append(&mut patched);
     }
     if !files.is_empty() {
         parts.push(files.join(", "));
@@ -948,17 +955,17 @@ struct ScriptString {
     filled_in: bool,
 }
 
-/// A JavaScript text, read as far as telling its strings and comments from
-/// its code takes.
+/// A JavaScript text, read as far as telling its strings, regular expressions
+/// and comments from its code takes.
 struct Script<'a> {
     text: &'a str,
-    /// `text` with what is inside of strings and comments left blank.
+    /// `text` with what is inside of these left blank.
     code: String,
     strings: Vec<ScriptString>,
 }
 
 impl<'a> Script<'a> {
-    /// `None` when a string or a comment does not end.
+    /// `None` when one of these does not end.
     fn read(text: &'a str) -> Option<Self> {
         let bytes = text.as_bytes();
         let mut code = bytes.to_vec();
@@ -983,6 +990,22 @@ impl<'a> Script<'a> {
                     code[at..at + len + 4].fill(b' ');
                     at += len + 4;
                     continue;
+                }
+                b'/' if !divides(&code[..at])? => {
+                    let mut end = at + 1;
+                    let mut in_class = false;
+                    while in_class || *bytes.get(end)? != b'/' {
+                        match bytes.get(end)? {
+                            b'\n' => return None,
+                            b'\\' => end += 1,
+                            b'[' => in_class = true,
+                            b']' => in_class = false,
+                            _ => {}
+                        }
+                        end += 1;
+                    }
+                    code[at + 1..end].fill(b' ');
+                    at = end;
                 }
                 quote @ (b'"' | b'\'') => {
                     let mut end = at + 1;
@@ -1046,6 +1069,21 @@ impl<'a> Script<'a> {
         self.code.match_indices(name).filter_map(move |(at, _)| {
             let (before, after) = (&self.code[..at], &self.code[at + name.len()..]);
             (!before.ends_with(in_word) && !after.starts_with(in_word)).then_some(at)
+        })
+    }
+
+    /// Where the code calls the function `name` or uses it in another way, but
+    /// for taking it out of `tools` under its own name.
+    fn calls(&self, name: &str) -> impl Iterator<Item = usize> {
+        self.words(name).filter(move |&at| {
+            let taken = |rest: &str| {
+                let (names, rest) = rest.split_once('}')?;
+                let from = rest.trim_start().strip_prefix('=')?.trim_start();
+                Some(!names.contains(['(', ':', '=', ';']) && from.starts_with("tools"))
+            };
+            !(self.code[..at].trim_end().ends_with(['{', ','])
+                && self.says(at + name.len(), &[',', '}'])
+                && taken(&self.code[at..]) == Some(true))
         })
     }
 
@@ -1114,14 +1152,14 @@ impl<'a> Script<'a> {
         cmd.filter(|_| end.is_some_and(|end| self.says(end, &[',', ')'])))
     }
 
-    /// The patch given at `at`: a string, or a constant that is one and is
-    /// not used in any other way.
-    fn patch(&self, at: usize) -> Option<&'a str> {
+    /// The patch given at `at`: a string, or a variable that is one and that
+    /// the script does nothing else with than read a property of it.
+    fn patch(&self, at: usize) -> Option<String> {
         if let Some((patch, end)) = self.patch_string(at) {
-            return self.says(end, &[')']).then_some(patch);
+            return self.says(end, &[')', ',']).then_some(patch);
         }
         let (name, end) = self.word(at);
-        if name.is_empty() || !self.says(end, &[')']) {
+        if name.is_empty() || !self.says(end, &[')', ',']) {
             return None;
         }
         let mut patch = None;
@@ -1130,10 +1168,11 @@ impl<'a> Script<'a> {
             let given = before
                 .strip_suffix('(')
                 .is_some_and(|call| call.trim_end().ends_with("apply_patch"));
-            if given && self.says(after, &[')']) {
+            if given && self.says(after, &[')', ',']) || self.says(after, &['.']) {
                 continue;
             }
-            if patch.is_some() || !before.ends_with("const") || !self.says(after, &['=']) {
+            let declared = ["const", "let", "var"].iter().any(|w| before.ends_with(w));
+            if patch.is_some() || !declared || !self.says(after, &['=']) {
                 return None;
             }
             let (value, end) = self.patch_string(self.next(self.next(after) + 1))?;
@@ -1149,13 +1188,26 @@ impl<'a> Script<'a> {
     }
 
     /// The patch that the string at `at` holds, and where the string ends.
-    fn patch_string(&self, at: usize) -> Option<(&'a str, usize)> {
+    fn patch_string(&self, at: usize) -> Option<(String, usize)> {
         let raw = self.code[at..].strip_prefix("String.raw");
         let at = raw.map_or(at, |rest| self.code.len() - rest.len());
         let string = self.string(at)?;
-        let patch = self.inside(string).trim_start();
-        let patch = patch.strip_prefix("\\n").unwrap_or(patch);
+        let mut patch = String::new();
+        let mut chars = self.inside(string).chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' if raw.is_none() => match chars.next()? {
+                    'n' => patch.push('\n'),
+                    // The string goes on in the next line.
+                    '\n' => {}
+                    // Not a part of a file's name that matters here.
+                    c => patch.extend(['\\', c]),
+                },
+                c => patch.push(c),
+            }
+        }
         patch
+            .trim_start()
             .starts_with("*** Begin Patch")
             .then_some((patch, string.end))
     }
@@ -1165,6 +1217,25 @@ impl<'a> Script<'a> {
         let rest = &self.code[at..];
         let len = rest.find(|c| !in_word(c)).unwrap_or(rest.len());
         (&rest[..len], at + len)
+    }
+}
+
+/// Whether a slash after `code` divides, rather than starts a regular
+/// expression. `None` when that cannot be told.
+fn divides(code: &[u8]) -> Option<bool> {
+    let code = code.trim_ascii_end();
+    let word = code
+        .iter()
+        .rposition(|b| !b.is_ascii_alphanumeric())
+        .map_or(code, |at| &code[at + 1..]);
+    if [&b"return"[..], b"typeof", b"case", b"in", b"of", b"await"].contains(&word) {
+        return Some(false);
+    }
+    match code.last() {
+        Some(b'}') => None,
+        Some(b')' | b']' | b'"' | b'\'' | b'`' | b'/' | b'_' | b'$' | 0x80..) => Some(true),
+        Some(b) => Some(b.is_ascii_alphanumeric()),
+        None => Some(false),
     }
 }
 
@@ -1743,6 +1814,20 @@ mod tests {
                 "ls · a.rs",
             ),
             (
+                "const { exec_command, apply_patch } = tools;\n\
+                 let patch = `\\\n*** Begin Patch\n*** Update File: a.rs\n+\\\\n*** Add File: b\n`;\n\
+                 text(patch.length / 2 / 1); await apply_patch(patch,);\n\
+                 await exec_command({cmd: 'ls'})",
+                "ls · a.rs",
+            ),
+            (
+                "const [a, b] = await Promise.all([\n\
+                 tools.exec_command({cmd: \"git log\", workdir: \"/x\", yield_time_ms: 1000}),\n\
+                 tools.exec_command({cmd: 'ls', max_output_tokens: 10 * 2},),\n]);\n\
+                 text(a.output.replace(/\\s+[/'\"]$/, '') + b.output);",
+                "git log · ls",
+            ),
+            (
                 "const r = await exec_command({cmd: 'ls'}); text(`${r.map(x => `{${x}}`)} exec_command`)",
                 "ls",
             ),
@@ -1761,6 +1846,11 @@ mod tests {
             r#"apply_patch("*** Begin Patch\n*** Update File: a.rs"); apply_patch(patch)"#,
             r#"apply_patch(lines.join("\n")); exec_command({cmd: "ls"})"#,
             r#"tools["exec_command"]({cmd}); exec_command({cmd: "ls"})"#,
+            "const u = s.replace(/^https?:\\/\\//, ''); exec_command({cmd: u});\nexec_command({cmd: 'ls'})",
+            "s.replace(/[/\"]/g, ''); exec_command({cmd}); s.replace(/\"/g, ''); exec_command({cmd: 'ls'})",
+            "if (a) {} /'/.test(exec_command({cmd})); exec_command({cmd: 'ls'}) //'",
+            r#"apply_patch("*** Begin Patch\n  *** Update File: a.rs"); exec_command({cmd: "ls"})"#,
+            "const {exec_command} = other; exec_command({cmd: 'ls'})",
             r#"const run = exec_command; run({cmd}); exec_command({cmd: "ls"})"#,
             r#"exec_command({env: {cmd: "no"}, cmd})"#,
             r#"exec_command({cmd: "no", ...more})"#,
@@ -1880,13 +1970,13 @@ mod tests {
         assert_eq!(found(false), Some(moved.clone()));
         // Written at the same moment, whatever order the directory lists.
         let at = std::fs::metadata(&moved).unwrap().modified().unwrap();
-        for id in ["cx-9_r-4", "cx-9_r-3"] {
+        for id in ["cx-9_r-a", "cx-9_r-B"] {
             let path = moved.with_file_name(format!("rollout-2026-12-29T10-17-21-{id}.jsonl"));
             write(&path, &format!("{id}\n"), 30);
             let file = std::fs::File::options().write(true).open(path).unwrap();
             file.set_modified(at).unwrap();
         }
-        let last = "rollout-2026-12-29T10-17-21-cx-9_r-4.jsonl";
+        let last = "rollout-2026-12-29T10-17-21-cx-9_r-a.jsonl";
         assert_eq!(found(false), Some(moved.with_file_name(last)));
         std::fs::remove_dir_all(&home).unwrap();
     }

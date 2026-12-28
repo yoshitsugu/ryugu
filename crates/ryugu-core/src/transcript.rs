@@ -3,6 +3,7 @@
 //! says of another can be in the next part.
 
 use serde_json::Value;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// How much of the summary of an earlier conversation is passed on, in
 /// characters. A mark follows one that is cut there.
@@ -46,14 +47,19 @@ pub fn repeats(said: &Value, summary: &Value) -> bool {
     if said["kind"] != "assistant" || summary["kind"] != "compact" {
         return false;
     }
-    let (Some(said), Some(summary)) = (said["text"].as_str(), summary["text"].as_str()) else {
-        return false;
-    };
-    let said = said.trim();
-    match summary.char_indices().nth(SUMMARY_LIMIT) {
-        Some((cut, _)) => said.starts_with(&summary[..cut]),
-        None => said == summary,
-    }
+    // Both are cut, a long summary shorter than a long answer.
+    let whole = &summary["whole"];
+    said["whole"] == *whole && (whole.is_string() || said["text"] == summary["text"])
+}
+
+/// Tells a text too long to be passed on as a summary from others, for
+/// [`repeats`]. `None` when the text is not.
+#[must_use]
+pub fn whole(text: &str) -> Option<String> {
+    text.chars().nth(SUMMARY_LIMIT)?;
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    Some(format!("{:016x}", hasher.finish()))
 }
 
 #[cfg(test)]
@@ -84,11 +90,16 @@ mod tests {
 
     #[test]
     fn a_summary_stands_once() {
-        let entry = |kind: &str, text: &str| json!({"kind": kind, "text": text});
+        let entry = |kind: &str, text: &str| {
+            let shown: String = text.chars().take(SUMMARY_LIMIT).collect();
+            json!({"kind": kind, "text": shown, "whole": whole(text)})
+        };
         let long = "w".repeat(SUMMARY_LIMIT);
         for (said, summary, left) in [
-            ("Earlier work\n", "Earlier work", 1),
-            (&format!("{long} and more"), &format!("{long}…"), 1),
+            ("Earlier work", "Earlier work", 1),
+            (&format!("{long} and more"), &format!("{long} and more"), 1),
+            (&format!("{long} and more"), &format!("{long} and other"), 2),
+            (&format!("{long} and more"), &long, 2),
             ("Other", "Earlier work", 2),
             ("Done, the answer is 5", "Do…", 2),
         ] {

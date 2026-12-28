@@ -17,7 +17,7 @@
 //! operator who opens it and is never put into the snapshot or a manager
 //! prompt.
 use ryugu_core::agents::{self, Agent};
-use ryugu_core::transcript::SUMMARY_LIMIT as COMPACT_LIMIT;
+use ryugu_core::transcript::{SUMMARY_LIMIT as COMPACT_LIMIT, whole};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::ffi::OsString;
@@ -607,7 +607,7 @@ pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
                 .map_or_else(|| result_text(content), str::to_owned);
             out.push(json!({
                 "offset": here, "ts": ts, "kind": "compact",
-                "text": clip(text.trim(), COMPACT_LIMIT),
+                "text": clip(text.trim(), COMPACT_LIMIT), "whole": whole(text.trim()),
             }));
             continue;
         }
@@ -933,6 +933,9 @@ fn script_parts(script: &str) -> Option<Vec<String>> {
         return None;
     }
     let script = Script::read(script)?;
+    if !script.names_its_tools() {
+        return None;
+    }
     let (run, patch) = ("exec_command", "apply_patch");
     let by_name = |string: &ScriptString| [run, patch].contains(&script.inside(string));
     if script.strings.iter().any(by_name) {
@@ -1082,6 +1085,35 @@ impl<'a> Script<'a> {
         })
     }
 
+    /// Whether every tool that the code uses is there by its name: `tools` is
+    /// nothing but what comes before a dot or what names are taken out of.
+    fn names_its_tools(&self) -> bool {
+        let by_other_ways = ["eval", "Function", "globalThis", "import"];
+        if self.code.contains('\\') || by_other_ways.iter().any(|w| self.words(w).next().is_some())
+        {
+            return false;
+        }
+        self.words("tools").all(|at| {
+            let after = at + "tools".len();
+            if self.says(after, &['.']) {
+                return !self.word(self.next(self.next(after) + 1)).0.is_empty();
+            }
+            let names = self.code[..at]
+                .trim_end()
+                .strip_suffix('=')
+                .and_then(|before| before.trim_end().strip_suffix('}')?.rsplit_once('{'));
+            let plain = |c: char| in_word(c) || c == ',' || c.is_whitespace();
+            names.is_some_and(|(_, names)| names.chars().all(plain)) && self.ends(after)
+        })
+    }
+
+    /// Whether a statement ends at `at`.
+    fn ends(&self, at: usize) -> bool {
+        let next = self.next(at);
+        let new_line = self.code[at..next].contains('\n');
+        self.says(at, &[';']) || new_line && self.code[next..].starts_with(in_word)
+    }
+
     /// Where the code calls the function `name` or uses it in another way, but
     /// for taking it out of `tools` under its own name.
     fn calls(&self, name: &str) -> impl Iterator<Item = usize> {
@@ -1148,15 +1180,16 @@ impl<'a> Script<'a> {
                 Some(string) => (self.inside(string), string.end),
                 None => self.word(key),
             };
-            if self.code[key..].starts_with(['.', '[']) {
-                // More keys, or one with another name.
+            // Not more keys, one that is worked out, or a function.
+            if !self.says(past, &[':', ',', '}']) || name.contains('\\') {
                 return None;
             }
             if name == "cmd" {
                 let value = self.says(past, &[':']).then(|| self.next(past) + 1)?;
                 let value = self.string(self.next(value))?;
                 self.says(value.end, &[',', '}']).then_some(())?;
-                cmd = Some(unescaped(self.inside(value))?);
+                let value = unescaped(self.inside(value))?;
+                cmd = Some(value.replace(['\n', '\r', '\t'], " "));
             }
         }
         cmd.filter(|_| end.is_some_and(|end| self.says(end, &[',', ')'])))
@@ -1186,10 +1219,7 @@ impl<'a> Script<'a> {
                 return None;
             }
             let (value, end) = self.patch_string(self.next(self.next(after) + 1))?;
-            let next = self.next(end);
-            let ends =
-                self.code[end..next].contains('\n') && self.code[next..].starts_with(in_word);
-            if !ends && !self.says(end, &[';']) {
+            if !self.ends(end) {
                 return None;
             }
             patch = Some(value);
@@ -1202,20 +1232,10 @@ impl<'a> Script<'a> {
         let raw = self.code[at..].strip_prefix("String.raw");
         let at = raw.map_or(at, |rest| self.code.len() - rest.len());
         let string = self.string(at)?;
-        let mut patch = String::new();
-        let mut chars = self.inside(string).chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' if raw.is_none() => match chars.next()? {
-                    'n' => patch.push('\n'),
-                    // The string goes on in the next line.
-                    '\n' => {}
-                    // Not a part of a file's name that matters here.
-                    c => patch.extend(['\\', c]),
-                },
-                c => patch.push(c),
-            }
-        }
+        let patch = match raw {
+            Some(_) => self.inside(string).to_owned(),
+            None => unescaped(self.inside(string))?,
+        };
         patch
             .trim_start()
             .starts_with("*** Begin Patch")
@@ -1272,22 +1292,51 @@ fn in_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
 }
 
-/// A string of a script as it reads, on one line. `None` when it has a
-/// character by its number.
+/// What is inside of a string of a script, as the script reads it. `None` for
+/// what a script may not hold, and for half of a character.
 fn unescaped(text: &str) -> Option<String> {
-    let mut plain = String::new();
+    let mut plain: Vec<u16> = Vec::new();
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
-        plain.push(match c {
+        let c = match c {
             '\\' => match chars.next()? {
-                'n' | 'r' | 't' => ' ',
-                'u' | 'x' => return None,
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                // The string goes on in the next line.
+                '\n' => continue,
+                'b' | 'f' | 'v' | '\r' | '\u{2028}' | '\u{2029}' => return None,
+                c if c.is_ascii_digit() => return None,
+                c @ ('x' | 'u') => {
+                    let rest = chars.as_str();
+                    let braced = rest.strip_prefix('{').filter(|_| c == 'u');
+                    let (digits, len) = match braced {
+                        Some(rest) => {
+                            let digits = rest.split_once('}')?.0;
+                            (digits, digits.len() + 2)
+                        }
+                        None if c == 'u' => (rest.get(..4)?, 4),
+                        None => (rest.get(..2)?, 2),
+                    };
+                    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    let number = u32::from_str_radix(digits, 16).ok()?;
+                    chars = rest[len..].chars();
+                    if braced.is_none() {
+                        // Two of these can make up one character.
+                        plain.push(u16::try_from(number).ok()?);
+                        continue;
+                    }
+                    char::from_u32(number)?
+                }
                 c => c,
             },
             c => c,
-        });
+        };
+        plain.extend(c.encode_utf16(&mut [0; 2]).iter());
     }
-    Some(plain)
+    String::from_utf16(&plain).ok()
 }
 
 /// A Codex result as one text. A script's comes in parts, the lines on the
@@ -1355,7 +1404,10 @@ fn codex_output(output: &str) -> (bool, &str) {
 fn push_text(out: &mut Vec<Value>, offset: u64, ts: Option<&str>, role: &str, text: &str) {
     let text = text.trim();
     if !text.is_empty() {
-        out.push(json!({"offset": offset, "ts": ts, "kind": role, "text": clip(text, TEXT_LIMIT)}));
+        out.push(json!({
+            "offset": offset, "ts": ts, "kind": role,
+            "text": clip(text, TEXT_LIMIT), "whole": whole(text),
+        }));
     }
 }
 
@@ -1835,6 +1887,11 @@ mod tests {
                 "await tools.apply_patch(String.raw`*** Begin Patch\n*** Add File: b.rs\n+x\n`)",
                 "b.rs",
             ),
+            (
+                r#"exec_command({cmd: "\u3042 \x41 \ud83d\ude00 \u{1F600} \"\\n\" \d\
+"})"#,
+                "あ A 😀 😀 \"\\n\" d",
+            ),
             // Neither a comment nor the text of a patch is a call.
             (
                 "// Don't exec_command(x)\n/* or apply_patch */ exec_command({cmd: 'ls'}); \
@@ -1898,7 +1955,16 @@ mod tests {
             r#"const p = "*** Begin Patch\n*** Update File: a.rs" + rest; apply_patch(p)"#,
             r#"let p = "*** Begin Patch\n*** Update File: a.rs"; p = more; apply_patch(p)"#,
             "apply_patch(`*** Begin Patch\n*** Update File: ${f}\n`)",
-            r#"exec_command({cmd: "echo \u3042"})"#,
+            r#"exec_command({cmd: "cat a\bb"})"#,
+            r#"exec_command({cmd: "\ud83d"})"#,
+            r#"exec_command({cmd: "\0"})"#,
+            r#"const n = "exec" + "_command"; tools[n]({cmd}); tools.exec_command({cmd: "ls"})"#,
+            r#"const t = tools; t[n]({cmd}); tools.exec_command({cmd: "ls"})"#,
+            r#"const {[n]: run} = tools; run({cmd}); tools.exec_command({cmd: "ls"})"#,
+            r#"tools?.[n]({cmd}); tools.exec_command({cmd: "ls"})"#,
+            r#"tools.ex\u0065c_command({cmd}); tools.exec_command({cmd: "ls"})"#,
+            r#"eval(code); tools.exec_command({cmd: "ls"})"#,
+            r#"exec_command({cmd: "no", get cmd() { return more }})"#,
             "text(1)",
         ] {
             assert_eq!(codex_script(whole), whole);

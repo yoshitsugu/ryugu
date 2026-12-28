@@ -1,7 +1,7 @@
 //! What a running worker is doing now: the last steps of its work log, in
 //! the work detail, so that a glance needs no tab. They are read as the work
 //! log is, while they are on screen, and stay out of the snapshot.
-use super::conversation::{Data, Gate, TIMEOUT, clock, plain, time_of};
+use super::conversation::{Data, Gate, TIMEOUT, WORKER_PROMPT, clock, plain, time_of};
 use super::{Ui, Value, call_async, mark_request_error, now_unix};
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -208,9 +208,15 @@ fn label(text: &str) -> gtk4::Label {
 }
 
 /// The last steps since `since`, oldest first: what the worker said and the
-/// tools it called. The worker's clock is `ahead` of the one `since` is from.
+/// tools it called. The worker's clock is `ahead` of the one `since` is from,
+/// give or take a few seconds, so the prompt that starts a run also counts.
 fn steps(entries: &[Value], since: i64, ahead: i64) -> Vec<Step> {
     let time_of = |e: &Value| time_of(e).map(|at| at - ahead);
+    let prompt = entries.iter().rposition(|e| {
+        let text = e["text"].as_str().unwrap_or_default();
+        e["kind"] == "user" && text.starts_with(WORKER_PROMPT)
+    });
+    let entries = &entries[prompt.unwrap_or(0)..];
     // By call, whether its result is an error.
     let results: HashMap<&str, bool> = entries
         .iter()
@@ -351,6 +357,13 @@ mod tests {
         );
         assert_eq!(steps(&entries, T0 + 120, -60)[0].at, Some(T0 + 121));
         assert_eq!(steps(&entries, T0, 60).len(), 1);
+        // A run right after another, read over a slow connection.
+        let mut next = entries.clone();
+        next[1]["text"] = json!(format!("{WORKER_PROMPT}Go on"));
+        assert_eq!(
+            texts(&steps(&next, T0 + 60, -90)),
+            [("▸ bash  new", State::Open)]
+        );
         // A call the next request cut off no longer runs.
         assert_eq!(steps(&entries, T0, 0)[0].state, State::Settled);
     }

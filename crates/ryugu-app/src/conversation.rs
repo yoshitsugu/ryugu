@@ -25,7 +25,7 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(160);
 const KEEP: usize = 2000;
 // Rows drawn at once; each redraw builds them all again.
 const PAGE: usize = 300;
-const WORKER_PROMPT: &str = "You are a Ryugu worker. Task: ";
+pub(super) const WORKER_PROMPT: &str = "You are a Ryugu worker. Task: ";
 
 pub(super) struct View {
     page: gtk4::Box,

@@ -487,6 +487,8 @@ pub struct LastRun {
     pub handle: Option<String>,
     /// Its Rex block is gone, and what it printed with it.
     pub closed: bool,
+    /// Why it ended, as in why it could not be spawned.
+    pub exit_reason: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -4701,7 +4703,8 @@ impl Store {
                 "SELECT a.id, t.status='failed', a.backend_handle,
                         EXISTS (SELECT 1 FROM worker_blocks b
                                 WHERE b.attempt_id=a.id AND b.kind='agent'
-                                  AND b.state='closed')
+                                  AND b.state='closed'),
+                        a.exit_reason
                  FROM attempts a JOIN tasks t ON t.id=a.task_id
                  WHERE t.worker_id=?1 ORDER BY a.started_at DESC, a.rowid DESC LIMIT 1",
                 [worker_id],
@@ -4711,6 +4714,7 @@ impl Store {
                         failed: r.get(1)?,
                         handle: r.get(2)?,
                         closed: r.get(3)?,
+                        exit_reason: r.get(4)?,
                     })
                 },
             )
@@ -6936,6 +6940,9 @@ mod tests {
         s.cancel_task(&t).unwrap();
         s.fail_spawn(&claim.operation_id, &claim.attempt_id, "spawn failed")
             .unwrap();
+        let last = s.last_run(&claim.worker_id).unwrap().unwrap();
+        assert_eq!(last.exit_reason.as_deref(), Some("spawn failed"));
+        assert!(last.handle.is_none() && !last.closed);
         let snap = s.snapshot(&d()).unwrap();
         assert_eq!(snap["tasks"][0]["status"], "cancelled");
         assert_eq!(snap["reserved_slots"], 0);

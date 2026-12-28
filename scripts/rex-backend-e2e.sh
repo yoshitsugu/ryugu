@@ -103,4 +103,15 @@ if grep -q '^kill ' "$FAKE_REX_LOG"; then
   echo "worker session was killed" >&2; cat "$FAKE_REX_LOG"; exit 1
 fi
 $CLI handoff --worker "$WORKER" | grep -q 'pick session ryugu-worker-'
+
+# A run that could not start says why in the work log.
+touch "$FAKE_REX_STATE/run-down"
+$CLI enqueue --title "cannot start" --brief "no block" --worker "$WORKER" >/dev/null
+for _ in $(seq 1 50); do
+  $CLI status | grep -q ' failed ' && break
+  sleep 0.2
+done
+LOG="$($CLI transcript --worker "$WORKER" --json)"
+grep -q '"output_error":"the run recorded no output: .*cannot start a block' <<<"$LOG" ||
+  { echo "the reason of a failed start is missing: $LOG" >&2; exit 1; }
 echo "REX BACKEND E2E OK"

@@ -78,6 +78,13 @@ touch "$HOME/ssh-down"
 LOG="$($CLI transcript --worker "$WORKER" --json)"
 grep -q '"output":"fake screen for' <<<"$LOG"
 grep -q 'Could not read the history: .*no route to host' <<<"$LOG"
+# with neither, the run is still named: a view may show another run's output
+mv "$FAKE_REX_STATE/blocks" "$FAKE_REX_STATE/blocks-away"
+LOG="$($CLI transcript --worker "$WORKER" --json)"
+mv "$FAKE_REX_STATE/blocks-away" "$FAKE_REX_STATE/blocks"
+grep -q '"output_error":".*no such block' <<<"$LOG"
+grep -q '"output_run":"att' <<<"$LOG"
+grep -q 'Could not read the history: .*no route to host' <<<"$LOG"
 if $CLI transcript --worker "$WORKER" >/dev/null 2>&1; then
   echo "a failed transcript read without output was not reported" >&2; exit 1
 fi

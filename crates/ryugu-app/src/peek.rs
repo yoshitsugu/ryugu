@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 const ROWS: usize = 3;
+// Two clocks set over the network still differ a little.
+const PROMPT_SLACK: i64 = 5;
 
 #[derive(Default)]
 pub(super) struct Peek {
@@ -209,14 +211,24 @@ fn label(text: &str) -> gtk4::Label {
 
 /// The last steps since `since`, oldest first: what the worker said and the
 /// tools it called. The worker's clock is `ahead` of the one `since` is from,
-/// give or take a few seconds, so the prompt that starts a run also counts.
+/// give or take the time a read takes. So the prompt that starts a run tells
+/// whose steps they are, and each step's own time only without it.
 fn steps(entries: &[Value], since: i64, ahead: i64) -> Vec<Step> {
     let time_of = |e: &Value| time_of(e).map(|at| at - ahead);
     let prompt = entries.iter().rposition(|e| {
         let text = e["text"].as_str().unwrap_or_default();
         e["kind"] == "user" && text.starts_with(WORKER_PROMPT)
     });
-    let entries = &entries[prompt.unwrap_or(0)..];
+    let old = |e: &Value, slack| time_of(e).is_some_and(|at| at + slack < since);
+    let entries = match prompt {
+        // The new run has not written its prompt yet.
+        Some(at) if old(&entries[at], PROMPT_SLACK) => &[],
+        Some(at) => &entries[at..],
+        None => {
+            let from = entries.iter().rposition(|e| old(e, 0));
+            &entries[from.map_or(0, |at| at + 1)..]
+        }
+    };
     // By call, whether its result is an error.
     let results: HashMap<&str, bool> = entries
         .iter()
@@ -228,7 +240,6 @@ fn steps(entries: &[Value], since: i64, ahead: i64) -> Vec<Step> {
     let mut steps: Vec<Step> = entries
         .iter()
         .rev()
-        .take_while(|e| time_of(e).is_none_or(|at| at >= since))
         .filter_map(|e| {
             let text = e["text"].as_str().unwrap_or_default();
             let (text, state) = match e["kind"].as_str()? {
@@ -358,12 +369,19 @@ mod tests {
         assert_eq!(steps(&entries, T0 + 120, -60)[0].at, Some(T0 + 121));
         assert_eq!(steps(&entries, T0, 60).len(), 1);
         // A run right after another, read over a slow connection.
-        let mut next = entries.clone();
+        let mut next = entries.to_vec();
         next[1]["text"] = json!(format!("{WORKER_PROMPT}Go on"));
         assert_eq!(
             texts(&steps(&next, T0 + 60, -90)),
             [("▸ bash  new", State::Open)]
         );
+        // The run after it has started and written nothing yet, and the read
+        // took ten seconds.
+        assert_eq!(steps(&next, T0 + 70, 0), []);
+        next.push(tool("last", "2026-01-01T00:01:39Z"));
+        assert_eq!(steps(&next, T0 + 100, -10), []);
+        // A clock a second off does not hide the run.
+        assert_eq!(steps(&next, T0 + 61, 0).len(), 2);
         // A call the next request cut off no longer runs.
         assert_eq!(steps(&entries, T0, 0)[0].state, State::Settled);
     }

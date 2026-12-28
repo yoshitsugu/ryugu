@@ -201,7 +201,9 @@ where the worker runs:
 
 Codex names its sessions itself. The hook that Ryugu gives a Codex worker
 writes that ID to `~/.local/state/ryugu/codex-sessions/<session-id>.seen` on
-the worker's host, and the work log goes by it.
+the worker's host, and the work log goes by it. A worker command that starts
+`codex` itself, without `ryugu-cli`, has no such hook, so its history is not
+found.
 
 Give the variables absolute paths. They count as set for the daemon on this machine and for the SSH
 login on a remote host, whose transcripts are read over SSH. A local Rex

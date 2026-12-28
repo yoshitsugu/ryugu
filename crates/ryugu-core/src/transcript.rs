@@ -76,12 +76,22 @@ mod tests {
         let after = [result("b", 6), result("a", 7)];
         for (first, second) in [
             (vec![before.clone(), says.clone()], after.to_vec()),
-            ([&[before.clone(), says], &after[..]].concat(), Vec::new()),
+            (
+                [&[before.clone(), says.clone()], &after[..]].concat(),
+                Vec::new(),
+            ),
         ] {
             let (mut entries, mut failed) = (first, Vec::new());
             settle(&mut entries, &mut failed);
             entries.extend(second);
             settle(&mut entries, &mut failed);
+            // Said twice, it is still of that call alone.
+            let mut again = vec![says.clone(), says.clone(), result("a", 8), result("a", 9)];
+            settle(&mut again, &mut failed);
+            assert_eq!(
+                (again[0]["is_error"] == true, again[1]["is_error"] == true),
+                (true, false)
+            );
             let errors: Vec<bool> = entries.iter().map(|e| e["is_error"] == true).collect();
             assert_eq!(errors, [false, false, true]);
             assert_eq!(failed, Vec::<Value>::new());

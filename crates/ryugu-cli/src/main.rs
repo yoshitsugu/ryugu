@@ -584,16 +584,9 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             // Whether the last read was of the end of the file, not a follow-on.
             let mut from_tail = true;
             let mut said: Vec<String> = Vec::new();
-            let mut failed = Vec::new();
-            let mut last = Value::Null;
+            let mut followed = Followed::default();
             loop {
-                if v["reset"] == true || v["available"] != true {
-                    failed.clear();
-                    last = Value::Null;
-                }
-                if let Some(entries) = v["entries"].as_array_mut() {
-                    transcript::settle(entries, &mut failed);
-                }
+                let news = followed.join(&mut v);
                 if json_out {
                     if first || json_follow_has_news(&v, &printed) {
                         println!("{v}");
@@ -616,12 +609,8 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
                         println!("{}", terminal_safe(notice));
                     }
                     said = notices;
-                    for entry in v["entries"].as_array().into_iter().flatten() {
-                        // Printed as an answer in the read before.
-                        if !transcript::repeats(&last, entry) {
-                            println!("{}", transcript_line(entry));
-                        }
-                        last = entry.clone();
+                    for entry in news {
+                        println!("{}", transcript_line(&entry));
                     }
                 }
                 if !opts.contains_key("follow") {
@@ -2158,6 +2147,38 @@ fn json_follow_has_news(v: &Value, printed: &Value) -> bool {
 /// One transcript entry as plain text for `ryugu-cli transcript`. Control
 /// characters other than newline and tab show as U+FFFD, so transcript
 /// text cannot drive the terminal.
+/// What earlier reads of a followed transcript leave for the next.
+#[derive(Default)]
+struct Followed {
+    failed: Vec<Value>,
+    last: Value,
+}
+
+impl Followed {
+    /// Settles the entries of `read` and returns those to print.
+    fn join(&mut self, read: &mut Value) -> Vec<Value> {
+        if read["reset"] == true || read["available"] != true {
+            *self = Self::default();
+        }
+        let Some(entries) = read["entries"].as_array_mut() else {
+            return Vec::new();
+        };
+        transcript::settle(entries, &mut self.failed);
+        let mut news = entries.clone();
+        // Printed as an answer after the read before.
+        if news
+            .first()
+            .is_some_and(|first| transcript::repeats(&self.last, first))
+        {
+            news.remove(0);
+        }
+        if let Some(last) = entries.last() {
+            self.last = last.clone();
+        }
+        news
+    }
+}
+
 fn transcript_line(entry: &Value) -> String {
     let text = terminal_safe(entry["text"].as_str().unwrap_or_default());
     let text = text.as_str();
@@ -3101,6 +3122,34 @@ mod tests {
         let mut noted = quiet;
         noted["note"] = json!("n");
         assert!(!json_follow_has_news(&noted, &follow_state(&noted)));
+    }
+
+    #[test]
+    fn a_follow_joins_what_one_read_says_of_the_next() {
+        let read = |entries: Value| json!({"available": true, "entries": entries});
+        let says = json!({"offset": 1, "kind": "tool_failed", "tool_use_id": "a"});
+        let result = json!({"offset": 2, "kind": "tool_result", "tool_use_id": "a"});
+        let said = json!({"offset": 3, "kind": "assistant", "text": "Earlier work"});
+        let summary = json!({"offset": 4, "kind": "compact", "text": "Earlier work"});
+        let mut followed = Followed::default();
+        assert_eq!(followed.join(&mut read(json!([says]))), [] as [Value; 0]);
+        assert_eq!(followed.join(&mut read(json!([]))), [] as [Value; 0]);
+        let mut next = read(json!([result, said]));
+        assert_eq!(followed.join(&mut next).len(), 2);
+        assert_eq!(next["entries"][0]["is_error"], true);
+        assert_eq!(followed.join(&mut read(json!([summary]))), [] as [Value; 0]);
+        // Not across a change of the file, nor when the history was gone.
+        for gone in [json!({"reset": true}), json!({"available": false})] {
+            followed.join(&mut read(json!([says, said])));
+            let mut start = read(json!([summary, result]));
+            if gone["reset"] == true {
+                start["reset"] = json!(true);
+            } else {
+                followed.join(&mut gone.clone());
+            }
+            assert_eq!(followed.join(&mut start).len(), 2);
+            assert_ne!(start["entries"][1]["is_error"], true);
+        }
     }
 
     #[test]

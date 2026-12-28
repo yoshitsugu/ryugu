@@ -1535,6 +1535,17 @@ mod tests {
             assert_eq!(left, [("tool_result", true), ("compact", false)]);
             assert_eq!(d.failed, Vec::<Value>::new());
         }
+        // Not once the file is another one, or is gone.
+        let mut replaced = says.clone();
+        replaced["reset"] = json!(true);
+        replaced["entries"] = json!([]);
+        for gone in [replaced, json!({"available": false})] {
+            let mut d = Data::default();
+            d.absorb(&says, Read::Tail, None, true, 1);
+            assert_eq!(d.failed.len(), 1);
+            d.absorb(&gone, Read::After, None, true, 1);
+            assert_eq!(d.failed, Vec::<Value>::new());
+        }
     }
 
     #[test]

@@ -74,7 +74,11 @@ pub fn kept_by(argv: &[String]) -> &'static str {
     // `ryugu-cli worker` takes it as `--arg=--flag`.
     let told = |arg: &String| none.contains(&arg.strip_prefix("--arg=").unwrap_or(arg));
     let simulated = argv.get(1).is_some_and(|arg| arg == "simulated-worker");
-    if simulated || argv.iter().any(told) {
+    // Only the hook that `ryugu-cli` gives Codex tells which session is whose.
+    let bare_codex = argv
+        .first()
+        .is_some_and(|command| Path::new(command).file_stem() == Some("codex".as_ref()));
+    if simulated || bare_codex || argv.iter().any(told) {
         return "unsaved";
     }
     agents::identify(argv).map_or("unknown", |command| command.agent.name())
@@ -444,8 +448,13 @@ pub fn load(
                 "note": SKIPPED,
             })));
         }
-        let (start, end, entries, note) =
-            fit(parse(lines, start), start, end, request, RESPONSE_BUDGET);
+        let entries = parse(lines, start);
+        if entries.is_empty() && matches!(request, Request::Tail) && start > 0 && len < MAX_WINDOW {
+            // The last steps are further back, as before a very long line.
+            len = MAX_WINDOW;
+            continue;
+        }
+        let (start, end, entries, note) = fit(entries, start, end, request, RESPONSE_BUDGET);
         return Ok(Some(json!({
             "start": start,
             "end": end,
@@ -785,6 +794,7 @@ fn from_codex(entry: &Value) -> Option<Value> {
                     "<user_shell_command>",
                     "<subagent_notification>",
                     "<skill>",
+                    "<hook_prompt ",
                     "<recommended_plugins>",
                     "<codex_internal_context",
                     "<goal_context>",
@@ -866,6 +876,19 @@ fn from_codex(entry: &Value) -> Option<Value> {
                     .join("\n"),
                 None => codex_result(&item["output"]),
             };
+            // An older Codex writes a command's as JSON.
+            let older: Option<Value> = output
+                .starts_with('{')
+                .then(|| serde_json::from_str(&output).ok())
+                .flatten();
+            let output = match older {
+                Some(result) if result["metadata"]["exit_code"].is_i64() => format!(
+                    "Exit code: {}\nOutput:\n{}",
+                    result["metadata"]["exit_code"],
+                    result["output"].as_str().unwrap_or_default()
+                ),
+                _ => output,
+            };
             let (failed, text) = codex_output(&output);
             // A denied patch has only the words of the denial.
             let known = ["Exit code: ", "Success", "Script ", "{"];
@@ -890,10 +913,13 @@ fn codex_failed(entry: &Value) -> Option<&str> {
     let event = &entry["payload"];
     let (end, call) = match event["type"].as_str()? {
         "item_completed" => (&event["item"], &event["item"]["id"]),
-        "patch_apply_end" => (event, &event["call_id"]),
+        "patch_apply_end" | "mcp_tool_call_end" => (event, &event["call_id"]),
         _ => return None,
     };
-    let undone = end["status"] == "failed" || end["status"] == "declined";
+    let undone = end["status"] == "failed"
+        || end["status"] == "declined"
+        || end["result"]["Err"].is_string()
+        || end["result"]["Ok"]["isError"] == true;
     call.as_str().filter(|_| undone)
 }
 
@@ -1423,7 +1449,11 @@ fn codex_output(output: &str) -> (bool, &str) {
         return (true, output);
     }
     let head = starts(&["Chunk ID: ", "Wall time: ", "Exit code: ", "Script "]);
-    let Some((head, printed)) = output.split_once("Output:\n").filter(|_| head) else {
+    let split = match output.strip_suffix("\nOutput:") {
+        Some(head) if !head.contains("\nOutput:\n") => Some((head, "")),
+        _ => output.split_once("Output:\n"),
+    };
+    let Some((head, printed)) = split.filter(|_| head) else {
         return (false, output);
     };
     match head.lines().next() {
@@ -1437,6 +1467,8 @@ fn codex_output(output: &str) -> (bool, &str) {
     });
     match code {
         Some(code) => (code.trim() != "0", printed),
+        // The time is all that comes before what an MCP tool gives back.
+        None if starts(&["Wall time: "]) && head.lines().count() == 1 => (false, printed),
         None => (false, output),
     }
 }
@@ -1685,7 +1717,7 @@ mod tests {
                 "content":[{"type":"input_text","text":"<permissions instructions>"}]})),
             user(
                 json!(["agents_md.instructions", "environments.environment_context"]),
-                &["# AGENTS.md instructions for /w", "<environment_context>", "<goal_context>\nx"],
+                &["# AGENTS.md instructions for /w", "<environment_context>", "<goal_context>\nx", "<hook_prompt hook_run_id=\"stop:1\">x"],
             ),
             // An older Codex does not name the parts.
             user(Value::Null, &["<environment_context>", "Add tests"]),
@@ -1888,6 +1920,59 @@ mod tests {
             assert_eq!(entries.len(), 1, "{text}");
             assert_eq!(entries[0]["is_error"], failed, "{text}");
         }
+        // What is left of the lines on the run.
+        let event = |event: Value| row("event_msg", event);
+        for (text, failed, shown) in [
+            (result("a", function, mcp("fine")), false, "fine"),
+            (
+                result("a", function, json!("Wall time: 0.1 seconds\nOutput:")),
+                false,
+                "",
+            ),
+            (result("a", own, json!("Success")), false, "Success"),
+            (
+                result(
+                    "a",
+                    own,
+                    json!(r#"{"output":"ok","metadata":{"exit_code":0}}"#),
+                ),
+                false,
+                "ok",
+            ),
+            (
+                result(
+                    "a",
+                    function,
+                    json!(r#"{"output":"boom","metadata":{"exit_code":1}}"#),
+                ),
+                true,
+                "boom",
+            ),
+            (
+                event(json!({"type":"patch_apply_end","call_id":"a","status":"declined"}))
+                    + &result("a", function, json!("No")),
+                true,
+                "No",
+            ),
+            (
+                event(json!({"type":"mcp_tool_call_end","call_id":"a","result":{"Err":"No"}}))
+                    + &result("a", function, mcp("No")),
+                true,
+                "No",
+            ),
+            (
+                event(json!({"type":"mcp_tool_call_end","call_id":"a",
+                    "result":{"Ok":{"isError":true}}}))
+                    + &result("a", function, mcp("No")),
+                true,
+                "No",
+            ),
+        ] {
+            let mut entries = parse(text.as_bytes(), 0);
+            settle(&mut entries, &mut Vec::new());
+            assert_eq!(entries[0]["is_error"], failed, "{text}");
+            assert_eq!(entries[0]["text"], shown, "{text}");
+        }
         // It says so of that call alone, whose result a later read finds.
         let says = ended("b", "McpToolCall", "failed");
         let first = says.clone() + &result("a", function, mcp("fine"));
@@ -1902,6 +1987,34 @@ mod tests {
         settle(&mut entries, &mut Vec::new());
         let errors: Vec<bool> = entries.iter().map(|e| e["is_error"] == true).collect();
         assert_eq!(errors, [false, true]);
+    }
+
+    #[test]
+    fn a_long_summary_is_told_from_an_answer_that_starts_alike() {
+        let row = |kind: &str, payload: Value| line(&json!({"type": kind, "payload": payload}));
+        let long = "w".repeat(COMPACT_LIMIT + 1);
+        for (summary, left) in [(long.clone(), 1), (format!("{long} other"), 2)] {
+            let text = row(
+                "response_item",
+                json!({"type":"message","role":"assistant","content":[{"text":long}]}),
+            ) + &row("compacted", json!({"message":summary}));
+            let mut entries = parse(text.as_bytes(), 0);
+            settle(&mut entries, &mut Vec::new());
+            assert_eq!(entries.len(), left);
+        }
+    }
+
+    #[test]
+    fn the_end_is_read_further_back_when_it_shows_nothing() {
+        let step = line(&json!({"type":"user","message":{"content":"a"}}));
+        let blank = line(&json!({"type":"other","x":"y"})).repeat(100);
+        let data = step + &blank;
+        let mut lens = Vec::new();
+        let v = load(Request::Tail, 1024, reader(data.as_bytes(), &mut lens))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v["entries"][0]["text"], "a");
+        assert_eq!(lens, [1024, MAX_WINDOW]);
     }
 
     #[test]
@@ -2624,6 +2737,13 @@ mod tests {
         let told = "--arg=--no-session";
         assert!(!read(&["ryugu-cli", "worker", "--agent", "pi", told]));
         assert!(!read(&["ryugu-cli", "simulated-worker"]));
+        // Codex names its session itself, and only Ryugu's hook passes that on.
+        let codex = |argv: &[&str]| {
+            let argv: Vec<String> = argv.iter().map(|&arg| arg.to_owned()).collect();
+            reads(Some(kept_by(&argv)), "id", "rollout-1-x.jsonl")
+        };
+        assert!(codex(&["ryugu-cli", "worker", "--agent", "codex"]));
+        assert!(!codex(&["/usr/bin/codex", "exec", "x"]));
         // Nor is another tool's transcript that of the run.
         for (tool, file) in [
             ("claude", "id.jsonl"),

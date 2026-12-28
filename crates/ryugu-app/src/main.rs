@@ -13,6 +13,7 @@ use language::Language;
 mod attention;
 mod conversation;
 mod daily;
+mod peek;
 mod provider;
 mod spaces;
 mod terminal;
@@ -107,8 +108,9 @@ struct State {
     chat_restore: Option<spaces::ChatAt>,
     /// The space and message of a `mark_space_read` call in flight.
     read_inflight: Option<(String, i64)>,
-    /// The `worker_transcript` read in flight, which the conversation tab
-    /// sends one at a time, also across closing and reopening it.
+    /// The `worker_transcript` read in flight. The work log tab and the last
+    /// steps in the work detail send one at a time between them, also across
+    /// closing and reopening the tab.
     transcript_read: conversation::Gate,
     /// The space whose default host the placement selector was set from.
     placement_space: Option<String>,
@@ -174,6 +176,8 @@ struct Ui {
     notebook: gtk4::Notebook,
     terminal_tabs: RefCell<Vec<TerminalTab>>,
     conversation: RefCell<Option<Rc<conversation::View>>>,
+    /// The running worker's last steps in the work detail.
+    peek: peek::Peek,
     queue_list: gtk4::ListBox,
     wq_notebook: gtk4::Notebook,
     workers_page: gtk4::Box,
@@ -236,7 +240,7 @@ row:hover { background-color: @ryugu_hover; }
 }
 .reply-activity .reply-dot:nth-child(2) { animation-delay: 150ms; }
 .reply-activity .reply-dot:nth-child(3) { animation-delay: 300ms; }
-spinner.working { -gtk-icon-size: 12px; color: @ryugu_cyan; }
+spinner.working { -gtk-icon-size: 12px; color: @ryugu_secondary; }
 .status-dot { min-width: 6px; min-height: 6px; border-radius: 50%; background: @ryugu_muted; }
 .status-dot.done { background: @ryugu_green; }
 .status-dot.waiting { background: @ryugu_orange; }
@@ -246,7 +250,7 @@ spinner.working { -gtk-icon-size: 12px; color: @ryugu_cyan; }
 row.needs-you { border-left: 2px solid @ryugu_orange; }
 row.seen-finished:not(:selected) { opacity: 0.62; }
 row:selected {
-    background-color: alpha(@ryugu_accent, 0.14);
+    background-color: @ryugu_daily_selected;
     border-left: 2px solid @ryugu_accent;
 }
 row label, .detail, .diff-code {
@@ -262,6 +266,7 @@ entry:focus-within {
     border-color: @ryugu_accent; outline: none;
     box-shadow: inset 0 0 0 1px alpha(@ryugu_accent, 0.55);
 }
+label.dim-label, row label.subtitle, entry > text > placeholder { color: @ryugu_muted; opacity: 1; }
 button {
     background-color: @ryugu_control; color: @ryugu_secondary;
     border: 1px solid @ryugu_border; border-radius: 4px; box-shadow: none;
@@ -270,18 +275,14 @@ button {
 button:hover { background-color: @ryugu_rule; color: @ryugu_strong; }
 button:disabled { color: @ryugu_disabled; background-color: @ryugu_panel; }
 button.suggested-action {
-    background-color: #7142b5; color: #ffffff; border-color: #7142b5;
+    background-color: @ryugu_accent; color: @ryugu_daily_ink; border-color: @ryugu_accent;
 }
-button.suggested-action:hover { background-color: #8152c5; }
-button.allow-action {
-    background-color: #176b3a; color: #dcf5ec; border-color: #2b7a63;
-}
-button.allow-action:hover { background-color: #207d47; }
+button.suggested-action:hover { background-color: @ryugu_accent_hover; }
 button.destructive-action {
-    background-color: alpha(@ryugu_red, 0.12); color: @ryugu_red;
-    border-color: alpha(@ryugu_red, 0.38);
+    background-color: alpha(@ryugu_red, 0.05); color: @ryugu_red;
+    border-color: @ryugu_red;
 }
-button.destructive-action:hover { background-color: alpha(@ryugu_red, 0.2); }
+button.destructive-action:hover { background-color: alpha(@ryugu_red, 0.1); }
 paned > separator { background-color: @ryugu_rule; min-width: 1px; }
 scrollbar { background-color: transparent; }
 scrollbar slider { background-color: @ryugu_track; border-radius: 4px; min-width: 5px; }
@@ -328,7 +329,8 @@ button.status-action {
     font-size: 11px; padding: 0 8px; min-height: 24px;
 }
 notebook { background-color: transparent; border: none; }
-notebook stack { background-color: @ryugu_surface; border: none; }
+/* Only the pages: worker rows hold a stack too, and show the selection color. */
+notebook > stack { background-color: @ryugu_surface; border: none; }
 notebook header { background-color: transparent; border: none; }
 notebook tab {
     background-color: transparent; color: @ryugu_muted; border: none;
@@ -371,7 +373,7 @@ popover contents {
 }
 .diff-list row.diff-add { background-color: @ryugu_added; }
 .diff-list row.diff-del { background-color: @ryugu_removed; }
-.diff-list row:selected { background-color: alpha(@ryugu_accent, 0.18); }
+.diff-list row:selected { background-color: @ryugu_daily_selected; }
 .diff-code.added { color: @ryugu_green; }
 .diff-code.removed { color: @ryugu_red; }
 .diff-code.hunk { color: @ryugu_accent; }
@@ -393,7 +395,11 @@ button.tab-close {
 }
 button.tab-close:hover { color: @ryugu_strong; background-color: transparent; }
 button.linklike:hover { color: @ryugu_accent; background-color: transparent; }
-spinbutton { background-color: @ryugu_control; color: @ryugu_secondary; border-radius: 4px; min-height: 22px; padding: 2px 8px; }
+spinbutton {
+    background-color: @ryugu_control; color: @ryugu_secondary;
+    border: 1px solid @ryugu_border; border-radius: 4px; min-height: 22px; padding: 2px 8px;
+}
+spinbutton > button { background-color: transparent; border: none; }
 dropdown > button {
     background-color: @ryugu_control; color: @ryugu_text;
     border: 1px solid @ryugu_border; border-radius: 4px; box-shadow: none;
@@ -435,7 +441,7 @@ button.space-add:hover { color: @ryugu_strong; border-color: @ryugu_muted; }
     font-family: sans-serif; font-size: 10px; font-weight: 700;
 }
 .space-dot {
-    background-color: @ryugu_blue; border: 2px solid @ryugu_frame; border-radius: 6px;
+    background-color: @ryugu_unseen; border: 2px solid @ryugu_frame; border-radius: 6px;
     min-width: 6px; min-height: 6px;
 }
 button.space-swatch {
@@ -456,6 +462,7 @@ button.pane-title-button:disabled { color: @ryugu_muted; background-color: trans
 .command-text { color: @ryugu_secondary; font-family: monospace; font-size: 11px; }
 .error-text { color: @ryugu_red; font-family: sans-serif; font-size: 13px; }
 .text-area { border: 1px solid @ryugu_border; border-radius: 4px; }
+.text-area:focus-within { border-color: @ryugu_accent; }
 .text-area textview, .text-area text { background-color: @ryugu_control; color: @ryugu_text; }
 .daily button.flat.conversation-tool {
     background-color: transparent; border-color: transparent; box-shadow: none;
@@ -469,15 +476,9 @@ button.pane-title-button:disabled { color: @ryugu_muted; background-color: trans
 }
 /* Waits on the operator: amber, as the needs-you bar on a row. */
 .daily box.pending-request {
-    border: 1px solid alpha(@ryugu_orange, 0.7); border-radius: 4px; padding: 8px 12px;
+    border: 1px solid @ryugu_orange; border-radius: 4px; padding: 8px 12px;
 }
 .daily label.pending-detail { color: @ryugu_muted; }
-/* Allowing is usually the riskier answer: red, the danger color, never the accent. */
-.daily button.compact-action.risky-answer {
-    background: alpha(@ryugu_red, 0.12); border-color: alpha(@ryugu_red, 0.38);
-}
-.daily button.compact-action.risky-answer:hover { background: alpha(@ryugu_red, 0.2); }
-.daily button.compact-action.risky-answer label { color: @ryugu_red; }
 ";
 
 const MIN_LINE_HEIGHT: f64 = 1.1;
@@ -1305,8 +1306,8 @@ fn build_ui(app: &adw::Application) {
     add_tab_btn.set_width_request(28);
     crate::language::bind(&add_tab_btn, |w| {
         w.set_tooltip_text(Some(tr!(
-            "選択した作業の端末または実行ログを開く",
-            "Open the terminal or log for this task"
+            "選択した作業の端末または標準出力を開く",
+            "Open the terminal or output for this task"
         )));
     });
     let diff_btn = gtk4::Button::with_label("±");
@@ -1329,7 +1330,7 @@ fn build_ui(app: &adw::Application) {
             "Sidecar blocks in selected worker session"
         )));
     });
-    let tab_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    let tab_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let adopt_btn = gtk4::Button::with_label("⇲");
     adopt_btn.add_css_class("inline-action");
     adopt_btn.set_height_request(28);
@@ -1536,6 +1537,7 @@ fn build_ui(app: &adw::Application) {
         notebook: notebook.clone(),
         terminal_tabs: RefCell::new(Vec::new()),
         conversation: RefCell::new(None),
+        peek: peek::Peek::default(),
         queue_list,
         wq_notebook,
         workers_page,
@@ -1607,7 +1609,7 @@ fn build_ui(app: &adw::Application) {
                 st.selected_task = latest;
             }
             update_detail(&ui2);
-            // A worker opens on its conversation; the details stay a tab away.
+            // A worker opens on its work log; the details stay a tab away.
             if let Some(id) = id {
                 conversation::open(&ui2, &id);
             }
@@ -2671,7 +2673,7 @@ fn rebuild_chat(ui: &Rc<Ui>, snap: &Value) {
     for m in messages {
         let is_manager = m["role"] == "reception";
         let (who, color) = match m["role"].as_str() {
-            Some("user") => (tr!("❯ あなた", "❯ you"), "@cyan"),
+            Some("user") => (tr!("❯ あなた", "❯ you"), "@secondary"),
             Some("reception") => (
                 provider::chief_label(snap["reception_label"].as_str()),
                 "@accent",
@@ -2824,8 +2826,9 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
             .and_then(|worker_id| worker_names.get(worker_id))
             .map_or("unassigned", String::as_str);
         let mut title = esc(t["title"].as_str().unwrap_or(""));
+        // Bold alone says unseen: a dot here would sit next to the status mark.
         if attention::task_unseen(t) {
-            title = format!(r#"<span foreground="@blue">•</span> <b>{title}</b>"#);
+            title = format!("<b>{title}</b>");
         }
         let status = if t["status"] == "queued" {
             tr_format!(
@@ -2885,8 +2888,6 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
                     " · {blocked_n} blocked"
                 ));
             }
-            // The mark sits on the first line, which a long task title on
-            // the second line cannot push out of view.
             let unseen = attention::worker_unseen(&w);
             let mut title = esc(w["title"].as_str().unwrap_or(""));
             if w["standby"] == true {
@@ -2906,7 +2907,7 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
                     "{}
 <span foreground=\"@muted\" size=\"small\">{}{badges}</span>",
                     if unseen {
-                        format!("<b>{title}</b> <span foreground=\"@blue\">•</span>")
+                        format!("<b>{title}</b>")
                     } else {
                         title
                     },
@@ -3804,6 +3805,16 @@ fn has_worker_terminal(snap: &Value, task: &Value) -> bool {
     snap["diagnostics"]["backend"] == "rex" && task["attempt"]["rex_terminal"] != false
 }
 
+/// Whether the task's worker takes input in its terminal now. One that runs
+/// its prompt and exits only prints there. An older daemon does not say which
+/// it is.
+fn takes_input(snap: &Value, task: &Value) -> bool {
+    has_worker_terminal(snap, task)
+        && task["status"] == "active"
+        && task["attempt"]["state"] == "running"
+        && task["attempt"]["interactive"] != false
+}
+
 #[test]
 fn worker_output_uses_attempt_backend_and_current_capabilities() {
     let rex = json!({"diagnostics":{"backend":"rex"}});
@@ -3818,6 +3829,18 @@ fn worker_output_uses_attempt_backend_and_current_capabilities() {
     assert!(has_worker_terminal(
         &rex,
         &json!({"attempt":{"rex_terminal":true}})
+    ));
+    let run = |interactive: Value| json!({"status":"active","attempt":{"state":"running","interactive":interactive}});
+    assert!(takes_input(&rex, &run(json!(true))));
+    assert!(takes_input(&rex, &run(Value::Null)));
+    assert!(!takes_input(&rex, &run(json!(false))));
+    assert!(!takes_input(&process, &run(json!(true))));
+    let mut done = run(json!(true));
+    done["status"] = json!("done");
+    assert!(!takes_input(&rex, &done));
+    assert!(!takes_input(
+        &rex,
+        &json!({"status":"queued","attempt":null})
     ));
 }
 
@@ -3838,8 +3861,8 @@ fn add_terminal_tab(ui: &Rc<Ui>, task_id: &str, title: &str) {
             set_status(
                 ui,
                 tr!(
-                    "実行ログは作業開始後に開けます。",
-                    "The log will be available when work starts."
+                    "標準出力は作業開始後に開けます。",
+                    "The output will be available when work starts."
                 ),
             );
             return;
@@ -3904,16 +3927,22 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str) {
     row.append(&entry);
     row.append(&send_btn);
     let page = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    if kind == "log" {
+    let output_only = kind == "log"
+        || (kind == "task"
+            && ui.state.borrow().snapshot["tasks"]
+                .as_array()
+                .and_then(|tasks| tasks.iter().find(|task| task["task_id"] == id))
+                .is_some_and(|task| task["attempt"]["interactive"] == false));
+    if output_only {
         let note = language::tab(
-            "実行ログ（読み取り専用）　この作業には対話端末がありません。",
-            "Read-only log · This task has no interactive terminal.",
+            "標準出力（読み取り専用）　このワーカーは端末で操作できません。",
+            "Read-only output · This worker takes no input.",
         );
         note.set_xalign(0.);
         note.set_wrap(true);
         note.add_css_class("dim-label");
         page.append(&note);
-        label.set_text(tr!("実行ログを取得中…", "Loading log…"));
+        label.set_text(tr!("標準出力を取得中…", "Loading output…"));
     }
     {
         let follow = Rc::new(std::cell::Cell::new(true));
@@ -3960,7 +3989,7 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str) {
     let tab_label = gtk4::Label::new(None);
     language::bind(&tab_label, move |l| {
         let prefix = match kind {
-            "log" => tr!("ログ", "Log"),
+            _ if output_only => tr!("標準出力", "Output"),
             "block" => "▦",
             _ => "⌨",
         };
@@ -4137,7 +4166,19 @@ fn show_worker_menu(
     content.set_margin_bottom(4);
     content.set_width_request(220);
 
-    let rex_enabled = ui.state.borrow().snapshot["diagnostics"]["backend"] == "rex";
+    let (rex_enabled, operable) = {
+        let state = ui.state.borrow();
+        let snap = &state.snapshot;
+        let task = snap["tasks"].as_array().and_then(|tasks| {
+            tasks
+                .iter()
+                .find(|t| t["task_id"].as_str() == latest_task_id)
+        });
+        (
+            snap["diagnostics"]["backend"] == "rex",
+            takes_input(snap, task.unwrap_or(&Value::Null)),
+        )
+    };
     let add_item = |label: &str, sensitive: bool| {
         let btn = gtk4::Button::with_label(label);
         btn.add_css_class("menu-item");
@@ -4182,9 +4223,9 @@ fn show_worker_menu(
             });
         });
     }
-    // Also reopens the conversation after its tab was closed: clicking the
-    // row that is still selected does not.
-    let chat = add_item(tr!("💬 会話", "💬 Conversation"), true);
+    // Also reopens the work log after its tab was closed: clicking the row
+    // that is still selected does not.
+    let chat = add_item(tr!("≡ 作業ログ", "≡ Work log"), true);
     {
         let ui2 = Rc::clone(ui);
         let popover2 = popover.clone();
@@ -4206,10 +4247,10 @@ fn show_worker_menu(
         });
     }
     let terminal = add_item(
-        if rex_enabled {
-            tr!("⌨ 端末", "⌨ Terminal")
+        if operable {
+            tr!("⌨ 端末で操作", "⌨ Use terminal")
         } else {
-            tr!("実行ログ", "Run log")
+            tr!("▤ 標準出力", "▤ Standard output")
         },
         latest_task_id.is_some(),
     );
@@ -4727,6 +4768,9 @@ fn show_sidecar_popover(ui: &Rc<Ui>, anchor: &gtk4::Button, worker_id: Option<&s
 }
 
 fn update_terminal_tabs(ui: &Rc<Ui>) {
+    // The peek and the work log share one read at a time. They are never on
+    // screen together, or the first of them would take every turn.
+    peek::poll(ui);
     if !ui.daily.tools_visible() {
         return;
     }
@@ -4753,9 +4797,7 @@ fn update_terminal_tabs(ui: &Rc<Ui>) {
                         })
                     })
                     .unwrap_or(&Value::Null);
-                tab.input.set_visible(
-                    task["status"] == "active" && task["attempt"]["state"] == "running",
-                );
+                tab.input.set_visible(takes_input(&state.snapshot, task));
                 tab.follow_up.set_visible(task["status"] == "done");
             }
             (
@@ -4967,10 +5009,8 @@ fn update_detail(ui: &Rc<Ui>) {
         ui.deny_btn.set_sensitive(is_permission && can_mutate(ui));
         if is_permission {
             ui.allow_btn.add_css_class("allow-action");
-            ui.deny_btn.add_css_class("destructive-action");
         } else {
             ui.allow_btn.remove_css_class("allow-action");
-            ui.deny_btn.remove_css_class("destructive-action");
         }
         ui.answer_entry.set_sensitive(!is_permission);
         ui.send_btn.set_sensitive(!is_permission && can_mutate(ui));
@@ -4979,7 +5019,6 @@ fn update_detail(ui: &Rc<Ui>) {
     ui.allow_btn.set_sensitive(false);
     ui.deny_btn.set_sensitive(false);
     ui.allow_btn.remove_css_class("allow-action");
-    ui.deny_btn.remove_css_class("destructive-action");
     ui.answer_entry.set_sensitive(false);
     ui.send_btn.set_sensitive(false);
     if let Some(task_id) = &st.selected_task

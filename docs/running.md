@@ -1,5 +1,7 @@
 # Running Ryugu
 
+> Status: current user guide. Japanese version: [ja/running.md](ja/running.md).
+
 [First run](../README.md#try-the-demo) · [Claude Code](#use-claude-code-for-real-requests) · [Interactive terminals](#interactive-terminals) · [Remote Chief](#connect-to-another-chief) · [Worker limits](#worker-limits) · [Safety](#safety-model)
 
 ## Use Claude Code for real requests
@@ -142,7 +144,7 @@ The prompts Ryugu ships are agent skills built into `ryugu-cli`:
 | Skill | Content |
 |---|---|
 | `ryugu-chief` | `chief.md`, the prompt of a Chief chat turn, and `digest.md`, the prompt of a report summary |
-| `ryugu-collect` | How a [collection task](USAGE-FLOWS.md#collect-todos-on-a-schedule) reports TODO candidates and awaited replies |
+| `ryugu-collect` | How a [collection task](archive/usage-flows.md#collect-todos-on-a-schedule) reports TODO candidates and awaited replies |
 
 Ryugu works without installing them. Install them to read or change them:
 
@@ -184,32 +186,73 @@ Chief on Codex can read files the daemon's user can read. Vibe keeps
 whatever tools its connectors add; calls that need approval are denied,
 and each Chief turn is saved as a Vibe session.
 
-## Worker conversations
+## Work log
 
-Ryugu reads a Claude Code worker's conversation from the transcript that
-Claude Code keeps for the worker's session on the host where the worker
-runs: `$CLAUDE_CONFIG_DIR/projects/*/<session-id>.jsonl`, or under
-`~/.claude` without that variable, as set for the daemon on this machine and
-for the SSH login on a remote host. Remote transcripts are read over SSH.
-A local Rex worker runs in the Rex server's environment, so give the Rex
-server and the daemon the same `HOME` and `CLAUDE_CONFIG_DIR`.
-Print and interactive workers both have one; simulated, Codex and adopted
-workers do not. Claude Code deletes transcripts after 30 days by default
-(`cleanupPeriodDays`), and its transcript format can change between
-releases, so entries Ryugu does not recognize are skipped.
+**View work log** shows what a worker said and ran, also while it runs. A
+running task's detail shows its last three steps without opening anything.
+Ryugu reads them from the transcript the worker's tool keeps on the host
+where the worker runs:
+
+| Tool | Transcript | Moved by |
+|---|---|---|
+| Claude Code | `~/.claude/projects/*/<session-id>.jsonl` | `CLAUDE_CONFIG_DIR` |
+| pi | `~/.pi/agent/sessions/*/*_<session-id>.jsonl` | `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` |
+| Codex | `~/.codex/sessions/*/*/*/rollout-*-<codex-id>.jsonl` | `CODEX_HOME` |
+
+Codex names its sessions itself. The hook that Ryugu gives a Codex worker
+writes that ID to `~/.local/state/ryugu/codex-sessions/<session-id>.seen` on
+the worker's host, and the work log goes by it. A worker command that starts
+`codex` itself, without `ryugu-cli`, has no such hook, so its history is not
+found.
+
+Give the variables absolute paths. They count as set for the daemon on this machine and for the SSH
+login on a remote host, whose transcripts are read over SSH. A local Rex
+worker runs in the Rex server's environment, so give the Rex server and the
+daemon the same `HOME` and variables. pi's `sessionDir` setting is not read.
+
+Print and interactive workers both have a transcript; the output of a
+command still running is not in it. When a follow-up runs on another tool,
+the work log shows the tool that wrote last. Mistral Vibe, simulated and
+adopted workers have no transcript that Ryugu reads: the work log then shows
+what the last run printed, as it does after a run that failed. The history of
+earlier runs, if any, stays above it. The work log shows that output, and a
+notice, also when the newest transcript is from another tool than the last
+run, as when that run's transcript was deleted.
+
+Claude Code deletes transcripts after 30 days by default
+(`cleanupPeriodDays`), and transcript formats can change between releases,
+so entries Ryugu does not recognize are skipped. A directory that Ryugu may
+not read is passed over, and the work log names it.
+
+A Codex session that Codex has compressed or archived is not read. Codex gets
+a first result of a long command before the command ends and then waits for
+the rest with `write_stdin` or `wait`, so the log shows the wait as the
+running step. Newer Codex models run commands from a script. The log marks
+the script as failed when it stops with an error, such as a denied call that
+it does not catch, but not when a command in it only ended with an exit code
+other than 0.
 
 ```bash
 ryugu-cli transcript --worker WORKER_ID [--follow] [--json]
 ```
 
-A view that follows a transcript, such as `--follow`, notices that the file
-was replaced only when the new file is shorter than what was already read;
-the view then shows the new file's end. A replacement that has already grown past that
-point is read on from the same byte offset.
+When the worker moves to another file, as in a follow-up on another tool, a
+view that follows the transcript, such as `--follow`, shows the new file's
+end. A file replaced under the same name is noticed only when it is shorter
+than what was already read; one that has already grown past that point is
+read on from the same byte offset.
 
 With `--json`, the worker's history lists its newest 200 tasks and 500
 requests, with summaries cut at 1,000 characters and at most 3 MiB of JSON in
 all; `tasks_omitted` and `requests_omitted` count any older ones left out.
+
+With `--json`, `entries` holds the steps. One with the `kind` `compact` is the
+summary that stands in for earlier conversation; with `--follow`, an
+`assistant` entry printed right before it can hold the same text.
+
+With `--json`, `output` holds what the last run printed in the cases above
+and when the history could not be read, or `output_error` why there is none:
+it could not be read, or the run could not start. `output_run` says which run.
 
 Tool output in a transcript can contain secrets. Only the operator reads it,
 and it is not sent to Chief.
@@ -221,7 +264,7 @@ To make every Claude Code worker interactive, set `"backend": "rex"` and
 config. Approvals and results still go through Ryugu. If Claude Code asks
 whether to trust a repository, review the prompt in the terminal yourself.
 Ryugu reports a worker that has not started after a minute. See
-[Rex integration](REX-INTEGRATION.md#implemented-interactive-claude-code-workers).
+[Rex integration](application-structure.md).
 
 To keep print mode as the default and let Chief choose interactive
 mode per task, configure both commands in `worker_cmds`.
@@ -242,8 +285,13 @@ Chief picks the interactive command only for work the user will
 intervene in midway or wants to follow in the terminal. Code changes,
 investigation, review and unattended work stay on the default.
 
-Click a running worker in the sidebar to open its terminal in the details
-area. Click the terminal output or the input field to focus it. When the
+Select the worker's task and press **Use terminal** to open its terminal in
+the details area. The button is there only for interactive workers; others
+print to a terminal but take no input, and their raw output is under
+**Standard output** in the worker's menu. If such a run stops at a prompt,
+as for a passphrase, cancel the task and start it again on an interactive
+command.
+Click the terminal output or the input field to focus it. When the
 field is empty, arrow keys, Enter and Esc go to the running worker. While
 editing a message or composing with an IME, the field keeps those keys.
 Press Enter after typing to submit the message. The on-screen buttons
@@ -258,7 +306,7 @@ Use **Back to overview** to return to the task without closing its terminal.
 
 Each daemon has one Chief. Add a connection profile per daemon and
 switch using the GUI connection menu. Follow the
-[SSH and token setup](WSL2-WINDOWS.md#6-place-the-operator-token-and-connection-profile)
+[SSH and token setup](wsl2-windows.md#6-place-the-operator-token-and-connection-profile)
 on the client. Copy [the profile template](../packaging/profile.example.json)
 to `~/.config/ryugu/profiles/desktop.json` and adjust the SSH host and
 remote socket. Keep the matching operator token private (mode 0600).

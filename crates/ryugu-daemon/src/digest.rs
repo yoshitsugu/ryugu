@@ -1,8 +1,14 @@
 //! Best-effort presentation only. This path never dispatches manager actions,
 //! reserves a worker slot, or mutates the worker's report/review revision.
-use super::{Daemon, Value, run_command_timeout};
+use super::{Daemon, Value, lock_unpoisoned, run_command_timeout};
 use serde::Deserialize;
-use std::{process::Command, time::Duration};
+use std::{
+    collections::HashSet,
+    panic::{AssertUnwindSafe, catch_unwind},
+    process::Command,
+    sync::Mutex,
+    time::Duration,
+};
 
 pub fn needed(result: &Value) -> bool {
     let s = result["summary"].as_str().unwrap_or_default();
@@ -32,6 +38,30 @@ fn parse(raw: &[u8]) -> Option<Value> {
         return None;
     }
     serde_json::to_value(d).ok()
+}
+
+/// Run one queued digest and always clear its pending entry.
+///
+/// Digests are best-effort presentation, so a panic in the summarizer
+/// must not kill the single digest thread: without this guard the
+/// panicking attempt would keep its `digest_pending` entry (the GUI
+/// would show "summarizing" until restart) and every later digest
+/// would be silently dropped when `try_send` found no receiver.
+/// Catching the unwind is safe here because the summarizer holds no
+/// lock across the call — the store lock is only taken inside
+/// `summarize` for single reads/writes and recovers from poisoning
+/// via `lock_unpoisoned`, and `pending` is only touched below.
+pub fn run_one(
+    pending: &Mutex<HashSet<String>>,
+    attempt: &str,
+    summarize: impl FnOnce() -> Result<(), String>,
+) {
+    match catch_unwind(AssertUnwindSafe(summarize)) {
+        Ok(Ok(())) => {}
+        Ok(Err(reason)) => eprintln!("manager digest unavailable: {reason}"),
+        Err(_) => eprintln!("manager digest unavailable: summarizer panicked; continuing"),
+    }
+    lock_unpoisoned(pending, "digest pending").remove(attempt);
 }
 
 pub fn summarize(daemon: &Daemon, attempt: &str) -> Result<(), String> {
@@ -73,5 +103,21 @@ mod tests {
         assert!(parse(br#"{"lead":"one","context":"","actions":["PR #1"]}"#).is_some());
         assert!(parse(br#"{"type":"enqueue","lead":"one","context":"","actions":[]}"#).is_none());
         assert!(parse(br#"{"lead":"one","context":"","actions":["a","b","c","d"]}"#).is_none());
+    }
+
+    #[test]
+    fn panicking_summarizer_clears_pending_and_later_digests_still_run() {
+        let pending = Mutex::new(HashSet::from(["a1".to_owned(), "a2".to_owned()]));
+        run_one(&pending, "a1", || panic!("simulated summarizer panic"));
+        // The panicking attempt no longer shows as "summarizing", and
+        // other queued attempts are untouched.
+        assert_eq!(*pending.lock().unwrap(), HashSet::from(["a2".to_owned()]));
+        // The thread survives: a later digest runs and clears normally,
+        // and an ordinary error clears its entry too.
+        run_one(&pending, "a2", || Ok(()));
+        assert!(pending.lock().unwrap().is_empty());
+        pending.lock().unwrap().insert("a3".to_owned());
+        run_one(&pending, "a3", || Err("command".into()));
+        assert!(pending.lock().unwrap().is_empty());
     }
 }

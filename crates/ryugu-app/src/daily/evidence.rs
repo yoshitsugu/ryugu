@@ -29,7 +29,7 @@ pub(super) fn preview(parent: &Panel, value: &Value) {
     let panel = Panel::new(Vertical, 0);
     panel.add_css_class("preview");
     let stack = gtk4::Stack::new();
-    let controls = Panel::new(Horizontal, 4);
+    let controls = Panel::new(Horizontal, 6);
     let mut first = None;
     for (index, step) in steps.iter().enumerate() {
         let page = Panel::new(Vertical, 0);
@@ -224,7 +224,7 @@ pub(super) fn work(p: &Panel, s: &Value, row: &Value) {
         }
         p.append(&chart);
     }
-    label(p, tr!("作業の記録", "Task history"), "heading");
+    label(p, tr!("これまでの流れ", "Timeline"), "heading");
     pair(p, &time(&row["created_at"]), tr!("キューに登録", "Queued"));
     if a["started_at"].is_number() {
         pair(p, &time(&a["started_at"]), tr!("実行開始", "Started"));

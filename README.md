@@ -7,7 +7,7 @@ Your **Chief of Staff** (Chief) delegates work, summarizes reports and
 brings decisions to **Today**. Answer a question, review a result or ask
 the same worker to continue without repeating the task.
 
-[Try the demo](#try-the-demo) · [Set up Claude Code](docs/RUNNING-RYUGU.md#use-claude-code-for-real-requests) · [Daily controls](#daily-controls) · [Connect over SSH](docs/RUNNING-RYUGU.md#connect-to-another-chief)
+[Try the demo](#try-the-demo) · [Set up Claude Code](docs/running.md#use-claude-code-for-real-requests) · [Daily controls](#daily-controls) · [Connect over SSH](docs/running.md#connect-to-another-chief)
 
 ![Today shows a worker asking for an export format, with CSV and JSON choices and a personal TODO in the list.](docs/ui.png)
 
@@ -54,9 +54,9 @@ to read the report.
 
 </details>
 
-For real work, [configure Claude Code](docs/RUNNING-RYUGU.md#use-claude-code-for-real-requests).
+For real work, [configure Claude Code](docs/running.md#use-claude-code-for-real-requests).
 Workers run as your user. Use trusted repositories and review the
-[safety model](docs/RUNNING-RYUGU.md#safety-model) before granting access.
+[safety model](docs/running.md#safety-model) before granting access.
 
 ## Daily controls
 
@@ -81,17 +81,20 @@ Workers run as your user. Use trusted repositories and review the
   Choose **Ask only** for an answer without changes. Ryugu records a new task
   and resumes the worker session when available.
 - **Talk directly to a worker.** Select it in the sidebar.
-  [Interactive Rex workers](docs/RUNNING-RYUGU.md#interactive-terminals) accept
+  [Interactive Rex workers](docs/running.md#interactive-terminals) accept
   terminal input. Process workers show a read-only log.
 - **Resize chat.** Drag its left edge, or focus the divider and use Left,
   Right or Home (reset).
 
 ## Reference
 
-- [Usage flows](docs/USAGE-FLOWS.md) · [Daily workflow plan](docs/DAILY-WORKFLOW-PLAN.md)
-- [Worker limits](docs/RUNNING-RYUGU.md#worker-limits) · [Local state and worktrees](docs/RUNNING-RYUGU.md#local-state-and-worktrees) · [Usage limits](docs/USAGE-FLOWS.md#usage-limits)
-- [Rex integration](docs/REX-INTEGRATION.md) · [Remote GUI](docs/REMOTE-GUI-DESIGN.md) · [Windows and WSL2](docs/WSL2-WINDOWS.md)
-- [Chief of Staff](docs/MANAGER.md) · [Domain model](docs/DOMAIN-MODEL.md) · [UI design rules](docs/UI-DESIGN-RULES.md) · [UI research](docs/UI-COGNITIVE-LOAD.md)
+English is the canonical documentation language; Japanese versions live
+under [docs/ja/](docs/ja/).
+
+- [Philosophy](docs/philosophy.md) · [Application structure](docs/application-structure.md) · [Development plan](docs/plan.md)
+- [Running Ryugu](docs/running.md) · [Windows and WSL2](docs/wsl2-windows.md) · [Review checklist](docs/review-checklist.md)
+- [Worker limits](docs/running.md#worker-limits) · [Local state and worktrees](docs/running.md#local-state-and-worktrees)
+- Archived notes: [usage flows](docs/archive/usage-flows.md) · [daemon and laptop migration](docs/archive/daemon-and-laptop-migration.md) · [UI cognitive-load research (Japanese)](docs/ja/archive/ui-cognitive-load.md)
 
 <details>
 <summary>Architecture and development checks</summary>

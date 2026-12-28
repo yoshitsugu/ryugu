@@ -9,7 +9,7 @@ Ryugu's daemon starts Chief through `ryugu-cli manager --agent NAME`
 (Claude Code, Codex, pi or Mistral Vibe). Each turn, that command reads a prompt from
 the tool's own skills directory, fills in the space's state, and runs
 the agent once with as little to act with as the tool allows (see
-Ryugu's RUNNING-RYUGU.md). The agent does not
+Ryugu's docs/running.md). The agent does not
 load this skill itself; editing the files below is what changes Chief.
 
 | File | Used for |

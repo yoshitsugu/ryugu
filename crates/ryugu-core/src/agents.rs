@@ -38,6 +38,14 @@ impl Agent {
         }
     }
 
+    /// Where a worker's session is noted once it exists, under `$HOME`. The
+    /// tool's hook writes the tool's own ID there, and a Claude Code print run
+    /// leaves it empty; follow-ups and the work log read it.
+    #[must_use]
+    pub fn session_note(self, session: &str) -> String {
+        format!(".local/state/ryugu/{}-sessions/{session}.seen", self.name())
+    }
+
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|agent| agent.name() == name)
@@ -140,6 +148,15 @@ pub fn misconfigured<S: AsRef<str>>(argv: &[S]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sessions from before an update are found again only by this path.
+    #[test]
+    fn a_session_is_noted_where_it_always_was() {
+        assert_eq!(
+            Agent::Codex.session_note("s1"),
+            ".local/state/ryugu/codex-sessions/s1.seen"
+        );
+    }
 
     #[test]
     fn commands_are_recognized_by_shape() {

@@ -18,8 +18,8 @@ cp packaging/ryugu-daemon.service "$OUT/share/systemd/user/"
 cp README.md "$OUT/"
 cp packaging/install.sh "$OUT/"
 mkdir -p "$OUT/share/ryugu"
-cp packaging/claude/claude-settings.json packaging/config.example.json packaging/profile.example.json docs/REMOTE-GUI-DESIGN.md docs/WSL2-WINDOWS.md "$OUT/share/ryugu/"
-cp docs/USAGE-FLOWS.md "$OUT/"
+cp packaging/claude/claude-settings.json packaging/config.example.json packaging/profile.example.json docs/application-structure.md docs/wsl2-windows.md "$OUT/share/ryugu/"
+cp docs/archive/usage-flows.md "$OUT/"
 cat > "$OUT/INSTALL.md" <<'INNER'
 # Ryugu install
 
@@ -64,8 +64,8 @@ requests arrive as Ryugu Inbox cards via the PermissionRequest hook.
 
 ## Remote GUI (desktop daemon, laptop GUI)
 
-See `share/ryugu/REMOTE-GUI-DESIGN.md`. On a Windows laptop, use the
-WSL2/WSLg procedure in `share/ryugu/WSL2-WINDOWS.md`. In short: copy the desktop
+See `share/ryugu/application-structure.md`. On a Windows laptop, use the
+WSL2/WSLg procedure in `share/ryugu/wsl2-windows.md`. In short: copy the desktop
 operator token into a 0700 profile directory on the laptop as a 0600
 file, create `~/.config/ryugu/profiles/desktop.json` from
 `share/ryugu/profile.example.json`, then run

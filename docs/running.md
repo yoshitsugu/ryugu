@@ -197,6 +197,13 @@ where the worker runs:
 |---|---|---|
 | Claude Code | `~/.claude/projects/*/<session-id>.jsonl` | `CLAUDE_CONFIG_DIR` |
 | pi | `~/.pi/agent/sessions/*/*_<session-id>.jsonl` | `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` |
+| Codex | `~/.codex/sessions/*/*/*/rollout-*-<codex-id>.jsonl` | `CODEX_HOME` |
+
+Codex names its sessions itself. The hook that Ryugu gives a Codex worker
+writes that ID to `~/.local/state/ryugu/codex-sessions/<session-id>.seen` on
+the worker's host, and the work log goes by it. A worker command that starts
+`codex` itself, without `ryugu-cli`, has no such hook, so its history is not
+found.
 
 Give the variables absolute paths. They count as set for the daemon on this machine and for the SSH
 login on a remote host, whose transcripts are read over SSH. A local Rex
@@ -205,15 +212,25 @@ daemon the same `HOME` and variables. pi's `sessionDir` setting is not read.
 
 Print and interactive workers both have a transcript; the output of a
 command still running is not in it. When a follow-up runs on another tool,
-the work log shows the tool that wrote last. Codex, Mistral Vibe, simulated
-and adopted workers have no transcript that Ryugu reads: the work log then
-shows what the last run printed, as it does after a run that failed. The
-history of earlier runs, if any, stays above it.
+the work log shows the tool that wrote last. Mistral Vibe, simulated and
+adopted workers have no transcript that Ryugu reads: the work log then shows
+what the last run printed, as it does after a run that failed. The history of
+earlier runs, if any, stays above it. The work log shows that output, and a
+notice, also when the newest transcript is from another tool than the last
+run, as when that run's transcript was deleted.
 
 Claude Code deletes transcripts after 30 days by default
 (`cleanupPeriodDays`), and transcript formats can change between releases,
 so entries Ryugu does not recognize are skipped. A directory that Ryugu may
 not read is passed over, and the work log names it.
+
+A Codex session that Codex has compressed or archived is not read. Codex gets
+a first result of a long command before the command ends and then waits for
+the rest with `write_stdin` or `wait`, so the log shows the wait as the
+running step. Newer Codex models run commands from a script. The log marks
+the script as failed when it stops with an error, such as a denied call that
+it does not catch, but not when a command in it only ended with an exit code
+other than 0.
 
 ```bash
 ryugu-cli transcript --worker WORKER_ID [--follow] [--json]
@@ -228,6 +245,10 @@ read on from the same byte offset.
 With `--json`, the worker's history lists its newest 200 tasks and 500
 requests, with summaries cut at 1,000 characters and at most 3 MiB of JSON in
 all; `tasks_omitted` and `requests_omitted` count any older ones left out.
+
+With `--json`, `entries` holds the steps. One with the `kind` `compact` is the
+summary that stands in for earlier conversation; with `--follow`, an
+`assistant` entry printed right before it can hold the same text.
 
 With `--json`, `output` holds what the last run printed in the cases above
 and when the history could not be read, or `output_error` why there is none:

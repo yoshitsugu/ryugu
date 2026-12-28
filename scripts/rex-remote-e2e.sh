@@ -7,7 +7,7 @@ STATE="$(mktemp -d /tmp/ryugu-rex-remote.XXXXXX)"
 export HOME="$STATE/home"
 # The transcript reader looks where these point when they are set; the
 # fixtures below are planted under $HOME.
-unset CLAUDE_CONFIG_DIR PI_CODING_AGENT_DIR PI_CODING_AGENT_SESSION_DIR
+unset CLAUDE_CONFIG_DIR PI_CODING_AGENT_DIR PI_CODING_AGENT_SESSION_DIR CODEX_HOME
 export RYUGU_STATE_DIR="$STATE" RYUGU_SOCKET="$STATE/ryugu.sock"
 export FAKE_REX_STATE="$STATE/fake-rex" FAKE_REX_LOG="$STATE/fake-rex.log"
 mkdir -p "$HOME/.config/ryugu" "$STATE/bin" "$STATE/remote-state" "$STATE/remote-work" "$STATE/remote-src"
@@ -66,6 +66,13 @@ printf '%s\n' '{"type":"message","message":{"role":"assistant","content":[{"type
   > "$HOME/.pi/agent/sessions/--remote-work--/2026-12-28T00-00-00-000Z_$SESSION.jsonl"
 touch -d '+1 minute' "$HOME/.pi/agent/sessions/--remote-work--"/*.jsonl
 $CLI transcript --worker "$WORKER" | grep -q '^worker: remote pi$'
+# Codex keeps its own ID, which its session hook leaves on the host
+mkdir -p "$HOME/.codex/sessions/2026/12/28" "$HOME/.local/state/ryugu/codex-sessions"
+printf 'cx-remote' > "$HOME/.local/state/ryugu/codex-sessions/$SESSION.seen"
+printf '%s\n' '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"remote codex"}]}}' \
+  > "$HOME/.codex/sessions/2026/12/28/rollout-2026-12-28T00-00-00-cx-remote.jsonl"
+touch -d '+2 minutes' "$HOME/.codex/sessions/2026/12/28"/*.jsonl
+$CLI transcript --worker "$WORKER" | grep -q '^worker: remote codex$'
 # after a run of a tool whose history is not read, the log says so and has
 # what that run printed
 tool() {
@@ -82,7 +89,7 @@ fi
 tool vibe
 LOG="$($CLI transcript --worker "$WORKER" --json)"
 tool unknown
-grep -q 'remote pi' <<<"$LOG"
+grep -q 'remote codex' <<<"$LOG"
 grep -q '"output":"fake screen for' <<<"$LOG"
 grep -q 'the history is from earlier runs' <<<"$LOG"
 # without ssh, what the last run printed still comes from Rex

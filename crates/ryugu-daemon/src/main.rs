@@ -771,7 +771,7 @@ fn attempt_log_tail(
 /// where the worker runs. `history` adds the Ryugu side of the worker's
 /// history from the store; a view polling for new lines leaves it out.
 /// `available` is false when no transcript can be read, as for simulated,
-/// Codex, Vibe and adopted workers and for a tool that failed to start.
+/// Vibe and adopted workers and for a tool that failed to start.
 /// `output`, when it is asked for, then holds the end of what the
 /// worker's last run printed; so it does when that run failed or left no
 /// transcript, whatever there is from earlier ones.
@@ -853,10 +853,11 @@ fn worker_transcript(
     // store locked while the output is read, which locks it again.
     let run = daemon.lock_store().last_run(worker_id).map_err(store_err)?;
     // Then what there is comes from an earlier run.
+    let file = context["file"].as_str().unwrap_or_default();
     let unread = available
         && run
             .as_ref()
-            .is_some_and(|run| !transcript::reads(run.tool.as_deref()));
+            .is_some_and(|run| !transcript::reads(run.tool.as_deref(), &session, file));
     // What holds as of this read, unlike the note, which is on what it read.
     let notice: Vec<String> = [
         unreadable.map(|at| {
@@ -864,7 +865,7 @@ fn worker_transcript(
             format!("Could not look for the history in {at}; a newer one may be there.")
         }),
         unread.then(|| {
-            "The last run left no history that Ryugu can read; the history is from earlier runs."
+            "Ryugu can read no history of the last run; the history is from earlier runs."
                 .to_owned()
         }),
     ]
@@ -2242,6 +2243,7 @@ fn handle_method(
                 .archive_finished(keep)
                 .map_err(store_err)
         }
+        // The entries go through `ryugu_core::transcript::settle` in the client.
         // `after` is an earlier response's `end` and `before` its `start`;
         // with neither, the end of the transcript is read. A response holds
         // `entries` from `start` to `end`, `reset` when the file was replaced

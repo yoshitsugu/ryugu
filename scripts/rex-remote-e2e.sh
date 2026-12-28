@@ -66,6 +66,22 @@ printf '%s\n' '{"type":"message","message":{"role":"assistant","content":[{"type
   > "$HOME/.pi/agent/sessions/--remote-work--/2026-12-28T00-00-00-000Z_$SESSION.jsonl"
 touch -d '+1 minute' "$HOME/.pi/agent/sessions/--remote-work--"/*.jsonl
 $CLI transcript --worker "$WORKER" | grep -q '^worker: remote pi$'
+# after a run of a tool whose history is not read, the log says so and has
+# what that run printed
+tool() {
+  python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("UPDATE tasks SET worker_cmd_json=? WHERE worker_id=?", (sys.argv[3] or None, sys.argv[2])); c.commit()' \
+    "$STATE/ryugu.db" "$WORKER" "$1"
+}
+LOG="$($CLI transcript --worker "$WORKER" --json)"
+if grep -q '"output"' <<<"$LOG"; then
+  echo "output of a run that has a transcript was returned" >&2; exit 1
+fi
+tool '["vibe-worker"]'
+LOG="$($CLI transcript --worker "$WORKER" --json)"
+tool ''
+grep -q 'remote pi' <<<"$LOG"
+grep -q '"output":"fake screen for' <<<"$LOG"
+grep -q 'the history is from earlier runs' <<<"$LOG"
 # without ssh, what the last run printed still comes from Rex
 touch "$HOME/ssh-down"
 LOG="$($CLI transcript --worker "$WORKER" --json)"

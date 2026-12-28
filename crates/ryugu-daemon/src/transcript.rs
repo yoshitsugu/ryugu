@@ -235,6 +235,10 @@ a=${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/projects
 for d in "$a" "$a"/* "$p" "$p"/*; do
   if [ -d "$d" ] && ! {{ [ -r "$d" ] && [ -x "$d" ]; }}; then u=$(printf %s "$d" | tr '\n' ' '); fi
 done
+for d in "$a" "$p"; do
+  while [ -n "$d" ] && [ ! -e "$d" ]; do case $d in */*) d=${{d%/*}} ;; *) d= ;; esac; done
+  if [ -d "$d" ] && [ ! -x "$d" ]; then u=$(printf %s "$d" | tr '\n' ' '); fi
+done
 for c in "$a"/*/{session_id}.jsonl "$p"/*_{session_id}.jsonl "$p"/*/*_{session_id}.jsonl; do
   if [ -f "$c" ] && {{ [ -z "$f" ] || [ "$c" -nt "$f" ]; }}; then f=$c; fi
 done
@@ -1383,6 +1387,17 @@ mod tests {
             }
         }
         set(0o700);
+        // Nor is what lies below a closed directory taken for not there.
+        let above = home.join(".pi");
+        let set = |mode| std::fs::set_permissions(&above, PermissionsExt::from_mode(mode)).unwrap();
+        set(0o000);
+        if std::fs::read_dir(&above).is_err() {
+            assert_eq!(local("s2"), (None, Some(sessions.clone())));
+            assert_eq!(remote("s2").1.unreadable.as_ref(), Some(&above));
+        }
+        set(0o700);
+        std::fs::remove_dir_all(&above).unwrap();
+        assert!(remote("s2").1.unreadable.is_none());
         std::fs::remove_dir_all(&home).unwrap();
     }
 

@@ -677,7 +677,18 @@ fn read_log_tail(path: &Path, max_bytes: usize) -> std::io::Result<Option<String
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
     file.take(max_bytes as u64).read_to_end(&mut bytes)?;
-    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    let log = String::from_utf8_lossy(&bytes);
+    Ok(Some(if start > 0 {
+        whole_characters(&log).to_owned()
+    } else {
+        log.into_owned()
+    }))
+}
+
+/// Without what is left of a character that the cut before `text` went
+/// through.
+fn whole_characters(text: &str) -> &str {
+    text.trim_start_matches(char::REPLACEMENT_CHARACTER)
 }
 
 fn attempt_log_tail(
@@ -690,6 +701,7 @@ fn attempt_log_tail(
         .attempt_context(attempt_id)
         .map_err(store_err)?;
     let host_name = context["host"].as_str().unwrap_or("local");
+    let mut missing = false;
     let (log, note) = if host_name == "local" {
         let path = daemon
             .cfg
@@ -698,6 +710,7 @@ fn attempt_log_tail(
             .join(format!("{attempt_id}.log"));
         let log = read_log_tail(&path, max_bytes)
             .map_err(|e| ("internal", format!("read worker log: {e}")))?;
+        missing = log.is_none();
         match log {
             Some(log) => (
                 log,
@@ -724,6 +737,7 @@ fn attempt_log_tail(
                 "attempt_id": attempt_id,
                 "host": host_name,
                 "log": "",
+                "missing": true,
                 "note": "Remote host has no state_dir configured for worker logs.",
             }));
         };
@@ -735,13 +749,17 @@ fn attempt_log_tail(
         );
         let output = run_ssh(host, &script, None).map_err(|e| ("internal", e))?;
         if output == "__RYUGU_LOG_MISSING__" {
+            missing = true;
             (String::new(), "No worker log file on the remote host yet.")
+        } else if output.len() >= max_bytes {
+            (whole_characters(&output).to_owned(), "")
         } else {
             (output, "")
         }
     };
     Ok(json!({
         "attempt_id": attempt_id,
+        "missing": missing,
         "task_id": context["task_id"],
         "worker_id": context["worker_id"],
         "host": host_name,
@@ -829,10 +847,7 @@ fn worker_transcript(
             context[key] = value;
         }
     }
-    // A poll for new lines would only repeat it, unless it moved to another
-    // file.
-    let news = !matches!(request, transcript::Request::After(_)) || context["reset"] == true;
-    if let Some(at) = unreadable.filter(|_| news) {
+    if let Some(at) = unreadable {
         let at = at.display();
         add_note(
             &mut context,
@@ -846,7 +861,19 @@ fn worker_transcript(
     } else {
         None
     };
-    if let Some(run) = run.filter(|run| !available || run.failed) {
+    // Of a tool that keeps no transcript Ryugu reads, what there is comes from
+    // an earlier run on another one.
+    let unread = available
+        && run
+            .as_ref()
+            .is_some_and(|run| !keeps_transcript(daemon, &host_name, run));
+    if unread {
+        add_note(
+            &mut context,
+            "Ryugu cannot read the history of the last run's tool; the history is from earlier runs.",
+        );
+    }
+    if let Some(run) = run.filter(|run| !available || run.failed || unread) {
         context["output_run"] = json!(run.attempt_id);
         match run_output(daemon, &run) {
             Ok(output) => context["output"] = json!(output),
@@ -860,6 +887,15 @@ fn worker_transcript(
         add_note(&mut context, &format!("Could not read the history: {e}"));
     }
     Ok(context)
+}
+
+/// Whether the tool of a run is one whose transcript Ryugu reads. A command it
+/// does not know may well start such a tool.
+fn keeps_transcript(daemon: &Daemon, host: &str, run: &store::LastRun) -> bool {
+    let host = rex_host(daemon, host).and_then(|h| h.worker_cmd.as_ref());
+    let argv = run.worker_cmd.as_ref().or(host);
+    agents::identify(argv.unwrap_or(&daemon.cfg.worker_argv))
+        .is_none_or(|command| matches!(command.agent, agents::Agent::Claude | agents::Agent::Pi))
 }
 
 fn add_note(context: &mut Value, note: &str) {
@@ -890,8 +926,14 @@ fn run_output(daemon: &Daemon, run: &store::LastRun) -> Result<String, (&'static
             .capture_block(handle)
             .map(|screen| text_tail(&screen, MAX_BYTES).to_owned())
             .map_err(|e| ("internal", e)),
-        Some(_) => attempt_log_tail(daemon, &run.attempt_id, MAX_BYTES)
-            .map(|v| v["log"].as_str().unwrap_or_default().to_owned()),
+        Some(_) => {
+            let log = attempt_log_tail(daemon, &run.attempt_id, MAX_BYTES)?;
+            if log["missing"] == true {
+                let why = log["note"].as_str().unwrap_or_default();
+                return Err(("not_found", why.to_owned()));
+            }
+            Ok(log["log"].as_str().unwrap_or_default().to_owned())
+        }
     }
 }
 
@@ -4778,6 +4820,9 @@ mod tests {
         assert_eq!(read_log_tail(&log, 4).unwrap(), None);
         std::fs::write(&log, "started\nend\n").unwrap();
         assert_eq!(read_log_tail(&log, 4).unwrap().as_deref(), Some("end\n"));
+        // The cut goes through a character.
+        std::fs::write(&log, "竜宮\n").unwrap();
+        assert_eq!(read_log_tail(&log, 5).unwrap().as_deref(), Some("宮\n"));
         // A directory opens but does not read; a path below a file does not
         // open.
         assert!(read_log_tail(&dir, 4).is_err());

@@ -94,6 +94,8 @@ pub(super) struct Data {
     output_error: Option<String>,
     // The file the offsets count in, as the daemon named it.
     file: Value,
+    // Seconds by which the clock of the worker's host is ahead.
+    pub(super) clock_ahead: i64,
     start: u64,
     end: u64,
     pub(super) entries: Vec<Value>,
@@ -206,6 +208,7 @@ impl Data {
             return changed;
         }
         self.file = value["file"].clone();
+        self.clock_ahead = value["clock_ahead"].as_i64().unwrap_or(0);
         let entries = value["entries"].as_array().cloned().unwrap_or_default();
         let start = value["start"].as_u64().unwrap_or(0);
         let end = value["end"].as_u64().unwrap_or(0);

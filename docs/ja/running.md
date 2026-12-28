@@ -228,7 +228,8 @@ print ワーカーと対話型ワーカーの両方にトランスクリプト�
 
 Claude Code はデフォルトで 30 日後にトランスクリプトを削除します
 （`cleanupPeriodDays`）。トランスクリプトの形式はリリース間で変わることが
-あるため、Ryugu が認識しないエントリはスキップされます。
+あるため、Ryugu が認識しないエントリはスキップされます。権限がなくて
+読めないディレクトリは飛ばして探し、作業ログにその場所を出します。
 
 ```bash
 ryugu-cli transcript --worker WORKER_ID [--follow] [--json]

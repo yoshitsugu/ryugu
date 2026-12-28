@@ -777,10 +777,13 @@ fn worker_transcript(
         .to_owned();
     let host_name = context["host"].as_str().unwrap_or("local").to_owned();
     let window = transcript::DEFAULT_WINDOW;
+    let mut unreadable = None;
     let loaded = if !transcript::valid_session_id(&session) {
         None
     } else if host_name == "local" {
-        match transcript::find_local(&session) {
+        let (path, skipped) = transcript::find_local(&session);
+        unreadable = skipped;
+        match path {
             Some(path) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 transcript::load_file(request, file, window, |request, len| {
@@ -794,9 +797,18 @@ fn worker_transcript(
     } else if let Some(host) = rex_host(daemon, &host_name).filter(|h| h.ssh.is_some()) {
         transcript::load_file(request, file, window, |request, len| {
             let script = transcript::remote_script(&session, request, len);
+            let before = store::now_secs();
             let out = run_ssh_bytes(host, &format!("sh -c {}", shell_quote(&script)), None)?;
             let read = transcript::parse_remote(&out, request, len)?;
-            Ok(read.map(|read| (read, transcript::remote_file(&out))))
+            let info = transcript::remote_info(&out);
+            unreadable = info.unreadable;
+            // The entries carry the host's time, the run that of this clock.
+            context["clock_ahead"] = json!(info.now.map_or(0, |now| transcript::clock_ahead(
+                now,
+                before,
+                store::now_secs()
+            )));
+            Ok(read.map(|read| (read, info.file)))
         })
         .map_err(|e| ("internal", e))?
     } else {
@@ -812,6 +824,17 @@ fn worker_transcript(
         for (key, value) in window {
             context[key] = value;
         }
+    }
+    // Once per view, as a poll for new lines would only repeat it.
+    if let Some(at) = unreadable.filter(|_| !matches!(request, transcript::Request::After(_))) {
+        let missed = format!(
+            "Could not look for the history in {}; a newer one may be there.",
+            at.display()
+        );
+        context["note"] = json!(match context["note"].as_str() {
+            Some(note) => format!("{note} {missed}"),
+            None => missed,
+        });
     }
     // Its own statement: as the condition of an `if let` it would keep the
     // store locked while the output is read, which locks it again.

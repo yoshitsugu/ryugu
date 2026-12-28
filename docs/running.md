@@ -211,7 +211,8 @@ shows what the last run printed, as it does after a run that failed.
 
 Claude Code deletes transcripts after 30 days by default
 (`cleanupPeriodDays`), and transcript formats can change between releases,
-so entries Ryugu does not recognize are skipped.
+so entries Ryugu does not recognize are skipped. A directory that Ryugu may
+not read is passed over, and the work log names it.
 
 ```bash
 ryugu-cli transcript --worker WORKER_ID [--follow] [--json]

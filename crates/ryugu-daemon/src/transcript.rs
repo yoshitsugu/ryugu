@@ -16,6 +16,7 @@
 //! Tool output can hold secrets. The transcript is read only for the
 //! operator who opens it and is never put into the snapshot or a manager
 //! prompt.
+use ryugu_core::agents::Agent;
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::io::{Read as _, Seek as _, SeekFrom};
@@ -31,8 +32,6 @@ const MAX_WINDOW: u64 = 6 * 1024 * 1024;
 const TEXT_LIMIT: usize = 20_000;
 const THINKING_LIMIT: usize = 4_000;
 const SUMMARY_LIMIT: usize = 200;
-/// Where `ryugu-cli` writes Codex's name for a session, under `$HOME`.
-const CODEX_NAMES: &str = ".local/state/ryugu/codex-sessions";
 const RESULT_HEAD_LINES: usize = 10;
 const RESULT_TAIL_LINES: usize = 30;
 const RESULT_LINE_LIMIT: usize = 400;
@@ -162,7 +161,7 @@ fn find(session_id: &str, dir: impl Fn(&str) -> Option<OsString>) -> Option<Path
                 .is_some_and(|name| name.to_string_lossy().ends_with(&pi_name))
         });
     let codex_id = home()
-        .map(|home| home.join(CODEX_NAMES).join(format!("{session_id}.seen")))
+        .map(|home| home.join(Agent::Codex.session_note(session_id)))
         .and_then(|name| std::fs::read_to_string(name).ok())
         .map(|id| id.trim().to_owned())
         .filter(|id| valid_session_id(id));
@@ -170,10 +169,10 @@ fn find(session_id: &str, dir: impl Fn(&str) -> Option<OsString>) -> Option<Path
         let root = dir("CODEX_HOME")
             .map(PathBuf::from)
             .or_else(|| Some(home()?.join(".codex")));
-        // One directory each for the year, the month and the day.
-        let mut dirs: Vec<PathBuf> = root.map(|root| root.join("sessions")).into_iter().collect();
-        for _ in 0..3 {
-            dirs = dirs
+        // A directory each for the year, the month and the day, then the file.
+        let mut paths: Vec<PathBuf> = root.map(|root| root.join("sessions")).into_iter().collect();
+        for _ in 0..4 {
+            paths = paths
                 .iter()
                 .flat_map(|at| list(at))
                 .map(|entry| entry.path())
@@ -181,16 +180,14 @@ fn find(session_id: &str, dir: impl Fn(&str) -> Option<OsString>) -> Option<Path
         }
         // A rollout that branched off has an ID of its own after the session's.
         let (whole, branch) = (format!("-{id}.jsonl"), format!("-{id}_"));
-        dirs.into_iter()
-            .flat_map(|day| list(&day).map(|file| file.path()).collect::<Vec<_>>())
-            .filter(move |path| {
-                path.file_name().is_some_and(|name| {
-                    let name = name.to_string_lossy();
-                    name.starts_with("rollout-")
-                        && (name.ends_with(&whole)
-                            || (name.contains(&branch) && name.ends_with(".jsonl")))
-                })
+        paths.into_iter().filter(move |path| {
+            path.file_name().is_some_and(|name| {
+                let name = name.to_string_lossy();
+                name.starts_with("rollout-")
+                    && (name.ends_with(&whole)
+                        || (name.contains(&branch) && name.ends_with(".jsonl")))
             })
+        })
     });
     // The last of equals wins; the remote script keeps the first.
     codex
@@ -241,9 +238,10 @@ pub fn remote_script(session_id: &str, request: Request, len: u64) -> String {
     // Shell arithmetic is signed 64-bit; any larger offset is past the end
     // of every file anyway.
     let n = n.min(u64::MAX >> 1);
+    let note = Agent::Codex.session_note(session_id);
     format!(
         r#"f=; p=${{PI_CODING_AGENT_SESSION_DIR:-${{PI_CODING_AGENT_DIR:-$HOME/.pi/agent}}/sessions}}
-x=$(cat "$HOME/{CODEX_NAMES}/{session_id}.seen" 2>/dev/null)
+x=$(cat "$HOME/{note}" 2>/dev/null)
 case $x in *[!A-Za-z0-9_-]*) x= ;; esac
 r=${{CODEX_HOME:-$HOME/.codex}}/sessions
 for c in "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"/projects/*/{session_id}.jsonl "$p"/*_{session_id}.jsonl "$p"/*/*_{session_id}.jsonl ${{x:+"$r"/*/*/*/rollout-*-"$x".jsonl "$r"/*/*/*/rollout-*-"$x"_*.jsonl}}; do
@@ -627,8 +625,10 @@ fn from_pi(entry: &Value) -> Value {
 }
 
 /// A Codex entry in the shape Claude Code writes. `None` for what is not a
-/// part of the conversation. Codex also writes most items a second time, as
-/// an `event_msg`, which is left out.
+/// part of the conversation, such as what subagents tell each other. Codex
+/// also writes most items as an `event_msg`. Those have a command's exit code
+/// as a field, but on a line of their own and not in every mode, so they are
+/// left out.
 fn from_codex(entry: &Value) -> Option<Value> {
     let shaped = |role: &str, content: Value| {
         json!({
@@ -639,6 +639,11 @@ fn from_codex(entry: &Value) -> Option<Value> {
     if entry["type"] == "compacted" {
         // The summary may be kept only in a form Codex alone can read.
         let text = item["message"].as_str().filter(|text| !text.is_empty())?;
+        // It opens with a line for the model that goes on from it.
+        let text = match text.split_once('\n') {
+            Some((first, rest)) if first.starts_with("Another language model started") => rest,
+            _ => text,
+        };
         let mut summary = shaped("user", json!(text));
         summary["isCompactSummary"] = json!(true);
         return Some(summary);
@@ -646,7 +651,10 @@ fn from_codex(entry: &Value) -> Option<Value> {
     if entry["type"] != "response_item" {
         return None;
     }
-    let id = item["call_id"].as_str().or(item["id"].as_str());
+    let id = item["call_id"]
+        .as_str()
+        .or(item["id"].as_str())
+        .or(entry["timestamp"].as_str());
     let call = |name: &Value, input: Value| {
         shaped(
             "assistant",
@@ -687,7 +695,13 @@ fn from_codex(entry: &Value) -> Option<Value> {
         }
         "function_call" => {
             let input = item["arguments"].as_str().unwrap_or_default();
-            let input = serde_json::from_str(input).unwrap_or_else(|_| json!({"command": input}));
+            let mut input =
+                serde_json::from_str(input).unwrap_or_else(|_| json!({"command": input}));
+            // How a command that takes long is waited for, or typed to.
+            if item["name"] == "write_stdin" {
+                let typed = input["chars"].as_str().unwrap_or_default();
+                input = json!({"command": format!("session {} {typed}", input["session_id"])});
+            }
             call(&item["name"], input)
         }
         "custom_tool_call" => {
@@ -719,7 +733,7 @@ fn from_codex(entry: &Value) -> Option<Value> {
             search["message"]["content"].as_array_mut()?.push(done);
             search
         }
-        "function_call_output" | "custom_tool_call_output" => {
+        "function_call_output" | "custom_tool_call_output" | "tool_search_output" => {
             let output = &item["output"];
             let (failed, text) = output.as_str().map_or((false, None), codex_output);
             let content = text.map_or_else(|| output.clone(), |text| json!(text));
@@ -731,10 +745,6 @@ fn from_codex(entry: &Value) -> Option<Value> {
                 }]),
             )
         }
-        "tool_search_output" => shaped(
-            "user",
-            json!([{"type": "tool_result", "tool_use_id": id, "content": ""}]),
-        ),
         _ => return None,
     })
 }
@@ -750,11 +760,23 @@ fn codex_text(parts: &[Value]) -> Value {
         .collect()
 }
 
-/// Whether a command failed and what it printed, from a result in which Codex
-/// puts a few lines on the run before the output. `None` as the text when it
-/// is not of that form or the command still runs.
+/// Whether a call failed and what a command printed, from a result in which
+/// Codex puts a few lines on the run before the output. `None` as the text
+/// when it is not of that form or the command still runs. Only the wording
+/// tells that a call was denied or could not start.
 fn codex_output(output: &str) -> (bool, Option<&str>) {
-    let Some((head, printed)) = output.split_once("Output:\n") else {
+    let starts = |with: &[&str]| with.iter().any(|with| output.starts_with(with));
+    if starts(&[
+        "exec_command failed: ",
+        "write_stdin failed: ",
+        "apply_patch verification failed: ",
+        "unsupported custom tool call: ",
+        "unsupported call: ",
+    ]) {
+        return (true, None);
+    }
+    let head = starts(&["Chunk ID: ", "Wall time: ", "Exit code: "]);
+    let Some((head, printed)) = output.split_once("Output:\n").filter(|_| head) else {
         return (false, None);
     };
     let code = head.lines().find_map(|line| {
@@ -790,7 +812,11 @@ fn tool_summary(input: &Value) -> String {
     ]
     .iter()
     .find_map(|key| input[*key].as_str().filter(|v| !v.trim().is_empty()));
-    let line = picked.map_or_else(|| input.to_string(), str::to_owned);
+    let line = match picked {
+        Some(picked) => picked.to_owned(),
+        None if input.is_null() => String::new(),
+        None => input.to_string(),
+    };
     clip(
         &line.split_whitespace().collect::<Vec<_>>().join(" "),
         SUMMARY_LIMIT,
@@ -1012,7 +1038,19 @@ mod tests {
                 "output":"Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess"})),
             item(json!({"type":"web_search_call","id":"ws_1","status":"completed",
                 "action":{"type":"search","query":"gtk peek"}})),
-            row("compacted", json!({"message":"Earlier work"})),
+            item(json!({"type":"web_search_call","status":"completed"})),
+            call("c4", r#"{"cmd":"touch /etc/x"}"#),
+            item(json!({"type":"function_call_output","call_id":"c4","output":
+                "exec_command failed: CreateProcess { message: \"Rejected(\\\"No.\\\")\" }"})),
+            item(json!({"type":"function_call","name":"write_stdin","call_id":"c5",
+                "arguments":r#"{"session_id":5,"chars":""}"#})),
+            // Another tool's output that only looks like a command's.
+            item(json!({"type":"function_call_output","call_id":"c5",
+                "output":"log\nExit code: 1\nOutput:\nx"})),
+            item(json!({"type":"local_shell_call","call_id":"c6",
+                "action":{"type":"exec","command":["ls","-l"]}})),
+            row("compacted", json!({"message":"Another language model started to solve this \
+                problem and produced a summary:\nEarlier work"})),
             row("compacted", json!({"message":""})),
         ]
         .concat();
@@ -1027,6 +1065,7 @@ mod tests {
                 )
             })
             .collect();
+        let rejected = "exec_command failed: CreateProcess { message: \"Rejected(\\\"No.\\\")\" }";
         let running = "Chunk ID: 7cf4ce\nWall time: 0.0 seconds\n\
             Process running with session ID 5\nOutput:\nOutput:\nboom";
         assert_eq!(
@@ -1044,12 +1083,22 @@ mod tests {
                 ("tool_result", "Success", false),
                 ("tool_use", "gtk peek", false),
                 ("tool_result", "", false),
+                ("tool_use", "", false),
+                ("tool_result", "", false),
+                ("tool_use", "touch /etc/x", false),
+                ("tool_result", rejected, true),
+                ("tool_use", "session 5", false),
+                ("tool_result", "log\nExit code: 1\nOutput:\nx", false),
+                ("tool_use", "ls -l", false),
                 ("compact", "Earlier work", false),
             ]
         );
         assert_eq!(entries[4]["id"], "c1");
         assert_eq!(entries[5]["tool_use_id"], "c1");
-        assert_eq!(entries[10]["id"], entries[11]["tool_use_id"]);
+        for search in [10, 12] {
+            assert!(entries[search]["id"].is_string());
+            assert_eq!(entries[search]["id"], entries[search + 1]["tool_use_id"]);
+        }
         assert_eq!(entries[0]["ts"], "2026-12-28T10:17:21.303Z");
     }
 
@@ -1069,10 +1118,12 @@ mod tests {
             file.set_modified(at).unwrap();
         };
         // What the local lookup finds, checked against the remote script.
+        let codex_home = std::cell::Cell::new(false);
         let found = |own_dir: bool| {
             let vars = |name: &str| match name {
                 "HOME" => Some(home.clone().into_os_string()),
                 "PI_CODING_AGENT_SESSION_DIR" if own_dir => Some(home.join("own").into()),
+                "CODEX_HOME" if codex_home.get() => Some(home.join("cx").into()),
                 _ => None,
             };
             let local = find("s1", vars);
@@ -1115,7 +1166,7 @@ mod tests {
         let day = home.join(".codex/sessions/2026/12/28");
         let codex = day.join("rollout-2026-12-28T10-17-21-cx-9.jsonl");
         let branch = day.join("rollout-2026-12-28T10-17-21-cx-9_r-2.jsonl");
-        let name = home.join(CODEX_NAMES).join("s1.seen");
+        let name = home.join(".local/state/ryugu/codex-sessions/s1.seen");
         std::fs::remove_dir_all(home.join(".pi")).unwrap();
         write(&codex, "codex\n", 20);
         write(
@@ -1124,6 +1175,11 @@ mod tests {
             0,
         );
         assert_eq!(found(false), None);
+        write(
+            &day.join("rollout-2026-12-28T10-17-21-cx 9.jsonl"),
+            "x\n",
+            0,
+        );
         for unusable in ["", "*", "../cx-9", "cx 9"] {
             write(&name, unusable, 0);
             assert_eq!(found(false), None, "{unusable:?}");
@@ -1132,6 +1188,10 @@ mod tests {
         assert_eq!(found(false), Some(codex));
         write(&branch, "branch\n", 0);
         assert_eq!(found(false), Some(branch));
+        let moved = home.join("cx/sessions/2026/12/29/rollout-2026-12-29T10-17-21-cx-9.jsonl");
+        write(&moved, "moved\n", 30);
+        codex_home.set(true);
+        assert_eq!(found(false), Some(moved));
         std::fs::remove_dir_all(&home).unwrap();
     }
 

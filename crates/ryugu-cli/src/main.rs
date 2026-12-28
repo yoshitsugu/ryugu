@@ -2257,9 +2257,7 @@ fn session_mark_hook(agent: Agent) {
 
 fn session_marker(agent: Agent, session: &str) -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_default();
-    PathBuf::from(home)
-        .join(format!(".local/state/ryugu/{}-sessions", agent.name()))
-        .join(format!("{session}.seen"))
+    PathBuf::from(home).join(agent.session_note(session))
 }
 
 /// The worker's Claude Code settings plus the hooks that tell Ryugu when an

@@ -746,7 +746,7 @@ fn attempt_log_tail(
 /// where the worker runs. `history` adds the Ryugu side of the worker's
 /// history from the store; a view polling for new lines leaves it out.
 /// `available` is false when no transcript can be read, as for simulated,
-/// Codex, Vibe and adopted workers and for a tool that failed to start.
+/// Vibe and adopted workers and for a tool that failed to start.
 /// `output`, unless the caller leaves it out, then holds the end of what the
 /// worker's last run printed; so it does when that run failed, whatever the
 /// transcript has from earlier ones.

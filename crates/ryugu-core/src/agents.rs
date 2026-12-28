@@ -38,6 +38,14 @@ impl Agent {
         }
     }
 
+    /// Where a worker's session is noted once it exists, under `$HOME`. The
+    /// tool's hook writes the tool's own ID there; follow-ups and the work
+    /// log read it.
+    #[must_use]
+    pub fn session_note(self, session: &str) -> String {
+        format!(".local/state/ryugu/{}-sessions/{session}.seen", self.name())
+    }
+
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|agent| agent.name() == name)

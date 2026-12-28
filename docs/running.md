@@ -217,9 +217,9 @@ what the last run printed, as it does after a run that failed.
 Claude Code deletes transcripts after 30 days by default
 (`cleanupPeriodDays`), and transcript formats can change between releases,
 so entries Ryugu does not recognize are skipped. A Codex session that Codex
-has compressed or archived is not read. Codex hands a command that takes long
-back before it ends and then waits for it with `write_stdin`, so the log
-shows the wait as the running step.
+has compressed or archived is not read. Codex gets a first result of a long
+command before the command ends and then waits for the rest with
+`write_stdin` or `wait`, so the log shows the wait as the running step.
 
 ```bash
 ryugu-cli transcript --worker WORKER_ID [--follow] [--json]

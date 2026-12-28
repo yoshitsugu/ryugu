@@ -149,6 +149,15 @@ pub fn misconfigured<S: AsRef<str>>(argv: &[S]) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Sessions from before an update are found again only by this path.
+    #[test]
+    fn a_session_is_noted_where_it_always_was() {
+        assert_eq!(
+            Agent::Codex.session_note("s1"),
+            ".local/state/ryugu/codex-sessions/s1.seen"
+        );
+    }
+
     #[test]
     fn commands_are_recognized_by_shape() {
         let of = |argv: &[&str]| identify(argv).map(|c| (c.agent, c.role, c.interactive));

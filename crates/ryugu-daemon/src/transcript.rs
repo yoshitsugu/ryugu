@@ -163,7 +163,7 @@ fn find(session_id: &str, dir: impl Fn(&str) -> Option<OsString>) -> Option<Path
     let codex_id = home()
         .map(|home| home.join(Agent::Codex.session_note(session_id)))
         .and_then(|name| std::fs::read_to_string(name).ok())
-        .map(|id| id.trim().to_owned())
+        .map(|id| id.trim_end_matches('\n').to_owned())
         .filter(|id| valid_session_id(id));
     let codex = codex_id.iter().flat_map(|id| {
         let root = dir("CODEX_HOME")
@@ -189,7 +189,7 @@ fn find(session_id: &str, dir: impl Fn(&str) -> Option<OsString>) -> Option<Path
             })
         })
     });
-    // The last of equals wins; the remote script keeps the first.
+    // Between tools the last of equals wins; the remote script keeps the first.
     codex
         .chain(pi)
         .chain(claude)
@@ -228,7 +228,8 @@ pub fn read_local(
 /// [`find_local`] and takes the newest file. The marker lets output from
 /// shell startup files come first. Run it with `sh -c`: a login shell such as
 /// zsh fails on a glob that matches nothing. The session ID must pass
-/// [`valid_session_id`]; it is the only value taken from outside.
+/// [`valid_session_id`]; it is the only value put in. Codex's own ID is read
+/// and checked by the script.
 pub fn remote_script(session_id: &str, request: Request, len: u64) -> String {
     let (mode, n) = match request {
         Request::Tail => ("tail", 0),
@@ -670,8 +671,8 @@ fn from_codex(entry: &Value) -> Option<Value> {
             // said them, and names the kind of each part.
             let kinds = &item["internal_chat_message_metadata_passthrough"]["content_item_kinds"];
             let said = |i: usize, text: &str| match kinds[i].as_str() {
-                Some(kind) => kind.starts_with("user."),
-                None => ![
+                Some(kind) if kind != "unknown" => kind.starts_with("user."),
+                _ => ![
                     "<environment_context>",
                     "<user_instructions>",
                     "# AGENTS.md instructions",
@@ -697,27 +698,21 @@ fn from_codex(entry: &Value) -> Option<Value> {
             let input = item["arguments"].as_str().unwrap_or_default();
             let mut input =
                 serde_json::from_str(input).unwrap_or_else(|_| json!({"command": input}));
-            // How a command that takes long is waited for, or typed to.
-            if item["name"] == "write_stdin" {
+            // How a command or a script that takes long is waited for, or
+            // typed to.
+            if let Some(id) = input["session_id"].as_u64() {
                 let typed = input["chars"].as_str().unwrap_or_default();
-                input = json!({"command": format!("session {} {typed}", input["session_id"])});
+                input = json!({"command": format!("session {id} {typed}")});
+            } else if let Some(id) = input["cell_id"].as_str() {
+                input = json!({"command": format!("cell {id}")});
+            } else if input["cmd"].is_string() {
+                input = json!({"command": input["cmd"]});
             }
             call(&item["name"], input)
         }
         "custom_tool_call" => {
             let input = item["input"].as_str().unwrap_or_default();
-            // A patch is known by its files, any other input by its text.
-            let files: Vec<&str> = input
-                .lines()
-                .filter_map(|line| line.strip_prefix("*** ")?.split_once(" File: "))
-                .map(|(_, file)| file)
-                .collect();
-            let input = if files.is_empty() {
-                json!({"command": input})
-            } else {
-                json!({"path": files.join(", ")})
-            };
-            call(&item["name"], input)
+            call(&item["name"], json!({"command": codex_script(input)}))
         }
         "local_shell_call" => {
             let words = item["action"]["command"].as_array()?;
@@ -734,14 +729,17 @@ fn from_codex(entry: &Value) -> Option<Value> {
             search
         }
         "function_call_output" | "custom_tool_call_output" | "tool_search_output" => {
-            let output = &item["output"];
-            let (failed, text) = output.as_str().map_or((false, None), codex_output);
-            let content = text.map_or_else(|| output.clone(), |text| json!(text));
+            // A script's result comes in parts, the lines on the run first.
+            let mut output = result_text(&item["output"]);
+            if item["output"].is_array() {
+                output = output.replacen("Output:\n\n", "Output:\n", 1);
+            }
+            let (failed, text) = codex_output(&output);
             shaped(
                 "user",
                 json!([{
                     "type": "tool_result", "tool_use_id": id,
-                    "is_error": failed, "content": content,
+                    "is_error": failed, "content": text,
                 }]),
             )
         }
@@ -760,11 +758,49 @@ fn codex_text(parts: &[Value]) -> Value {
         .collect()
 }
 
-/// Whether a call failed and what a command printed, from a result in which
-/// Codex puts a few lines on the run before the output. `None` as the text
-/// when it is not of that form or the command still runs. Only the wording
-/// tells that a call was denied or could not start.
-fn codex_output(output: &str) -> (bool, Option<&str>) {
+/// What the input of a freeform tool does: a patch by its files, a script by
+/// the commands it runs, and anything else by its text.
+fn codex_script(input: &str) -> String {
+    // In a script a patch is a string, with its line ends escaped.
+    let lines = input.replace("\\n", "\n");
+    let files: Vec<&str> = lines
+        .lines()
+        .filter_map(|line| line.strip_prefix("*** ")?.split_once(" File: "))
+        .map(|(_, file)| file)
+        .collect();
+    if !files.is_empty() {
+        return files.join(", ");
+    }
+    let commands: Vec<String> = input
+        .match_indices("cmd")
+        .filter_map(|(at, key)| {
+            let value = input[at + key.len()..].trim_start_matches(['"', '\'']);
+            let mut chars = value.trim_start().strip_prefix(':')?.trim_start().chars();
+            let quote = chars.next().filter(|c| "\"'`".contains(*c))?;
+            let mut command = String::new();
+            while let Some(c) = chars.next().filter(|&c| c != quote) {
+                command.push(match c {
+                    '\\' => chars.next().map_or(c, |c| if c == 'n' { ' ' } else { c }),
+                    c => c,
+                });
+            }
+            Some(command)
+        })
+        .collect();
+    if commands.is_empty() {
+        input.to_owned()
+    } else {
+        commands.join(" · ")
+    }
+}
+
+/// Whether a call failed and what it printed, from a result in which Codex
+/// puts a few lines on the run before the output. The result stays whole when
+/// it is not of that form or the command still runs. Only the wording tells
+/// that a call was denied or could not start, and a result does not name its
+/// tool, so one that opens with the same words is read the same way. A command
+/// that fails inside a script which goes on does not count as failed.
+fn codex_output(output: &str) -> (bool, &str) {
     let starts = |with: &[&str]| with.iter().any(|with| output.starts_with(with));
     if starts(&[
         "exec_command failed: ",
@@ -773,19 +809,24 @@ fn codex_output(output: &str) -> (bool, Option<&str>) {
         "unsupported custom tool call: ",
         "unsupported call: ",
     ]) {
-        return (true, None);
+        return (true, output);
     }
-    let head = starts(&["Chunk ID: ", "Wall time: ", "Exit code: "]);
+    let head = starts(&["Chunk ID: ", "Wall time: ", "Exit code: ", "Script "]);
     let Some((head, printed)) = output.split_once("Output:\n").filter(|_| head) else {
-        return (false, None);
+        return (false, output);
     };
+    match head.lines().next() {
+        Some("Script completed") => return (false, printed),
+        Some("Script failed") => return (true, printed),
+        _ => {}
+    }
     let code = head.lines().find_map(|line| {
         line.strip_prefix("Process exited with code ")
             .or_else(|| line.strip_prefix("Exit code: "))
     });
     match code {
-        Some(code) => (code.trim() != "0", Some(printed)),
-        None => (false, None),
+        Some(code) => (code.trim() != "0", printed),
+        None => (false, output),
     }
 }
 
@@ -801,7 +842,6 @@ fn push_text(out: &mut Vec<Value>, offset: u64, ts: Option<&str>, role: &str, te
 fn tool_summary(input: &Value) -> String {
     let picked = [
         "command",
-        "cmd",
         "file_path",
         "pattern",
         "path",
@@ -986,7 +1026,8 @@ mod tests {
         assert_eq!(entries[0]["ts"], "2026-12-28T07:22:12.149Z");
     }
 
-    /// Lines as Codex 0.180.0 writes them, cut to the keys in use.
+    /// Lines as Codex 0.180.0 writes them, cut to the keys in use. Only the
+    /// local shell call, the search without an ID and the log are made up.
     #[test]
     fn a_codex_session_reads_like_a_claude_code_one() {
         let row = |kind: &str, payload: Value| {
@@ -1005,6 +1046,15 @@ mod tests {
             item(
                 json!({"type":"function_call","id":"fc","name":"exec_command",
                 "arguments":args,"call_id":id}),
+            )
+        };
+        let script = |id: &str, input: &str| {
+            item(json!({"type":"custom_tool_call","call_id":id,"name":"exec","input":input}))
+        };
+        let printed = |id: &str, head: &str, text: &str| {
+            item(
+                json!({"type":"custom_tool_call_output","call_id":id,"output":[
+                {"type":"input_text","text":head}, {"type":"input_text","text":text}]}),
             )
         };
         let ran = |id: &str, code: &str| {
@@ -1047,6 +1097,20 @@ mod tests {
             // Another tool's output that only looks like a command's.
             item(json!({"type":"function_call_output","call_id":"c5",
                 "output":"log\nExit code: 1\nOutput:\nx"})),
+            // The newer models run their commands from a script.
+            script("s1", "const r = await tools.exec_command({cmd: \"cat \\\"a b\\\"\", \
+                workdir: \"/w\"});\\ntext(r.output);"),
+            printed("s1", "Script completed\nWall time 0.1 seconds\nOutput:\n", "hello\n"),
+            script("s2", "await Promise.all([tools.exec_command({\"cmd\": 'ls'}), \
+                tools.exec_command({cmd: `pwd`})])"),
+            item(json!({"type":"custom_tool_call_output","call_id":"s2",
+                "output":"Script running with cell ID 2\nWall time 1.0 seconds\nOutput:\n"})),
+            script("s3", "text(await tools.apply_patch(\"*** Begin Patch\\n*** Update File: \
+                c.rs\\n@@\\n+hi\\n*** End Patch\"));"),
+            printed("s3", "Script failed\nWall time 0.0 seconds\nOutput:\n", "Script error:\nno"),
+            script("s4", "text(1)"),
+            item(json!({"type":"function_call","name":"wait","call_id":"s5",
+                "arguments":r#"{"cell_id":"2"}"#})),
             item(json!({"type":"local_shell_call","call_id":"c6",
                 "action":{"type":"exec","command":["ls","-l"]}})),
             row("compacted", json!({"message":"Another language model started to solve this \
@@ -1089,6 +1153,18 @@ mod tests {
                 ("tool_result", rejected, true),
                 ("tool_use", "session 5", false),
                 ("tool_result", "log\nExit code: 1\nOutput:\nx", false),
+                ("tool_use", "cat \"a b\"", false),
+                ("tool_result", "hello", false),
+                ("tool_use", "ls · pwd", false),
+                (
+                    "tool_result",
+                    "Script running with cell ID 2\nWall time 1.0 seconds\nOutput:",
+                    false,
+                ),
+                ("tool_use", "c.rs", false),
+                ("tool_result", "Script error:\nno", true),
+                ("tool_use", "text(1)", false),
+                ("tool_use", "cell 2", false),
                 ("tool_use", "ls -l", false),
                 ("compact", "Earlier work", false),
             ]
@@ -1180,7 +1256,7 @@ mod tests {
             "x\n",
             0,
         );
-        for unusable in ["", "*", "../cx-9", "cx 9"] {
+        for unusable in ["", "*", "cx-9\r\n", "../cx-9", "cx 9"] {
             write(&name, unusable, 0);
             assert_eq!(found(false), None, "{unusable:?}");
         }

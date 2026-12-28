@@ -9,6 +9,7 @@ BIN="$PWD/target/debug"
 STATE="$(mktemp -d /tmp/ryugu-rex-e2e.XXXXXX)"
 export HOME="$STATE/home"
 mkdir -p "$HOME"
+unset CLAUDE_CONFIG_DIR PI_CODING_AGENT_DIR PI_CODING_AGENT_SESSION_DIR
 export RYUGU_STATE_DIR="$STATE" RYUGU_SOCKET="$STATE/ryugu.sock"
 export FAKE_REX_STATE="$STATE/fake-rex" FAKE_REX_LOG="$STATE/fake-rex.log"
 "$BIN/ryugu-daemon" --state-dir "$STATE" --socket "$RYUGU_SOCKET" \
@@ -114,4 +115,16 @@ done
 LOG="$($CLI transcript --worker "$WORKER" --json)"
 grep -q '"output_error":"the run recorded no output: .*cannot start a block' <<<"$LOG" ||
   { echo "the reason of a failed start is missing: $LOG" >&2; exit 1; }
+
+# A folder that cannot be searched is named, without what its name would do
+# to a terminal. Every user, root too, fails to open a link to itself.
+SESSIONS="$HOME/.pi/agent/sessions"
+mkdir -p "$SESSIONS"
+CLOSED="$SESSIONS/$(printf 'a\033[2Jb')"
+ln -s "$CLOSED" "$CLOSED"
+LOG="$($CLI transcript --worker "$WORKER")"
+grep -q 'Could not look for the history in .*2Jb' <<<"$LOG"
+if grep -q "$(printf '\033')" <<<"$LOG"; then
+  echo "a folder's name reached the terminal as it is" >&2; exit 1
+fi
 echo "REX BACKEND E2E OK"

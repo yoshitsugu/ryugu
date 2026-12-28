@@ -604,7 +604,8 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
                     let notices: Vec<String> =
                         notices.into_iter().flatten().map(str::to_owned).collect();
                     for notice in notices.iter().filter(|notice| !said.contains(notice)) {
-                        println!("{notice}");
+                        // It can name a directory, whatever that is called.
+                        println!("{}", terminal_safe(notice));
                     }
                     said = notices;
                     for entry in &entries {
@@ -627,7 +628,7 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
                 v = match op("worker_transcript", &params) {
                     Ok(next) => next,
                     Err(e) => {
-                        eprintln!("transcript read failed: {e}");
+                        eprintln!("transcript read failed: {}", terminal_safe(&e));
                         let mut same = v.clone();
                         same["entries"] = json!([]);
                         same["reset"] = json!(false);

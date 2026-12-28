@@ -489,6 +489,8 @@ pub struct LastRun {
     pub closed: bool,
     /// Why it ended, as in why it could not be spawned.
     pub exit_reason: Option<String>,
+    /// The command of its task, if not the default of the host.
+    pub worker_cmd: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -4704,7 +4706,7 @@ impl Store {
                         EXISTS (SELECT 1 FROM worker_blocks b
                                 WHERE b.attempt_id=a.id AND b.kind='agent'
                                   AND b.state='closed'),
-                        a.exit_reason
+                        a.exit_reason, t.worker_cmd_json
                  FROM attempts a JOIN tasks t ON t.id=a.task_id
                  WHERE t.worker_id=?1 ORDER BY a.started_at DESC, a.rowid DESC LIMIT 1",
                 [worker_id],
@@ -4715,6 +4717,9 @@ impl Store {
                         handle: r.get(2)?,
                         closed: r.get(3)?,
                         exit_reason: r.get(4)?,
+                        worker_cmd: r
+                            .get::<_, Option<String>>(5)?
+                            .and_then(|json| serde_json::from_str(&json).ok()),
                     })
                 },
             )

@@ -212,7 +212,8 @@ Print and interactive workers both have a transcript; the output of a
 command still running is not in it. When a follow-up runs on another tool,
 the work log shows the tool that wrote last. Mistral Vibe, simulated and
 adopted workers have no transcript that Ryugu reads: the work log then shows
-what the last run printed, as it does after a run that failed.
+what the last run printed, as it does after a run that failed. The history of
+earlier runs, if any, stays above it.
 
 Claude Code deletes transcripts after 30 days by default
 (`cleanupPeriodDays`), and transcript formats can change between releases,

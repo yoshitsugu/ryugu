@@ -19,6 +19,7 @@
 use ryugu_core::agents::Agent;
 use serde_json::{Value, json};
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -179,7 +180,10 @@ fn find(
         });
     let codex_id = home()
         .map(|home| home.join(Agent::Codex.session_note(session_id)))
-        .and_then(|name| std::fs::read_to_string(name).ok())
+        .and_then(|name| {
+            let id = std::fs::read_to_string(&name);
+            id.inspect_err(|e| note(&name, e)).ok()
+        })
         .map(|id| id.trim_end_matches('\n').to_owned())
         .filter(|id| valid_session_id(id));
     let codex = codex_id.iter().flat_map(|id| {
@@ -272,6 +276,12 @@ case $x in *[!A-Za-z0-9_-]*) x= ;; esac
 r=${{CODEX_HOME:-$HOME/.codex}}/sessions
 for d in "$a" "$a"/* "$p" "$p"/* ${{x:+"$r" "$r"/* "$r"/*/* "$r"/*/*/*}}; do
   if [ -d "$d" ] && ! {{ [ -r "$d" ] && [ -x "$d" ]; }}; then u=$(printf %s "$d" | tr '\n' ' '); fi
+done
+q=$HOME/{note}
+if [ -e "$q" ] && [ ! -r "$q" ]; then u=$q; fi
+for d in "$a" "$p" "$q" ${{x:+"$r"}}; do
+  while [ -n "$d" ] && [ ! -e "$d" ]; do case $d in */*) d=${{d%/*}} ;; *) d= ;; esac; done
+  if [ -d "$d" ] && [ ! -x "$d" ]; then u=$(printf %s "$d" | tr '\n' ' '); fi
 done
 for c in "$a"/*/{session_id}.jsonl "$p"/*_{session_id}.jsonl "$p"/*/*_{session_id}.jsonl ${{x:+"$r"/*/*/*/rollout-*-"$x".jsonl "$r"/*/*/*/rollout-*-"$x"_*.jsonl}}; do
   if [ -f "$c" ] && {{ [ -z "$f" ] || [ "$c" -nt "$f" ]; }}; then f=$c; fi
@@ -513,6 +523,8 @@ fn fit(
 pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
     let mut out = Vec::new();
     let mut offset = base;
+    // Codex's calls of `apply_patch` itself, not from a script.
+    let mut patches = HashSet::new();
     for line in bytes.split_inclusive(|&b| b == b'\n') {
         let here = offset;
         offset += line.len() as u64;
@@ -525,10 +537,17 @@ pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
             Ok(entry) if entry["type"] == "message" || entry["type"] == "compaction" => {
                 from_pi(&entry)
             }
-            Ok(entry) if entry["payload"].is_object() => match from_codex(&entry) {
-                Some(entry) => entry,
-                None => continue,
-            },
+            Ok(entry) if entry["payload"].is_object() => {
+                let call = &entry["payload"]["call_id"];
+                if entry["payload"]["name"] == "apply_patch" {
+                    patches.extend(call.as_str().map(str::to_owned));
+                }
+                let patch = call.as_str().is_some_and(|id| patches.contains(id));
+                match from_codex(&entry, patch) {
+                    Some(entry) => entry,
+                    None => continue,
+                }
+            }
             Ok(entry) if entry.is_object() => entry,
             _ => {
                 out.push(
@@ -669,7 +688,9 @@ fn from_pi(entry: &Value) -> Value {
 /// also writes most items as an `event_msg`. Those have a command's exit code
 /// as a field, but on a line of their own and not in every mode, so they are
 /// left out.
-fn from_codex(entry: &Value) -> Option<Value> {
+///
+/// `patch` says that the line is on a call of `apply_patch`.
+fn from_codex(entry: &Value, patch: bool) -> Option<Value> {
     let shaped = |role: &str, content: Value| {
         json!({
             "type": role, "timestamp": entry["timestamp"], "message": {"content": content},
@@ -687,6 +708,14 @@ fn from_codex(entry: &Value) -> Option<Value> {
         let mut summary = shaped("user", json!(text));
         summary["isCompactSummary"] = json!(true);
         return Some(summary);
+    }
+    // A turn that ended without an answer says why only here.
+    if entry["type"] == "event_msg"
+        && ["task_complete", "turn_complete", "turn_aborted"].contains(&item["type"].as_str()?)
+    {
+        let error = item["error"]["message"].as_str()?;
+        let text = json!([{"type": "text", "text": format!("Error: {error}")}]);
+        return Some(shaped("assistant", text));
     }
     if entry["type"] != "response_item" {
         return None;
@@ -775,8 +804,20 @@ fn from_codex(entry: &Value) -> Option<Value> {
             search
         }
         "function_call_output" | "custom_tool_call_output" | "tool_search_output" => {
-            let output = codex_result(&item["output"]);
+            let output = match item["tools"].as_array() {
+                Some(tools) => tools
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                None => codex_result(&item["output"]),
+            };
             let (failed, text) = codex_output(&output);
+            // One that was denied has only the words of the denial.
+            let applied = ["Exit code: ", "Success"]
+                .iter()
+                .any(|with| output.starts_with(with));
+            let failed = failed || patch && !applied;
             shaped(
                 "user",
                 json!([{
@@ -853,6 +894,8 @@ fn script_commands(script: &str) -> Option<Vec<String>> {
                 c if c == quote => break,
                 '\\' => command.push(match chars.next()? {
                     'n' | 'r' | 't' => ' ',
+                    // A character by its number.
+                    'u' | 'x' => return None,
                     c => c,
                 }),
                 c => command.push(c),
@@ -899,7 +942,11 @@ fn codex_output(output: &str) -> (bool, &str) {
         "unsupported custom tool call: ",
         "unsupported call: ",
         "aborted by user after ",
-    ]) {
+        "aborted before dispatch",
+        "patch rejected",
+        "execution error: ",
+    ]) || starts(&["Wall time: "]) && output.trim_end().ends_with("\naborted by user")
+    {
         return (true, output);
     }
     let head = starts(&["Chunk ID: ", "Wall time: ", "Exit code: ", "Script "]);
@@ -1204,6 +1251,15 @@ mod tests {
             script("s6", "tools.exec_command({cmd: `rm ${f}`})"),
             item(json!({"type":"custom_tool_call_output","call_id":"s6",
                 "output":"aborted by user after 27.7s"})),
+            script("s7", "tools.exec_command({cmd: 'sleep 90'})"),
+            item(json!({"type":"custom_tool_call_output","call_id":"s7",
+                "output":"Wall time: 27.7 seconds\naborted by user"})),
+            // Denied in the operator's own words.
+            item(json!({"type":"custom_tool_call","call_id":"c7","name":"apply_patch",
+                "input":"*** Begin Patch\n*** Update File: /etc/x\n+x\n*** End Patch"})),
+            item(json!({"type":"custom_tool_call_output","call_id":"c7","output":"Not there."})),
+            item(json!({"type":"tool_search_output","call_id":"c8",
+                "tools":[{"name":"a"},{"name":"b"}]})),
             item(json!({"type":"message","role":"assistant",
                 "content":[{"type":"refusal","refusal":"I will not."}]})),
             item(json!({"type":"function_call","name":"wait","call_id":"s5",
@@ -1213,6 +1269,9 @@ mod tests {
             row("compacted", json!({"message":"Another language model started to solve this \
                 problem and produced a summary:\nEarlier work"})),
             row("compacted", json!({"message":""})),
+            row("event_msg", json!({"type":"task_complete","last_agent_message":"Done."})),
+            row("event_msg", json!({"type":"task_complete",
+                "error":{"message":"usage limit reached"}})),
         ]
         .concat();
         let entries = parse(text.as_bytes(), 0);
@@ -1263,10 +1322,20 @@ mod tests {
                 ("tool_use", "text(1)", false),
                 ("tool_use", "tools.exec_command({cmd: `rm ${f}`})", false),
                 ("tool_result", "aborted by user after 27.7s", true),
+                ("tool_use", "sleep 90", false),
+                (
+                    "tool_result",
+                    "Wall time: 27.7 seconds\naborted by user",
+                    true,
+                ),
+                ("tool_use", "/etc/x", false),
+                ("tool_result", "Not there.", true),
+                ("tool_result", "a\nb", false),
                 ("assistant", "I will not.", false),
                 ("tool_use", "cell 2", false),
                 ("tool_use", "ls -l", false),
                 ("compact", "Earlier work", false),
+                ("assistant", "Error: usage limit reached", false),
             ]
         );
         assert_eq!(entries[4]["id"], "c1");
@@ -1303,6 +1372,7 @@ mod tests {
             r#"run({cmd: "ls " + dir})"#,
             r#"run({cmd: build}); run({cmd: "ls"})"#,
             r#"run({cmd: "ls"#,
+            r#"run({cmd: "echo \u3042"})"#,
             "text(1)",
         ] {
             assert_eq!(codex_script(whole), whole);
@@ -1918,6 +1988,17 @@ mod tests {
             }
         }
         set(0o700);
+        // Nor is what lies below a closed directory taken for not there.
+        let above = home.join(".pi");
+        let set = |mode| std::fs::set_permissions(&above, PermissionsExt::from_mode(mode)).unwrap();
+        set(0o000);
+        if std::fs::read_dir(&above).is_err() {
+            assert_eq!(local("s2"), (None, Some(sessions.clone())));
+            assert_eq!(remote("s2").1.unreadable.as_ref(), Some(&above));
+        }
+        set(0o700);
+        std::fs::remove_dir_all(&above).unwrap();
+        assert!(remote("s2").1.unreadable.is_none());
         std::fs::remove_dir_all(&home).unwrap();
     }
 

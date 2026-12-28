@@ -220,6 +220,9 @@ so entries Ryugu does not recognize are skipped. A Codex session that Codex
 has compressed or archived is not read. Codex gets a first result of a long
 command before the command ends and then waits for the rest with
 `write_stdin` or `wait`, so the log shows the wait as the running step.
+Newer Codex models run commands from a script. The log marks the script as
+failed when it stops with an error or a call in it was denied, but not when a
+command in it only ended with an exit code other than 0.
 
 ```bash
 ryugu-cli transcript --worker WORKER_ID [--follow] [--json]

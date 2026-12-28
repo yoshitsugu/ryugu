@@ -39,8 +39,8 @@ impl Agent {
     }
 
     /// Where a worker's session is noted once it exists, under `$HOME`. The
-    /// tool's hook writes the tool's own ID there; follow-ups and the work
-    /// log read it.
+    /// tool's hook writes the tool's own ID there, and a Claude Code print run
+    /// leaves it empty; follow-ups and the work log read it.
     #[must_use]
     pub fn session_note(self, session: &str) -> String {
         format!(".local/state/ryugu/{}-sessions/{session}.seen", self.name())

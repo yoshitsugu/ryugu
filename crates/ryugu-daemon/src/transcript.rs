@@ -700,13 +700,20 @@ fn from_codex(entry: &Value) -> Option<Value> {
                 serde_json::from_str(input).unwrap_or_else(|_| json!({"command": input}));
             // How a command or a script that takes long is waited for, or
             // typed to.
-            if let Some(id) = input["session_id"].as_u64() {
-                let typed = input["chars"].as_str().unwrap_or_default();
-                input = json!({"command": format!("session {id} {typed}")});
-            } else if let Some(id) = input["cell_id"].as_str() {
-                input = json!({"command": format!("cell {id}")});
-            } else if input["cmd"].is_string() {
-                input = json!({"command": input["cmd"]});
+            let short = match item["name"].as_str() {
+                Some("write_stdin") => Some(format!(
+                    "session {} {}",
+                    input["session_id"],
+                    input["chars"].as_str().unwrap_or_default()
+                )),
+                Some("wait") => input["cell_id"].as_str().map(|cell| {
+                    let end = input["terminate"] == true;
+                    format!("{}cell {cell}", if end { "stop " } else { "" })
+                }),
+                _ => input["cmd"].as_str().map(str::to_owned),
+            };
+            if let Some(short) = short {
+                input = json!({"command": short});
             }
             call(&item["name"], input)
         }
@@ -729,11 +736,7 @@ fn from_codex(entry: &Value) -> Option<Value> {
             search
         }
         "function_call_output" | "custom_tool_call_output" | "tool_search_output" => {
-            // A script's result comes in parts, the lines on the run first.
-            let mut output = result_text(&item["output"]);
-            if item["output"].is_array() {
-                output = output.replacen("Output:\n\n", "Output:\n", 1);
-            }
+            let output = codex_result(&item["output"]);
             let (failed, text) = codex_output(&output);
             shaped(
                 "user",
@@ -758,40 +761,85 @@ fn codex_text(parts: &[Value]) -> Value {
         .collect()
 }
 
-/// What the input of a freeform tool does: a patch by its files, a script by
-/// the commands it runs, and anything else by its text.
+/// What the input of a freeform tool does: the commands a script runs and the
+/// files a patch changes. The input itself when that cannot be told, as for a
+/// script that puts a command together.
 fn codex_script(input: &str) -> String {
-    // In a script a patch is a string, with its line ends escaped.
-    let lines = input.replace("\\n", "\n");
-    let files: Vec<&str> = lines
-        .lines()
-        .filter_map(|line| line.strip_prefix("*** ")?.split_once(" File: "))
-        .map(|(_, file)| file)
-        .collect();
-    if !files.is_empty() {
-        return files.join(", ");
+    let files = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter_map(|line| line.strip_prefix("*** ")?.split_once(" File: "))
+            .map(|(_, file)| file.to_owned())
+            .collect()
+    };
+    let patched = files(input);
+    if !patched.is_empty() {
+        return patched.join(", ");
     }
-    let commands: Vec<String> = input
-        .match_indices("cmd")
-        .filter_map(|(at, key)| {
-            let value = input[at + key.len()..].trim_start_matches(['"', '\'']);
-            let mut chars = value.trim_start().strip_prefix(':')?.trim_start().chars();
-            let quote = chars.next().filter(|c| "\"'`".contains(*c))?;
-            let mut command = String::new();
-            while let Some(c) = chars.next().filter(|&c| c != quote) {
-                command.push(match c {
-                    '\\' => chars.next().map_or(c, |c| if c == 'n' { ' ' } else { c }),
-                    c => c,
-                });
-            }
-            Some(command)
-        })
-        .collect();
-    if commands.is_empty() {
+    // In a script a patch is a string, with its line ends escaped.
+    let patched = files(&input.replace("\\n", "\n"));
+    let Some(mut parts) = script_commands(input) else {
+        return input.to_owned();
+    };
+    if !patched.is_empty() {
+        parts.push(patched.join(", "));
+    }
+    if parts.is_empty() {
         input.to_owned()
     } else {
-        commands.join(" · ")
+        parts.join(" · ")
     }
+}
+
+/// The values of the `cmd` keys in a script. `None` when one of them is not
+/// a plain string.
+fn script_commands(script: &str) -> Option<Vec<String>> {
+    let mut commands = Vec::new();
+    let mut rest = script;
+    while let Some(at) = rest.find("cmd") {
+        let word = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+        let inside = rest[..at].ends_with(word);
+        rest = &rest[at + "cmd".len()..];
+        let key = rest.trim_start_matches(['"', '\'']).trim_start();
+        let Some(value) = key.strip_prefix(':').filter(|_| !inside) else {
+            continue;
+        };
+        let value = value.trim_start();
+        let quote = value.chars().next().filter(|c| "\"'`".contains(*c))?;
+        let mut command = String::new();
+        let mut chars = value[1..].chars();
+        loop {
+            match chars.next()? {
+                c if c == quote => break,
+                '\\' => command.push(match chars.next()? {
+                    'n' | 'r' | 't' => ' ',
+                    c => c,
+                }),
+                c => command.push(c),
+            }
+        }
+        rest = chars.as_str();
+        if !rest.trim_start().starts_with([',', '}']) {
+            return None;
+        }
+        commands.push(command);
+    }
+    Some(commands)
+}
+
+/// A Codex result as one text. A script's comes in parts, the lines on the
+/// run first, and most parts end their own line.
+fn codex_result(output: &Value) -> String {
+    let Some(parts) = output.as_array() else {
+        return result_text(output);
+    };
+    let mut text = String::new();
+    for part in parts {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text += &result_text(&json!([part]));
+    }
+    text
 }
 
 /// Whether a call failed and what it printed, from a result in which Codex
@@ -1026,8 +1074,9 @@ mod tests {
         assert_eq!(entries[0]["ts"], "2026-12-28T07:22:12.149Z");
     }
 
-    /// Lines as Codex 0.180.0 writes them, cut to the keys in use. Only the
-    /// local shell call, the search without an ID and the log are made up.
+    /// Lines in the forms Codex 0.180.0 writes, cut to the keys in use. The
+    /// local shell call, the search without an ID and the log are from its
+    /// source or made up; the rest was seen in its files.
     #[test]
     fn a_codex_session_reads_like_a_claude_code_one() {
         let row = |kind: &str, payload: Value| {
@@ -1099,7 +1148,7 @@ mod tests {
                 "output":"log\nExit code: 1\nOutput:\nx"})),
             // The newer models run their commands from a script.
             script("s1", "const r = await tools.exec_command({cmd: \"cat \\\"a b\\\"\", \
-                workdir: \"/w\"});\\ntext(r.output);"),
+                workdir: \"/w\"});\ntext(r.output);"),
             printed("s1", "Script completed\nWall time 0.1 seconds\nOutput:\n", "hello\n"),
             script("s2", "await Promise.all([tools.exec_command({\"cmd\": 'ls'}), \
                 tools.exec_command({cmd: `pwd`})])"),
@@ -1176,6 +1225,44 @@ mod tests {
             assert_eq!(entries[search]["id"], entries[search + 1]["tool_use_id"]);
         }
         assert_eq!(entries[0]["ts"], "2026-12-28T10:17:21.303Z");
+    }
+
+    #[test]
+    fn a_script_shows_as_what_it_runs() {
+        let patch = r#"tools.apply_patch("*** Begin Patch\n*** Update File: a.rs\n+x")"#;
+        let both = format!(r#"await {patch}; await tools.exec_command({{cmd: "cargo test"}});"#);
+        for (script, shown) in [
+            (patch, "a.rs"),
+            (&both, "cargo test · a.rs"),
+            (
+                r#"run({"cmd": 'a\tb', x: 1}); run({ cmd : `日本 "c"` })"#,
+                "a b · 日本 \"c\"",
+            ),
+            // Found inside a command, it is a part of that.
+            (
+                r#"run({cmd: "echo '{\"cmd\": \"no\"}'"})"#,
+                r#"echo '{"cmd": "no"}'"#,
+            ),
+            (r#"run({subcmd: "status", cmd: "git"})"#, "git"),
+        ] {
+            assert_eq!(codex_script(script), shown);
+        }
+        // Shown whole rather than in part.
+        for whole in [
+            r#"run({cmd: "ls " + dir})"#,
+            r#"run({cmd: build}); run({cmd: "ls"})"#,
+            r#"run({cmd: "ls"#,
+            "text(1)",
+        ] {
+            assert_eq!(codex_script(whole), whole);
+        }
+        // A patch given as it is may itself hold escaped line ends.
+        let own = "*** Begin Patch\n*** Update File: t.rs\n+\"\\n*** Update File: c.rs\\n\"";
+        assert_eq!(codex_script(own), "t.rs");
+        assert_eq!(
+            codex_result(&json!([{"text":"a\n"},{"text":"b"},{"text":"c\n"}])),
+            "a\nb\nc\n"
+        );
     }
 
     #[test]

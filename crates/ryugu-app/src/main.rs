@@ -474,6 +474,11 @@ button.pane-title-button:disabled { color: @ryugu_muted; background-color: trans
 .daily button.inline-action.conversation-toggle:checked {
     background-color: alpha(@ryugu_accent, 0.14); color: @ryugu_accent;
 }
+/* Waits on the operator: amber, as the needs-you bar on a row. */
+.daily box.pending-request {
+    border: 1px solid @ryugu_orange; border-radius: 4px; padding: 8px 12px;
+}
+.daily label.pending-detail { color: @ryugu_muted; }
 ";
 
 const MIN_LINE_HEIGHT: f64 = 1.1;
@@ -929,6 +934,8 @@ fn start_connection(ui: &Rc<Ui>) {
     // The cleared callbacks would have released these.
     ui.state.borrow_mut().seen_inflight.clear();
     ui.state.borrow_mut().read_inflight = None;
+    ui.daily.release_pending();
+    conversation::redraw(ui);
     // The notification watch is kept: reconnecting to the same daemon
     // notifies what changed while it was out of reach.
     *ui.connection.borrow_mut() = None;

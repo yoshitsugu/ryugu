@@ -677,18 +677,18 @@ fn read_log_tail(path: &Path, max_bytes: usize) -> std::io::Result<Option<String
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
     file.take(max_bytes as u64).read_to_end(&mut bytes)?;
-    let log = String::from_utf8_lossy(&bytes);
-    Ok(Some(if start > 0 {
-        whole_characters(&log).to_owned()
-    } else {
-        log.into_owned()
-    }))
+    Ok(Some(tail_text(&bytes, start > 0)))
 }
 
-/// Without what is left of a character that the cut before `text` went
-/// through.
-fn whole_characters(text: &str) -> &str {
-    text.trim_start_matches(char::REPLACEMENT_CHARACTER)
+/// The text of a log's end; if it is `cut`, without what is left of a
+/// character the cut went through.
+fn tail_text(bytes: &[u8], cut: bool) -> String {
+    let rest = bytes
+        .iter()
+        .take(if cut { 3 } else { 0 })
+        .take_while(|&&byte| byte & 0b1100_0000 == 0b1000_0000)
+        .count();
+    String::from_utf8_lossy(&bytes[rest..]).into_owned()
 }
 
 fn attempt_log_tail(
@@ -701,7 +701,7 @@ fn attempt_log_tail(
         .attempt_context(attempt_id)
         .map_err(store_err)?;
     let host_name = context["host"].as_str().unwrap_or("local");
-    let mut missing = false;
+    let missing;
     let (log, note) = if host_name == "local" {
         let path = daemon
             .cfg
@@ -747,14 +747,12 @@ fn attempt_log_tail(
             shell_quote(&path),
             max_bytes
         );
-        let output = run_ssh(host, &script, None).map_err(|e| ("internal", e))?;
-        if output == "__RYUGU_LOG_MISSING__" {
-            missing = true;
+        let output = run_ssh_bytes(host, &script, None).map_err(|e| ("internal", e))?;
+        missing = output == b"__RYUGU_LOG_MISSING__";
+        if missing {
             (String::new(), "No worker log file on the remote host yet.")
-        } else if output.len() >= max_bytes {
-            (whole_characters(&output).to_owned(), "")
         } else {
-            (output, "")
+            (tail_text(&output, output.len() >= max_bytes), "")
         }
     };
     Ok(json!({
@@ -814,6 +812,7 @@ fn worker_transcript(
     } else if let Some(host) = rex_host(daemon, &host_name).filter(|h| h.ssh.is_some()) {
         transcript::load_file(request, file, window, |request, len| {
             let script = transcript::remote_script(&session, request, len);
+            let asked = store::now_secs();
             let out = run_ssh_bytes(host, &format!("sh -c {}", shell_quote(&script)), None)?;
             let read = transcript::parse_remote(&out, request, len)?;
             let info = transcript::remote_info(&out);
@@ -823,6 +822,9 @@ fn worker_transcript(
             // up to the time the read took, never ahead: a step of the run
             // may then look a little late, but not older than the run.
             context["clock_ahead"] = json!(info.now.map_or(0, |now| now - store::now_secs()));
+            // The most it can be: read at the very start, and both clocks cut
+            // to the second.
+            context["clock_ahead_max"] = json!(info.now.map(|now| now - asked + 1));
             Ok(read.map(|read| (read, info.file)))
         })
     } else {
@@ -861,16 +863,15 @@ fn worker_transcript(
     } else {
         None
     };
-    // Of a tool that keeps no transcript Ryugu reads, what there is comes from
-    // an earlier run on another one.
+    // Then what there is comes from an earlier run.
     let unread = available
         && run
             .as_ref()
-            .is_some_and(|run| !keeps_transcript(daemon, &host_name, run));
+            .is_some_and(|run| !transcript::reads(run.tool.as_deref()));
     if unread {
         add_note(
             &mut context,
-            "Ryugu cannot read the history of the last run's tool; the history is from earlier runs.",
+            "The last run left no history that Ryugu can read; the history is from earlier runs.",
         );
     }
     if let Some(run) = run.filter(|run| !available || run.failed || unread) {
@@ -887,15 +888,6 @@ fn worker_transcript(
         add_note(&mut context, &format!("Could not read the history: {e}"));
     }
     Ok(context)
-}
-
-/// Whether the tool of a run is one whose transcript Ryugu reads. A command it
-/// does not know may well start such a tool.
-fn keeps_transcript(daemon: &Daemon, host: &str, run: &store::LastRun) -> bool {
-    let host = rex_host(daemon, host).and_then(|h| h.worker_cmd.as_ref());
-    let argv = run.worker_cmd.as_ref().or(host);
-    agents::identify(argv.unwrap_or(&daemon.cfg.worker_argv))
-        .is_none_or(|command| command.agent != agents::Agent::Vibe)
 }
 
 fn add_note(context: &mut Value, note: &str) {
@@ -4052,8 +4044,13 @@ fn close_finished_interactive_blocks(daemon: &Daemon) {
 /// attempt resumes the same Claude session, so those blocks are closed
 /// first whatever the next worker command is. An interactive attempt is
 /// then recorded; it never falls back to running the request another way.
+/// The tool is recorded on every backend.
 fn prepare_interactive(daemon: &Daemon, claim: &Claim, argv: &[String]) -> Result<(), String> {
     check_interactive_backend(&daemon.cfg.backend_kind, std::iter::once(argv))?;
+    daemon
+        .lock_store()
+        .set_attempt_tool(&claim.attempt_id, transcript::kept_by(argv))
+        .map_err(|e| e.to_string())?;
     if daemon.cfg.backend_kind != "rex" {
         return Ok(());
     }
@@ -4823,6 +4820,13 @@ mod tests {
         // The cut goes through a character.
         std::fs::write(&log, "竜宮\n").unwrap();
         assert_eq!(read_log_tail(&log, 5).unwrap().as_deref(), Some("宮\n"));
+        // A replacement character of the log's own is no such rest.
+        std::fs::write(&log, "a\u{FFFD}b\n").unwrap();
+        assert_eq!(
+            read_log_tail(&log, 5).unwrap().as_deref(),
+            Some("\u{FFFD}b\n")
+        );
+        assert_eq!(tail_text(b"\x80a", false), "\u{FFFD}a");
         // A directory opens but does not read; a path below a file does not
         // open.
         assert!(read_log_tail(&dir, 4).is_err());

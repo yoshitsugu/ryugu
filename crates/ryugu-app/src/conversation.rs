@@ -218,7 +218,12 @@ impl Data {
             return changed;
         }
         self.file = value["file"].clone();
-        self.clock_ahead = self.clock_ahead.max(value["clock_ahead"].as_i64());
+        // What an earlier read said holds until the clock is set back.
+        let most = value["clock_ahead_max"].as_i64();
+        let known = self.clock_ahead;
+        self.clock_ahead = known
+            .filter(|known| most.is_none_or(|most| *known <= most))
+            .max(value["clock_ahead"].as_i64());
         let entries = value["entries"].as_array().cloned().unwrap_or_default();
         let start = value["start"].as_u64().unwrap_or(0);
         let end = value["end"].as_u64().unwrap_or(0);
@@ -1579,8 +1584,10 @@ mod tests {
         assert_eq!((d.output.as_str(), &d.output_error), ("", &None));
         assert_eq!(d.file, "b.jsonl");
         // The quickest read tells the clock of the host best.
-        for (read, best) in [(-9, -9), (-2, -2), (-30, -2)] {
-            moved["clock_ahead"] = json!(read);
+        // Once the clock is set back, not even that read holds.
+        for (least, most, best) in [(-9, 1, -9), (-2, 0, -2), (-30, 1, -2), (-40, -38, -40)] {
+            moved["clock_ahead"] = json!(least);
+            moved["clock_ahead_max"] = json!(most);
             d.absorb(&moved, Read::Tail, None, true, 8);
             assert_eq!(d.clock_ahead, Some(best));
         }

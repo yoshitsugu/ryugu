@@ -1573,6 +1573,9 @@ fn build_ui(app: &adw::Application) {
                 return;
             }
             let id = row.map(|r| r.widget_name().to_string());
+            if already_shown(&ui2, id.as_deref()) {
+                return;
+            }
             if id.is_some() {
                 ui2.daily.show_tools();
                 // A selected inbox item would keep the detail pane, so the
@@ -2372,6 +2375,16 @@ fn clipped_lines(
     lines
 }
 
+/// Whether a worker row was selected again without a click. GTK does this when
+/// the focus comes back to the row, as after its menu closes. Opening the work
+/// log again would then cover the tab that the menu item opened.
+fn already_shown(ui: &Ui, worker_id: Option<&str>) -> bool {
+    let st = ui.state.borrow();
+    worker_id.is_some()
+        && st.selected_request.is_none()
+        && st.selected_worker.as_deref() == worker_id
+}
+
 /// Selects a clicked row. GTK emits row-selected only when the selection
 /// changes, so a click on the row that is already selected emits it here:
 /// the row must still show, for example after an inbox item took the
@@ -2611,7 +2624,10 @@ fn add_worker_row(
         let list = ui.task_list.clone();
         let row2 = row.clone();
         let start_rename = Rc::clone(&start_rename);
+        let ui2 = Rc::clone(ui);
         gesture.connect_pressed(move |_, n_press, x, _| {
+            // A click opens the work log even of the worker shown already.
+            ui2.state.borrow_mut().selected_worker = None;
             press_row(&list, &row2);
             // The ⋮ button occupies the right edge; double-clicking
             // it should open the menu, not rename.

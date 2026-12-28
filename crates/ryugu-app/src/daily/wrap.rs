@@ -2,14 +2,16 @@
 //! line when one no longer fits. A `FlowBox` aligned to the start asks only
 //! for the width of a single child: it then breaks lines that have room, and
 //! draws them over what comes below.
-use gtk4::prelude::*;
-use gtk4::subclass::prelude::*;
-use gtk4::{Allocation, Orientation, SizeRequestMode, Widget, glib};
+use gtk4::prelude::WidgetExt as _;
+use gtk4::{Widget, glib};
 
 const SPACING: i32 = 8;
 
 mod imp {
-    use super::*;
+    use super::{SPACING, children, place, sizes};
+    use gtk4::prelude::WidgetExt as _;
+    use gtk4::subclass::prelude::*;
+    use gtk4::{Allocation, Orientation, SizeRequestMode, Widget, glib};
 
     #[derive(Default)]
     pub struct Wrap;
@@ -75,9 +77,9 @@ fn children(widget: &Widget) -> impl Iterator<Item = Widget> + use<> {
 fn sizes(widget: &Widget, width: i32) -> Vec<(i32, i32)> {
     children(widget)
         .map(|child| {
-            let (min, natural, ..) = child.measure(Orientation::Horizontal, -1);
+            let (min, natural, ..) = child.measure(gtk4::Orientation::Horizontal, -1);
             let w = natural.min(width).max(min);
-            (w, child.measure(Orientation::Vertical, w).1)
+            (w, child.measure(gtk4::Orientation::Vertical, w).1)
         })
         .collect()
 }

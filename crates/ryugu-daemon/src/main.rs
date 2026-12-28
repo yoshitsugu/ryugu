@@ -814,8 +814,9 @@ fn worker_transcript(
         ));
         Ok(None)
     };
-    // The first read can still give what the last run printed. A later one
-    // fails, and the view keeps what it has.
+    // The first read can still tell of the last run: what it printed, or that
+    // it is another than the one a view shows. A later one fails, and the
+    // view keeps what it has.
     let (loaded, failed) = match loaded {
         Ok(loaded) => (loaded, None),
         Err(e) if output && matches!(request, transcript::Request::Tail) => (None, Some(e)),
@@ -853,7 +854,7 @@ fn worker_transcript(
         }
     }
     if let Some(e) = failed {
-        if context["output"].as_str().is_none_or(str::is_empty) {
+        if context["output_run"].is_null() {
             return Err(("internal", e));
         }
         add_note(&mut context, &format!("Could not read the history: {e}"));
@@ -879,7 +880,11 @@ fn run_output(daemon: &Daemon, run: &store::LastRun) -> Result<String, (&'static
     const MAX_BYTES: usize = 16 * 1024;
     match run.handle.as_deref() {
         _ if run.closed => Err(("not_found", "the terminal it ran in has been closed".into())),
-        None => Ok(String::new()),
+        // It could not be spawned, or is not yet.
+        None => match &run.exit_reason {
+            Some(reason) => Err(("not_found", format!("the run recorded no output: {reason}"))),
+            None => Ok(String::new()),
+        },
         Some(handle) if daemon.cfg.backend_kind == "rex" && handle.starts_with("rex:") => daemon
             .backend
             .capture_block(handle)

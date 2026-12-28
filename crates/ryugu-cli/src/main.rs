@@ -2125,7 +2125,13 @@ fn hook_decision(answer: &Value) -> Option<Value> {
 /// What stays the same from read to read while nothing happens: whether the
 /// transcript can be read, the note, and what a run without one printed.
 fn follow_state(v: &Value) -> Value {
-    json!([v["available"], v["note"], v["output"], v["output_error"]])
+    json!([
+        v["available"],
+        v["note"],
+        v["output_run"],
+        v["output"],
+        v["output_error"]
+    ])
 }
 
 /// Whether a followed transcript read in JSON says anything new since
@@ -3072,6 +3078,7 @@ mod tests {
             ("entries", json!([{"kind": "user"}])),
             ("reset", json!(true)),
             ("note", json!("n")),
+            ("output_run", json!("att_2")),
             ("output", json!("cannot exec pi")),
         ] {
             let mut news = quiet.clone();

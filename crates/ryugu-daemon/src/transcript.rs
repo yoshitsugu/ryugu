@@ -14,6 +14,7 @@
 //! Tool output can hold secrets. The transcript is read only for the
 //! operator who opens it and is never put into the snapshot or a manager
 //! prompt.
+use ryugu_core::agents;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::ffi::OsString;
@@ -61,6 +62,22 @@ pub enum Request {
 pub struct Chunk {
     pub start: u64,
     pub bytes: Vec<u8>,
+}
+
+/// What a worker command leaves a transcript as, for [`reads`]: the tool's
+/// name, or that it was told to keep none.
+pub fn kept_by(argv: &[String]) -> &'static str {
+    let none = ["--no-session-persistence", "--no-session", "--ephemeral"];
+    if argv.iter().any(|arg| none.contains(&arg.as_str())) {
+        return "unsaved";
+    }
+    agents::identify(argv).map_or("unknown", |command| command.agent.name())
+}
+
+/// Whether Ryugu reads the transcript of a run, by what [`kept_by`] said when
+/// it started. A command it does not know may well start a tool that has one.
+pub fn reads(kept_by: Option<&str>) -> bool {
+    !matches!(kept_by, Some("codex" | "vibe" | "unsaved"))
 }
 
 /// A session ID safe to put in a file name and a shell word.
@@ -1329,6 +1346,18 @@ mod tests {
         assert!(!valid_session_id("a b"));
         assert!(!valid_session_id("x;rm"));
         assert!(!valid_session_id(""));
+    }
+
+    #[test]
+    fn a_run_that_leaves_no_transcript_is_told_by_its_command() {
+        let read = |argv: &[&str]| {
+            let argv: Vec<String> = argv.iter().map(|&arg| arg.to_owned()).collect();
+            reads(Some(kept_by(&argv)))
+        };
+        assert!(read(&["ryugu-cli", "worker", "--agent", "pi"]));
+        assert!(read(&["my-wrapper"]) && reads(None));
+        assert!(!read(&["ryugu-cli", "worker", "--agent", "vibe"]));
+        assert!(!read(&["claude", "-p", "--no-session-persistence"]));
     }
 
     #[test]

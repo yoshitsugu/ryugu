@@ -69,16 +69,16 @@ $CLI transcript --worker "$WORKER" | grep -q '^worker: remote pi$'
 # after a run of a tool whose history is not read, the log says so and has
 # what that run printed
 tool() {
-  python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("UPDATE tasks SET worker_cmd_json=? WHERE worker_id=?", (sys.argv[3] or None, sys.argv[2])); c.commit()' \
+  python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("UPDATE attempts SET tool=? WHERE task_id IN (SELECT id FROM tasks WHERE worker_id=?)", (sys.argv[3], sys.argv[2])); c.commit()' \
     "$STATE/ryugu.db" "$WORKER" "$1"
 }
 LOG="$($CLI transcript --worker "$WORKER" --json)"
 if grep -q '"output"' <<<"$LOG"; then
   echo "output of a run that has a transcript was returned" >&2; exit 1
 fi
-tool '["vibe-worker"]'
+tool vibe
 LOG="$($CLI transcript --worker "$WORKER" --json)"
-tool ''
+tool unknown
 grep -q 'remote pi' <<<"$LOG"
 grep -q '"output":"fake screen for' <<<"$LOG"
 grep -q 'the history is from earlier runs' <<<"$LOG"
@@ -90,6 +90,7 @@ grep -q 'Could not read the history: .*no route to host' <<<"$LOG"
 # with neither, the run is still named: a view may show another run's output
 mv "$FAKE_REX_STATE/blocks" "$FAKE_REX_STATE/blocks-away"
 LOG="$($CLI transcript --worker "$WORKER" --json)"
+rmdir "$FAKE_REX_STATE/blocks" # which the fake rex makes again
 mv "$FAKE_REX_STATE/blocks-away" "$FAKE_REX_STATE/blocks"
 grep -q '"output_error":".*no such block' <<<"$LOG"
 grep -q '"output_run":"att' <<<"$LOG"

@@ -489,8 +489,9 @@ pub struct LastRun {
     pub closed: bool,
     /// Why it ended, as in why it could not be spawned.
     pub exit_reason: Option<String>,
-    /// The command of its task, if not the default of the host.
-    pub worker_cmd: Option<Vec<String>>,
+    /// As [`Store::set_attempt_tool`] was given it; `None` for runs from
+    /// before that.
+    pub tool: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -927,6 +928,7 @@ impl Store {
             "ALTER TABLE manager_turns ADD COLUMN placement_host TEXT NOT NULL DEFAULT 'local'",
             "ALTER TABLE attempts ADD COLUMN interactive INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE attempts ADD COLUMN session_started_at INTEGER",
+            "ALTER TABLE attempts ADD COLUMN tool TEXT",
         ] {
             let _ = conn.execute(migration, []);
         }
@@ -3440,6 +3442,16 @@ impl Store {
         Ok(())
     }
 
+    /// Records the tool a run starts, since the configuration can change
+    /// later.
+    pub fn set_attempt_tool(&mut self, attempt_id: &str, tool: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE attempts SET tool=?2 WHERE id=?1",
+            params![attempt_id, tool],
+        )?;
+        Ok(())
+    }
+
     /// Only an interactive `claude-worker` installs the hook that calls
     /// this, so it also marks the attempt interactive when the daemon could
     /// not tell from the worker command (a wrapper script, for example).
@@ -4706,7 +4718,7 @@ impl Store {
                         EXISTS (SELECT 1 FROM worker_blocks b
                                 WHERE b.attempt_id=a.id AND b.kind='agent'
                                   AND b.state='closed'),
-                        a.exit_reason, t.worker_cmd_json
+                        a.exit_reason, a.tool
                  FROM attempts a JOIN tasks t ON t.id=a.task_id
                  WHERE t.worker_id=?1 ORDER BY a.started_at DESC, a.rowid DESC LIMIT 1",
                 [worker_id],
@@ -4717,9 +4729,7 @@ impl Store {
                         handle: r.get(2)?,
                         closed: r.get(3)?,
                         exit_reason: r.get(4)?,
-                        worker_cmd: r
-                            .get::<_, Option<String>>(5)?
-                            .and_then(|json| serde_json::from_str(&json).ok()),
+                        tool: r.get(5)?,
                     })
                 },
             )
@@ -6945,7 +6955,9 @@ mod tests {
         s.cancel_task(&t).unwrap();
         s.fail_spawn(&claim.operation_id, &claim.attempt_id, "spawn failed")
             .unwrap();
+        s.set_attempt_tool(&claim.attempt_id, "vibe").unwrap();
         let last = s.last_run(&claim.worker_id).unwrap().unwrap();
+        assert_eq!(last.tool.as_deref(), Some("vibe"));
         assert_eq!(last.exit_reason.as_deref(), Some("spawn failed"));
         assert!(last.handle.is_none() && !last.closed);
         let snap = s.snapshot(&d()).unwrap();

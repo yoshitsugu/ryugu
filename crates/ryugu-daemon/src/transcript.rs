@@ -20,6 +20,7 @@ use ryugu_core::agents::{self, Agent};
 use ryugu_core::transcript::{SUMMARY_LIMIT as COMPACT_LIMIT, whole};
 use serde_json::{Value, json};
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -449,7 +450,8 @@ pub fn load(
             })));
         }
         let entries = parse(lines, start);
-        if entries.is_empty() && matches!(request, Request::Tail) && start > 0 && len < MAX_WINDOW {
+        let of_end = reset || matches!(request, Request::Tail);
+        if entries.is_empty() && of_end && start > 0 && len < MAX_WINDOW {
             // The last steps are further back, as before a very long line.
             len = MAX_WINDOW;
             continue;
@@ -981,7 +983,8 @@ fn script_parts(script: &str) -> Option<Vec<String>> {
         return None;
     }
     let (run, patch) = ("exec_command", "apply_patch");
-    let by_name = |string: &ScriptString| [run, patch].contains(&script.inside(string));
+    let by_name =
+        |string: &ScriptString| [run, patch, "constructor"].contains(&script.inside(string));
     if script.strings.iter().any(by_name) {
         return None;
     }
@@ -990,8 +993,15 @@ fn script_parts(script: &str) -> Option<Vec<String>> {
         parts.push(script.command(script.given(at + run.len())?)?);
     }
     let mut files = Vec::new();
+    let mut known = HashSet::new();
     for at in script.calls(patch) {
-        let mut patched = patched_files(&script.patch(script.given(at + patch.len())?)?);
+        let given = script.given(at + patch.len())?;
+        // All uses of a variable are looked at together, the first time.
+        let (name, _) = script.word(given);
+        if !name.is_empty() && name != "String" && !known.insert(name) {
+            continue;
+        }
+        let mut patched = patched_files(&script.patch(given)?);
         if patched.is_empty() {
             return None;
         }
@@ -1135,7 +1145,14 @@ impl<'a> Script<'a> {
     /// Whether every tool that the code uses is there by its name: `tools` is
     /// nothing but what comes before a dot or what names are taken out of.
     fn names_its_tools(&self) -> bool {
-        let by_other_ways = ["eval", "Function", "constructor", "globalThis", "import"];
+        let by_other_ways = [
+            "eval",
+            "Function",
+            "constructor",
+            "globalThis",
+            "import",
+            "valueOf",
+        ];
         if self.code.contains('\\') || by_other_ways.iter().any(|w| self.words(w).next().is_some())
         {
             return false;
@@ -1179,8 +1196,9 @@ impl<'a> Script<'a> {
             let taken = |rest: &str| {
                 let (names, rest) = rest.split_once('}')?;
                 let from = rest.trim_start().strip_prefix('=')?.trim_start();
+                let from = from.strip_prefix("tools")?;
                 let plain = |c: char| in_word(c) || c == ',' || c.is_whitespace();
-                Some(names.chars().all(plain) && from.starts_with("tools"))
+                Some(names.chars().all(plain) && !from.starts_with(in_word))
             };
             !(self.code[..at].trim_end().ends_with(['{', ','])
                 && self.says(at + name.len(), &[',', '}'])
@@ -1268,7 +1286,10 @@ impl<'a> Script<'a> {
             let (before, after) = (self.code[..at].trim_end(), at + name.len());
             let given = before
                 .strip_suffix('(')
-                .is_some_and(|call| call.trim_end().ends_with("apply_patch"));
+                .and_then(|call| call.trim_end().strip_suffix("apply_patch"))
+                .is_some_and(|call| {
+                    !call.ends_with(in_word) && !call.trim_end().ends_with("function")
+                });
             if given && self.says(after, &[')', ',']) || self.says(after, &['.']) {
                 continue;
             }
@@ -1463,10 +1484,9 @@ fn codex_output(output: &str) -> (bool, &str) {
         return (true, output);
     }
     let head = starts(&["Chunk ID: ", "Wall time: ", "Exit code: ", "Script "]);
-    let split = match output.strip_suffix("\nOutput:") {
-        Some(head) if !head.contains("\nOutput:\n") => Some((head, "")),
-        _ => output.split_once("Output:\n"),
-    };
+    let split = output
+        .split_once("Output:\n")
+        .or_else(|| Some((output.strip_suffix("\nOutput:")?, "")));
     let Some((head, printed)) = split.filter(|_| head) else {
         return (false, output);
     };
@@ -1943,6 +1963,15 @@ mod tests {
                 false,
                 "",
             ),
+            (
+                result(
+                    "a",
+                    function,
+                    json!("Wall time: 3 seconds\nOutput:\nOutput:"),
+                ),
+                false,
+                "Output:",
+            ),
             (result("a", own, json!("Success")), false, "Success"),
             (
                 result(
@@ -2024,11 +2053,15 @@ mod tests {
         let blank = line(&json!({"type":"other","x":"y"})).repeat(100);
         let data = step + &blank;
         let mut lens = Vec::new();
-        let v = load(Request::Tail, 1024, reader(data.as_bytes(), &mut lens))
-            .unwrap()
-            .unwrap();
-        assert_eq!(v["entries"][0]["text"], "a");
-        assert_eq!(lens, [1024, MAX_WINDOW]);
+        // Also when the file is a new one, shorter than what was read.
+        for request in [Request::Tail, Request::After(1 << 20)] {
+            lens.clear();
+            let v = load(request, 1024, reader(data.as_bytes(), &mut lens))
+                .unwrap()
+                .unwrap();
+            assert_eq!(v["entries"][0]["text"], "a");
+            assert_eq!(lens, [1024, MAX_WINDOW]);
+        }
     }
 
     #[test]
@@ -2081,6 +2114,10 @@ mod tests {
                 r#"text(String(1)); tools.exec_command({cmd: String.raw`rg -n "\bfoo\b" src`})"#,
                 r#"rg -n "\bfoo\b" src"#,
             ),
+            (
+                "const p = `*** Begin Patch\n*** Update File: a.rs`;\napply_patch(p); apply_patch(p)",
+                "a.rs",
+            ),
             // Neither a comment nor the text of a patch is a call.
             (
                 "// Don't exec_command(x)\n/* or apply_patch */ exec_command({cmd: 'ls'}); \
@@ -2117,6 +2154,13 @@ mod tests {
             r#"const cmd = "make"; exec_command ({cmd}); exec_command({cmd: "ls"})"#,
             r#"exec_command({cmd}); other({cmd: "ls"})"#,
             r#"const run = tools.exec_command; run({cmd}); exec_command({cmd: "ls"})"#,
+            "const {exec_command} = toolset; exec_command({cmd: 'ls'})",
+            "async function run_apply_patch(p) { return tools.apply_patch(p) }\n\
+             const p = `*** Begin Patch\n*** Update File: a.rs`;\n\
+             await run_apply_patch(other); await tools.apply_patch(p)",
+            "const w = function apply_patch(p) { return tools.apply_patch(p) };\n\
+             const p = `*** Begin Patch\n*** Update File: a.rs`; w(other)",
+            "(async()=>{})['constructor'](code)(); exec_command({cmd: 'ls'})",
             r#"const {exec_command: run} = tools; run({cmd}); exec_command({cmd: "ls"})"#,
             r#"apply_patch("*** Begin Patch\n*** Update File: a.rs"); apply_patch(patch)"#,
             r#"apply_patch(lines.join("\n")); exec_command({cmd: "ls"})"#,

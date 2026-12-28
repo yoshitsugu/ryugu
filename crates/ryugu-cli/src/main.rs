@@ -2144,9 +2144,6 @@ fn json_follow_has_news(v: &Value, printed: &Value) -> bool {
         || follow_state(v) != *printed
 }
 
-/// One transcript entry as plain text for `ryugu-cli transcript`. Control
-/// characters other than newline and tab show as U+FFFD, so transcript
-/// text cannot drive the terminal.
 /// What earlier reads of a followed transcript leave for the next.
 #[derive(Default)]
 struct Followed {
@@ -2179,6 +2176,9 @@ impl Followed {
     }
 }
 
+/// One transcript entry as plain text for `ryugu-cli transcript`. Control
+/// characters other than newline and tab show as U+FFFD, so transcript
+/// text cannot drive the terminal.
 fn transcript_line(entry: &Value) -> String {
     let text = terminal_safe(entry["text"].as_str().unwrap_or_default());
     let text = text.as_str();

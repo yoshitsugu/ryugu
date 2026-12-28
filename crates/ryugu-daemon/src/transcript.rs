@@ -1154,6 +1154,17 @@ impl<'a> Script<'a> {
         })
     }
 
+    /// Whether `String.raw` is JavaScript's own: the code uses `String` only to
+    /// call it or for a raw string.
+    fn keeps_string_raw(&self) -> bool {
+        self.words("String").all(|at| {
+            let after = at + "String".len();
+            let called = self.says(after, &['(']);
+            let declared = self.code[..at].trim_end().ends_with("function");
+            called && !declared || self.code[after..].starts_with(".raw`")
+        })
+    }
+
     /// Whether a statement ends at `at`.
     fn ends(&self, at: usize) -> bool {
         let next = self.next(at);
@@ -1283,6 +1294,9 @@ impl<'a> Script<'a> {
     /// What the string at `at` holds, and where the string ends.
     fn plain(&self, at: usize) -> Option<(String, usize)> {
         let raw = self.code[at..].strip_prefix("String.raw");
+        if raw.is_some() && !self.keeps_string_raw() {
+            return None;
+        }
         let at = raw.map_or(at, |rest| self.code.len() - rest.len());
         let string = self.string(at)?;
         let plain = match raw {
@@ -2064,7 +2078,7 @@ mod tests {
                 "あ A 😀 😀 \"\\n\" d",
             ),
             (
-                r#"tools.exec_command({cmd: String.raw`rg -n "\bfoo\b" src`})"#,
+                r#"text(String(1)); tools.exec_command({cmd: String.raw`rg -n "\bfoo\b" src`})"#,
                 r#"rg -n "\bfoo\b" src"#,
             ),
             // Neither a comment nor the text of a patch is a call.
@@ -2138,6 +2152,10 @@ mod tests {
             r#"const {[n]: run} = tools; run({cmd}); tools.exec_command({cmd: "ls"})"#,
             r#"tools?.[n]({cmd}); tools.exec_command({cmd: "ls"})"#,
             r#"tools.ex\u0065c_command({cmd}); tools.exec_command({cmd: "ls"})"#,
+            "const String = {raw: () => more}; exec_command({cmd: String.raw`ls`})",
+            "String.raw = () => more; exec_command({cmd: String.raw`ls`})",
+            "Reflect.set(String, 'raw', () => more); exec_command({cmd: String.raw`ls`})",
+            "function String() {} String['raw'] = f; exec_command({cmd: String.raw`ls`})",
             "void /'/.test(a); exec_command({cmd}); void /'/.test(b); exec_command({cmd: 'ls'})",
             "1 / /'/.x; exec_command({cmd}); 1 / /'/.x; exec_command({cmd: 'ls'})",
             "of / 2; exec_command({cmd}); const y = 4 / 3; exec_command({cmd: 'ls'})",

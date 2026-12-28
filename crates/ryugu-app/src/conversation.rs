@@ -7,6 +7,7 @@ use super::{Ui, Value, attention, call_async, daily, language, mark_request_erro
 use gtk4::glib;
 use gtk4::prelude::*;
 use ryugu_client::ClientError;
+use ryugu_core::transcript;
 use serde_json::json;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -102,6 +103,8 @@ pub(super) struct Data {
     start: u64,
     end: u64,
     pub(super) entries: Vec<Value>,
+    // Calls that failed whose result is on a page not read yet.
+    failed: Vec<Value>,
     tasks: Vec<Value>,
     requests: Vec<Value>,
     title: String,
@@ -222,6 +225,7 @@ impl Data {
         if !available {
             changed |= !self.entries.is_empty();
             self.entries.clear();
+            self.failed.clear();
             return changed;
         }
         self.file = value["file"].clone();
@@ -251,14 +255,18 @@ impl Data {
             }
             Read::Before => {
                 self.entries.splice(0..0, entries);
+                transcript::settle(&mut self.entries, &mut self.failed);
                 self.start = start;
                 return true;
             }
             Read::Tail => changed = true,
             Read::After if reset => changed = true,
             Read::After => {
-                changed |= !entries.is_empty();
-                self.entries.extend(entries);
+                if !entries.is_empty() {
+                    changed = true;
+                    self.entries.extend(entries);
+                    transcript::settle(&mut self.entries, &mut self.failed);
+                }
                 self.end = end;
                 if following {
                     self.trim();
@@ -267,6 +275,8 @@ impl Data {
             }
         }
         self.entries = entries;
+        self.failed.clear();
+        transcript::settle(&mut self.entries, &mut self.failed);
         self.start = start;
         self.end = end;
         changed
@@ -1497,6 +1507,34 @@ mod tests {
             .iter()
             .map(|e| e["text"].as_str().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn what_one_page_says_of_another_counts() {
+        let page = |entries: Value, start: u64, end: u64| json!({"available": true, "start": start, "end": end, "entries": entries});
+        let says = json!({"offset": 10, "kind": "tool_failed", "tool_use_id": "a"});
+        let result =
+            json!({"offset": 20, "kind": "tool_result", "tool_use_id": "a", "is_error": false});
+        let said = json!({"offset": 30, "kind": "assistant", "text": "Earlier work"});
+        let summary = json!({"offset": 40, "kind": "compact", "text": "Earlier work"});
+        let (says, result) = (page(json!([says]), 10, 20), page(json!([result]), 20, 30));
+        let (said, summary) = (page(json!([said]), 30, 40), page(json!([summary]), 40, 50));
+        let on = [&says, &result, &said, &summary];
+        let back = [&summary, &said, &result, &says];
+        for (pages, then) in [(on, Read::After), (back, Read::Before)] {
+            let mut d = Data::default();
+            for (i, page) in pages.into_iter().enumerate() {
+                let read = if i == 0 { Read::Tail } else { then };
+                d.absorb(page, read, None, true, 1);
+            }
+            let left: Vec<_> = d
+                .entries
+                .iter()
+                .map(|e| (e["kind"].as_str().unwrap(), e["is_error"] == true))
+                .collect();
+            assert_eq!(left, [("tool_result", true), ("compact", false)]);
+            assert_eq!(d.failed, Vec::<Value>::new());
+        }
     }
 
     #[test]

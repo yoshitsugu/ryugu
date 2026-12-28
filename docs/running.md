@@ -213,7 +213,9 @@ command still running is not in it. When a follow-up runs on another tool,
 the work log shows the tool that wrote last. Mistral Vibe, simulated and
 adopted workers have no transcript that Ryugu reads: the work log then shows
 what the last run printed, as it does after a run that failed. The history of
-earlier runs, if any, stays above it.
+earlier runs, if any, stays above it. The same holds, with a notice, when the
+newest transcript is from another tool than the last run, as when that run's
+is gone.
 
 Claude Code deletes transcripts after 30 days by default
 (`cleanupPeriodDays`), and transcript formats can change between releases,
@@ -241,6 +243,10 @@ read on from the same byte offset.
 With `--json`, the worker's history lists its newest 200 tasks and 500
 requests, with summaries cut at 1,000 characters and at most 3 MiB of JSON in
 all; `tasks_omitted` and `requests_omitted` count any older ones left out.
+
+With `--json`, `entries` holds the steps. One with the `kind` `compact` is the
+summary that stands in for earlier conversation; with `--follow`, an
+`assistant` entry printed right before it can hold the same text.
 
 With `--json`, `output` holds what the last run printed in the cases above
 and when the history could not be read, or `output_error` why there is none:

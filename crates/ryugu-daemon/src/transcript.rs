@@ -17,9 +17,9 @@
 //! operator who opens it and is never put into the snapshot or a manager
 //! prompt.
 use ryugu_core::agents::{self, Agent};
+use ryugu_core::transcript::SUMMARY_LIMIT as COMPACT_LIMIT;
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -37,7 +37,6 @@ const SUMMARY_LIMIT: usize = 200;
 const RESULT_HEAD_LINES: usize = 10;
 const RESULT_TAIL_LINES: usize = 30;
 const RESULT_LINE_LIMIT: usize = 400;
-const COMPACT_LIMIT: usize = 400;
 const SKIPPED: &str = "A transcript line is longer than 6 MiB and is not shown.";
 const TOO_LARGE: &str = "A transcript line is too large to show; it was skipped.";
 /// Entries in one response stay under this, below the 8 MiB a client takes.
@@ -80,10 +79,21 @@ pub fn kept_by(argv: &[String]) -> &'static str {
     agents::identify(argv).map_or("unknown", |command| command.agent.name())
 }
 
-/// Whether Ryugu reads the transcript of a run, by what [`kept_by`] said when
-/// it started. A command it does not know may well start a tool that has one.
-pub fn reads(kept_by: Option<&str>) -> bool {
-    !matches!(kept_by, Some("vibe" | "unsaved"))
+/// Whether `file`, the newest transcript of a session, can be of a run, by
+/// what [`kept_by`] said when it started. A command it does not know may well
+/// start a tool that has one.
+pub fn reads(kept_by: Option<&str>, session_id: &str, file: &str) -> bool {
+    let tool = if file.starts_with("rollout-") {
+        "codex"
+    } else if file.strip_suffix(".jsonl") == Some(session_id) {
+        "claude"
+    } else {
+        "pi"
+    };
+    match kept_by {
+        None | Some("unknown") => true,
+        Some(kept_by) => kept_by == tool,
+    }
 }
 
 /// A session ID safe to put in a file name and a shell word.
@@ -229,16 +239,18 @@ fn find(
             })
         })
     });
-    // Between tools the last of equals wins; the remote script keeps the first.
+    // Of files written at the same moment, the last by path, as in the remote
+    // script.
     let newest = codex
         .chain(pi)
         .chain(claude)
         .filter_map(|path| {
             let meta = path.metadata().inspect_err(|e| note(&path, e)).ok()?;
-            meta.is_file().then(|| (meta.modified().ok(), path))
+            meta.is_file()
+                .then(|| (meta.modified().ok(), path.into_os_string()))
         })
-        .max_by_key(|(modified, _)| *modified)
-        .map(|(_, path)| path);
+        .max()
+        .map(|(_, path)| PathBuf::from(path));
     (newest, unreadable.into_inner())
 }
 
@@ -288,7 +300,8 @@ pub fn remote_script(session_id: &str, request: Request, len: u64) -> String {
     let n = n.min(u64::MAX >> 1);
     let note = Agent::Codex.session_note(session_id);
     format!(
-        r#"f=; u=; p=${{PI_CODING_AGENT_SESSION_DIR:-${{PI_CODING_AGENT_DIR:-$HOME/.pi/agent}}/sessions}}
+        r#"LC_ALL=C
+f=; u=; p=${{PI_CODING_AGENT_SESSION_DIR:-${{PI_CODING_AGENT_DIR:-$HOME/.pi/agent}}/sessions}}
 a=${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/projects
 x=$(cat "$HOME/{note}" 2>/dev/null)
 case $x in *[!A-Za-z0-9_-]*) x= ;; esac
@@ -303,7 +316,7 @@ for d in "$a" "$p" "$q" ${{x:+"$r"}}; do
   if [ -d "$d" ] && [ ! -x "$d" ]; then u=$(printf %s "$d" | tr '\n' ' '); fi
 done
 for c in "$a"/*/{session_id}.jsonl "$p"/*_{session_id}.jsonl "$p"/*/*_{session_id}.jsonl ${{x:+"$r"/*/*/*/rollout-*-"$x".jsonl "$r"/*/*/*/rollout-*-"$x"_*.jsonl}}; do
-  if [ -f "$c" ] && {{ [ -z "$f" ] || [ "$c" -nt "$f" ]; }}; then f=$c; fi
+  if [ -f "$c" ] && {{ [ -z "$f" ] || [ "$c" -nt "$f" ] || {{ ! [ "$f" -nt "$c" ] && [ "$c" \> "$f" ]; }}; }}; then f=$c; fi
 done
 if [ -z "$f" ]; then printf 'RYUGU-TRANSCRIPT MISSING 0 0 - %s %s\n' "$(date +%s)" "$u"; exit 0; fi
 size=$(wc -c < "$f" | tr -d ' '); mode={mode}; n={n}; len={len}; reset=0
@@ -542,8 +555,6 @@ fn fit(
 pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
     let mut out = Vec::new();
     let mut offset = base;
-    // Codex's calls whose result is yet to come and that did not do their work.
-    let mut failed = HashSet::new();
     for line in bytes.split_inclusive(|&b| b == b'\n') {
         let here = offset;
         offset += line.len() as u64;
@@ -557,11 +568,13 @@ pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
                 from_pi(&entry)
             }
             Ok(entry) if entry["payload"].is_object() => {
-                failed.extend(codex_failed(&entry).map(str::to_owned));
-                let call = entry["payload"]["call_id"].as_str();
-                let failed = entry["type"] == "response_item"
-                    && call.is_some_and(|call| failed.remove(call));
-                match from_codex(&entry, failed) {
+                if let Some(call) = codex_failed(&entry) {
+                    out.push(json!({
+                        "offset": here, "kind": "tool_failed", "tool_use_id": call,
+                    }));
+                    continue;
+                }
+                match from_codex(&entry) {
                     Some(entry) => entry,
                     None => continue,
                 }
@@ -591,11 +604,6 @@ pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
             let text = content
                 .as_str()
                 .map_or_else(|| result_text(content), str::to_owned);
-            // Codex has the model write it as an answer first.
-            let said = |last: &mut Value| {
-                last["kind"] == "assistant" && last["text"] == clip(text.trim(), TEXT_LIMIT)
-            };
-            out.pop_if(said);
             out.push(json!({
                 "offset": here, "ts": ts, "kind": "compact",
                 "text": clip(text.trim(), COMPACT_LIMIT),
@@ -709,12 +717,9 @@ fn from_pi(entry: &Value) -> Value {
 /// A Codex entry in the shape Claude Code writes. `None` for what is not a
 /// part of the conversation, such as what subagents tell each other. Codex
 /// also writes most items as an `event_msg`. Those have a command's exit code
-/// as a field, but on a line of their own and not in every mode, so they are
-/// left out.
-///
-/// `failed` is whether the line is the result of a call that [`codex_failed`]
-/// named.
-fn from_codex(entry: &Value, failed: bool) -> Option<Value> {
+/// as a field, but on a line of their own and not in every mode, so only what
+/// [`codex_failed`] finds in them is used.
+fn from_codex(entry: &Value) -> Option<Value> {
     let shaped = |role: &str, content: Value| {
         json!({
             "type": role, "timestamp": entry["timestamp"], "message": {"content": content},
@@ -849,12 +854,12 @@ fn from_codex(entry: &Value, failed: bool) -> Option<Value> {
                     .join("\n"),
                 None => codex_result(&item["output"]),
             };
-            let (wrong, text) = codex_output(&output);
+            let (failed, text) = codex_output(&output);
             // A denied patch has only the words of the denial.
             let known = ["Exit code: ", "Success", "Script ", "{"];
             let denied = item["type"] == "custom_tool_call_output"
                 && !known.iter().any(|with| output.starts_with(with));
-            let failed = failed || wrong || denied;
+            let failed = failed || denied;
             shaped(
                 "user",
                 json!([{
@@ -894,75 +899,295 @@ fn codex_text(parts: &[Value]) -> Value {
 }
 
 /// What the input of a freeform tool does: the commands a script runs and the
-/// files a patch changes. The input itself when that cannot be told, as for a
-/// script that puts a command together.
+/// files a patch changes. The input itself when that cannot be told in full,
+/// as for a script that puts a command together.
 fn codex_script(input: &str) -> String {
-    let files = |text: &str| -> Vec<String> {
-        text.lines()
-            .filter_map(|line| line.strip_prefix("*** ")?.split_once(" File: "))
-            .map(|(_, file)| file.to_owned())
-            .collect()
-    };
     if input.trim_start().starts_with("*** Begin Patch") {
-        return files(input).join(", ");
+        return patched_files(input).join(", ");
     }
-    // In a script a patch is a string, often with its line ends escaped.
-    let patched = files(&input.replace("\\n", "\n"));
-    let Some(mut parts) = script_commands(input) else {
-        return input.to_owned();
-    };
-    let untold = input.matches("exec_command(").count() > parts.len()
-        || input.contains("apply_patch(") && patched.is_empty();
-    if untold {
-        return input.to_owned();
+    script_parts(input).map_or_else(|| input.to_owned(), |parts| parts.join(" · "))
+}
+
+fn patched_files(patch: &str) -> Vec<String> {
+    patch
+        .lines()
+        .filter_map(|line| line.strip_prefix("*** ")?.split_once(" File: "))
+        .map(|(_, file)| file.to_owned())
+        .collect()
+}
+
+/// `None` unless every command and every patch of the script is written out.
+fn script_parts(script: &str) -> Option<Vec<String>> {
+    let script = Script::read(script)?;
+    let (run, patch) = ("exec_command", "apply_patch");
+    let by_name = |string: &ScriptString| [run, patch].contains(&script.inside(string));
+    if script.strings.iter().any(by_name) {
+        return None;
     }
-    if !patched.is_empty() {
-        parts.push(patched.join(", "));
+    let mut parts = Vec::new();
+    for at in script.words(run) {
+        parts.push(script.command(script.given(at + run.len())?)?);
     }
-    if parts.is_empty() {
-        input.to_owned()
-    } else {
-        parts.join(" · ")
+    let mut files = Vec::new();
+    for at in script.words(patch) {
+        // In a script a patch is a string, often with its line ends escaped.
+        let patch = script.patch(script.given(at + patch.len())?)?;
+        files.append(&mut patched_files(&patch.replace("\\n", "\n")));
+    }
+    if !files.is_empty() {
+        parts.push(files.join(", "));
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// A string of a script, with its quotes.
+struct ScriptString {
+    start: usize,
+    end: usize,
+    /// Whether a `${}` in it is filled in when the script runs.
+    filled_in: bool,
+}
+
+/// A JavaScript text, read as far as telling its strings and comments from
+/// its code takes.
+struct Script<'a> {
+    text: &'a str,
+    /// `text` with what is inside of strings and comments left blank.
+    code: String,
+    strings: Vec<ScriptString>,
+}
+
+impl<'a> Script<'a> {
+    /// `None` when a string or a comment does not end.
+    fn read(text: &'a str) -> Option<Self> {
+        let bytes = text.as_bytes();
+        let mut code = bytes.to_vec();
+        let mut strings = Vec::new();
+        // The templates that the code read now is a `${}` of: where each
+        // starts, and how many braces are open in it.
+        let mut within: Vec<(usize, usize)> = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            let rest = &text.as_bytes()[at..];
+            let mut template = None;
+            match bytes[at] {
+                b'/' if rest.starts_with(b"//") => {
+                    let len = rest.iter().position(|&b| b == b'\n');
+                    let end = at + len.unwrap_or(rest.len());
+                    code[at..end].fill(b' ');
+                    at = end;
+                    continue;
+                }
+                b'/' if rest.starts_with(b"/*") => {
+                    let len = rest[2..].windows(2).position(|two| two == b"*/")?;
+                    code[at..at + len + 4].fill(b' ');
+                    at += len + 4;
+                    continue;
+                }
+                quote @ (b'"' | b'\'') => {
+                    let mut end = at + 1;
+                    while *bytes.get(end)? != quote {
+                        end += if bytes[end] == b'\\' { 2 } else { 1 };
+                    }
+                    code[at + 1..end].fill(b' ');
+                    strings.push(ScriptString {
+                        start: at,
+                        end: end + 1,
+                        filled_in: false,
+                    });
+                    at = end;
+                }
+                b'`' => template = Some((at, false)),
+                b'{' => {
+                    if let Some((_, open)) = within.last_mut() {
+                        *open += 1;
+                    }
+                }
+                b'}' => match within.last_mut() {
+                    Some((start, 0)) => {
+                        template = Some((*start, true));
+                        within.pop();
+                    }
+                    Some((_, open)) => *open -= 1,
+                    None => {}
+                },
+                _ => {}
+            }
+            at += 1;
+            if let Some((start, filled_in)) = template {
+                let from = at;
+                while *bytes.get(at)? != b'`' && !bytes[at..].starts_with(b"${") {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+                code[from..at].fill(b' ');
+                if bytes[at] == b'`' {
+                    at += 1;
+                    strings.push(ScriptString {
+                        start,
+                        end: at,
+                        filled_in,
+                    });
+                } else {
+                    at += 2;
+                    within.push((start, 0));
+                }
+            }
+        }
+        let code = String::from_utf8(code).ok()?;
+        within.is_empty().then_some(Self {
+            text,
+            code,
+            strings,
+        })
+    }
+
+    /// Where the code says `name`, as a word of its own.
+    fn words(&self, name: &str) -> impl Iterator<Item = usize> {
+        self.code.match_indices(name).filter_map(move |(at, _)| {
+            let (before, after) = (&self.code[..at], &self.code[at + name.len()..]);
+            (!before.ends_with(in_word) && !after.starts_with(in_word)).then_some(at)
+        })
+    }
+
+    /// Past the blanks from `at`.
+    fn next(&self, at: usize) -> usize {
+        self.code.len() - self.code[at..].trim_start().len()
+    }
+
+    fn says(&self, at: usize, any: &[char]) -> bool {
+        self.code[self.next(at)..].starts_with(any)
+    }
+
+    /// Where what is given to the call of the function that ends at `at`
+    /// starts. `None` when it is not called there.
+    fn given(&self, at: usize) -> Option<usize> {
+        self.says(at, &['(']).then(|| self.next(self.next(at) + 1))
+    }
+
+    fn inside(&self, string: &ScriptString) -> &'a str {
+        &self.text[string.start + 1..string.end - 1]
+    }
+
+    /// The string at `at`, when it stands there as it is.
+    fn string(&self, at: usize) -> Option<&ScriptString> {
+        let string = self.strings.iter().find(|string| string.start == at)?;
+        (!string.filled_in).then_some(string)
+    }
+
+    /// The `cmd` of the object at `at`.
+    fn command(&self, at: usize) -> Option<String> {
+        let mut cmd = None;
+        let mut open = 0_usize;
+        let mut end = None;
+        for (i, c) in self.code[at..].char_indices() {
+            let i = at + i;
+            match c {
+                '{' | '[' | '(' => open += 1,
+                '}' | ']' | ')' => open = open.checked_sub(1)?,
+                ',' => {}
+                _ if open == 0 => return None,
+                _ => continue,
+            }
+            if open == 0 {
+                end = Some(i + 1);
+                break;
+            }
+            if open > 1 || !matches!(c, '{' | ',') {
+                continue;
+            }
+            let key = self.next(i + 1);
+            let (name, past) = match self.string(key) {
+                Some(string) => (self.inside(string), string.end),
+                None => self.word(key),
+            };
+            if self.code[key..].starts_with(['.', '[']) {
+                // More keys, or one with another name.
+                return None;
+            }
+            if name == "cmd" {
+                let value = self.says(past, &[':']).then(|| self.next(past) + 1)?;
+                let value = self.string(self.next(value))?;
+                self.says(value.end, &[',', '}']).then_some(())?;
+                cmd = Some(unescaped(self.inside(value))?);
+            }
+        }
+        cmd.filter(|_| end.is_some_and(|end| self.says(end, &[',', ')'])))
+    }
+
+    /// The patch given at `at`: a string, or a constant that is one and is
+    /// not used in any other way.
+    fn patch(&self, at: usize) -> Option<&'a str> {
+        if let Some((patch, end)) = self.patch_string(at) {
+            return self.says(end, &[')']).then_some(patch);
+        }
+        let (name, end) = self.word(at);
+        if name.is_empty() || !self.says(end, &[')']) {
+            return None;
+        }
+        let mut patch = None;
+        for at in self.words(name) {
+            let (before, after) = (self.code[..at].trim_end(), at + name.len());
+            let given = before
+                .strip_suffix('(')
+                .is_some_and(|call| call.trim_end().ends_with("apply_patch"));
+            if given && self.says(after, &[')']) {
+                continue;
+            }
+            if patch.is_some() || !before.ends_with("const") || !self.says(after, &['=']) {
+                return None;
+            }
+            let (value, end) = self.patch_string(self.next(self.next(after) + 1))?;
+            let next = self.next(end);
+            let ends =
+                self.code[end..next].contains('\n') && self.code[next..].starts_with(in_word);
+            if !ends && !self.says(end, &[';']) {
+                return None;
+            }
+            patch = Some(value);
+        }
+        patch
+    }
+
+    /// The patch that the string at `at` holds, and where the string ends.
+    fn patch_string(&self, at: usize) -> Option<(&'a str, usize)> {
+        let raw = self.code[at..].strip_prefix("String.raw");
+        let at = raw.map_or(at, |rest| self.code.len() - rest.len());
+        let string = self.string(at)?;
+        let patch = self.inside(string).trim_start();
+        let patch = patch.strip_prefix("\\n").unwrap_or(patch);
+        patch
+            .starts_with("*** Begin Patch")
+            .then_some((patch, string.end))
+    }
+
+    /// The word at `at`, empty when there is none, and where it ends.
+    fn word(&self, at: usize) -> (&str, usize) {
+        let rest = &self.code[at..];
+        let len = rest.find(|c| !in_word(c)).unwrap_or(rest.len());
+        (&rest[..len], at + len)
     }
 }
 
-/// The values of the `cmd` keys in a script. `None` when one of them is not
-/// a plain string.
-fn script_commands(script: &str) -> Option<Vec<String>> {
-    let mut commands = Vec::new();
-    let mut rest = script;
-    while let Some(at) = rest.find("cmd") {
-        let word = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
-        let inside = rest[..at].ends_with(word);
-        rest = &rest[at + "cmd".len()..];
-        let key = rest.trim_start_matches(['"', '\'']).trim_start();
-        let Some(value) = key.strip_prefix(':').filter(|_| !inside) else {
-            continue;
-        };
-        let value = value.trim_start();
-        let quote = value.chars().next().filter(|c| "\"'`".contains(*c))?;
-        let mut command = String::new();
-        let mut chars = value[1..].chars();
-        loop {
-            match chars.next()? {
-                c if c == quote => break,
-                '\\' => command.push(match chars.next()? {
-                    'n' | 'r' | 't' => ' ',
-                    // A character by its number.
-                    'u' | 'x' => return None,
-                    c => c,
-                }),
-                c => command.push(c),
-            }
-        }
-        rest = chars.as_str();
-        let put_together = quote == '`' && command.contains("${");
-        if put_together || !rest.trim_start().starts_with([',', '}']) {
-            return None;
-        }
-        commands.push(command);
+fn in_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// A string of a script as it reads, on one line. `None` when it has a
+/// character by its number.
+fn unescaped(text: &str) -> Option<String> {
+    let mut plain = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        plain.push(match c {
+            '\\' => match chars.next()? {
+                'n' | 'r' | 't' => ' ',
+                'u' | 'x' => return None,
+                c => c,
+            },
+            c => c,
+        });
     }
-    Some(commands)
+    Some(plain)
 }
 
 /// A Codex result as one text. A script's comes in parts, the lines on the
@@ -1113,6 +1338,7 @@ pub fn clip(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ryugu_core::transcript::settle;
 
     fn line(v: &Value) -> String {
         format!("{v}\n")
@@ -1334,7 +1560,8 @@ mod tests {
                 "error":{"message":"usage limit reached"}})),
         ]
         .concat();
-        let entries = parse(text.as_bytes(), 0);
+        let mut entries = parse(text.as_bytes(), 0);
+        settle(&mut entries, &mut Vec::new());
         let shown: Vec<(&str, &str, bool)> = entries
             .iter()
             .map(|e| {
@@ -1446,11 +1673,6 @@ mod tests {
                 ended("a", "McpToolCall", "completed") + &result("a", function, mcp("fine")),
                 false,
             ),
-            // It says so of that call alone.
-            (
-                ended("b", "McpToolCall", "failed") + &result("a", function, mcp("fine")),
-                false,
-            ),
             (
                 result(
                     "a",
@@ -1461,10 +1683,25 @@ mod tests {
             ),
             (result("a", function, mcp("x\naborted by user")), false),
         ] {
-            let entries = parse(text.as_bytes(), 0);
+            let mut entries = parse(text.as_bytes(), 0);
+            settle(&mut entries, &mut Vec::new());
             assert_eq!(entries.len(), 1, "{text}");
             assert_eq!(entries[0]["is_error"], failed, "{text}");
         }
+        // It says so of that call alone, whose result a later read finds.
+        let says = ended("b", "McpToolCall", "failed");
+        let first = says.clone() + &result("a", function, mcp("fine"));
+        let mut entries = parse(first.as_bytes(), 0);
+        let next = result("b", function, mcp("it broke"));
+        entries.extend(parse(next.as_bytes(), first.len() as u64));
+        // Also when the budget ends the read there.
+        let read_on = Request::After(0);
+        let end = (first.len() + next.len()) as u64;
+        let (_, _, fits, _) = fit(entries.clone(), 0, end, read_on, 250);
+        assert_eq!(fits, entries[..2]);
+        settle(&mut entries, &mut Vec::new());
+        let errors: Vec<bool> = entries.iter().map(|e| e["is_error"] == true).collect();
+        assert_eq!(errors, [false, true]);
     }
 
     #[test]
@@ -1475,32 +1712,69 @@ mod tests {
             (patch, "a.rs"),
             (&both, "cargo test · a.rs"),
             (
-                r#"run({"cmd": 'a\tb', x: 1}); run({ cmd : `日本 "c"` })"#,
+                r#"exec_command({"cmd": 'a\tb', x: 1}); exec_command({ cmd : `日本 "c"` })"#,
                 "a b · 日本 \"c\"",
             ),
             // Found inside a command, it is a part of that.
             (
-                r#"run({cmd: "echo '{\"cmd\": \"no\"}'"})"#,
+                r#"exec_command({cmd: "echo '{\"cmd\": \"no\"}'"})"#,
                 r#"echo '{"cmd": "no"}'"#,
             ),
-            (r#"run({subcmd: "status", cmd: "git"})"#, "git"),
+            (r#"exec_command({subcmd: "status", cmd: "git"})"#, "git"),
+            (
+                r#"exec_command({env: {A: "}", cmd: "no"}, cmd: "grep exec_command a.rs"})"#,
+                "grep exec_command a.rs",
+            ),
             // A patch over several lines does not hide the command.
             (
                 "const p = `*** Begin Patch\n*** Update File: a.rs\n+x\n*** End Patch`;\n\
                  await tools.apply_patch(p); await tools.exec_command({cmd: \"make\"})",
                 "make · a.rs",
             ),
+            (
+                "await tools.apply_patch(String.raw`*** Begin Patch\n*** Add File: b.rs\n+x\n`)",
+                "b.rs",
+            ),
+            // Neither a comment nor the text of a patch is a call.
+            (
+                "// Don't exec_command(x)\n/* or apply_patch */ exec_command({cmd: 'ls'}); \
+                 const p = '*** Begin Patch\\n*** Update File: a.rs\\n+exec_command(x)'\n\
+                 apply_patch(p)",
+                "ls · a.rs",
+            ),
+            (
+                "const r = await exec_command({cmd: 'ls'}); text(`${r.map(x => `{${x}}`)} exec_command`)",
+                "ls",
+            ),
         ] {
             assert_eq!(codex_script(script), shown);
         }
         // Shown whole rather than in part.
         for whole in [
-            r#"run({cmd: "ls " + dir})"#,
-            r#"run({cmd: build}); run({cmd: "ls"})"#,
-            r#"run({cmd: "ls"#,
-            r#"const cmd = "make"; exec_command({cmd}); exec_command({cmd: "ls"})"#,
+            r#"exec_command({cmd: "ls " + dir})"#,
+            r#"exec_command({cmd: build}); exec_command({cmd: "ls"})"#,
+            r#"exec_command({cmd: "ls"#,
+            r#"const cmd = "make"; exec_command ({cmd}); exec_command({cmd: "ls"})"#,
+            r#"exec_command({cmd}); other({cmd: "ls"})"#,
+            r#"const run = tools.exec_command; run({cmd}); exec_command({cmd: "ls"})"#,
+            r#"const {exec_command: run} = tools; run({cmd}); exec_command({cmd: "ls"})"#,
+            r#"apply_patch("*** Begin Patch\n*** Update File: a.rs"); apply_patch(patch)"#,
             r#"apply_patch(lines.join("\n")); exec_command({cmd: "ls"})"#,
-            r#"run({cmd: "echo \u3042"})"#,
+            r#"tools["exec_command"]({cmd}); exec_command({cmd: "ls"})"#,
+            r#"const run = exec_command; run({cmd}); exec_command({cmd: "ls"})"#,
+            r#"exec_command({env: {cmd: "no"}, cmd})"#,
+            r#"exec_command({cmd: "no", ...more})"#,
+            r#"exec_command({cmd: "no", ["cmd"]: more})"#,
+            "exec_command({cmd: `ls ${dir}`})",
+            "exec_command({cmd: `ls",
+            "`${exec_command({cmd: 'ls'})",
+            r#"apply_patch("*** Begin Patch\n*** Update File: " + f)"#,
+            r#"const oldp = "*** Begin Patch\n*** Update File: a.rs"; apply_patch(p)"#,
+            r#"const p = "*** Begin Patch\n*** Update File: a.rs"; apply_patch(p.replace("a", f))"#,
+            r#"const p = "*** Begin Patch\n*** Update File: a.rs" + rest; apply_patch(p)"#,
+            r#"let p = "*** Begin Patch\n*** Update File: a.rs"; p = more; apply_patch(p)"#,
+            "apply_patch(`*** Begin Patch\n*** Update File: ${f}\n`)",
+            r#"exec_command({cmd: "echo \u3042"})"#,
             "text(1)",
         ] {
             assert_eq!(codex_script(whole), whole);
@@ -1603,7 +1877,17 @@ mod tests {
         let moved = home.join("cx/sessions/2026/12/29/rollout-2026-12-29T10-17-21-cx-9.jsonl");
         write(&moved, "moved\n", 30);
         codex_home.set(true);
-        assert_eq!(found(false), Some(moved));
+        assert_eq!(found(false), Some(moved.clone()));
+        // Written at the same moment, whatever order the directory lists.
+        let at = std::fs::metadata(&moved).unwrap().modified().unwrap();
+        for id in ["cx-9_r-4", "cx-9_r-3"] {
+            let path = moved.with_file_name(format!("rollout-2026-12-29T10-17-21-{id}.jsonl"));
+            write(&path, &format!("{id}\n"), 30);
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(at).unwrap();
+        }
+        let last = "rollout-2026-12-29T10-17-21-cx-9_r-4.jsonl";
+        assert_eq!(found(false), Some(moved.with_file_name(last)));
         std::fs::remove_dir_all(&home).unwrap();
     }
 
@@ -2064,15 +2348,25 @@ mod tests {
     fn a_run_that_leaves_no_transcript_is_told_by_its_command() {
         let read = |argv: &[&str]| {
             let argv: Vec<String> = argv.iter().map(|&arg| arg.to_owned()).collect();
-            reads(Some(kept_by(&argv)))
+            reads(Some(kept_by(&argv)), "id", "id.jsonl")
         };
-        assert!(read(&["ryugu-cli", "worker", "--agent", "pi"]));
-        assert!(read(&["my-wrapper"]) && reads(None));
+        assert!(read(&["ryugu-cli", "worker", "--agent", "claude"]));
+        assert!(read(&["my-wrapper"]) && reads(None, "id", "id.jsonl"));
         assert!(!read(&["ryugu-cli", "worker", "--agent", "vibe"]));
         assert!(!read(&["claude", "-p", "--no-session-persistence"]));
         let told = "--arg=--no-session";
         assert!(!read(&["ryugu-cli", "worker", "--agent", "pi", told]));
         assert!(!read(&["ryugu-cli", "simulated-worker"]));
+        // Nor is another tool's transcript that of the run.
+        for (tool, file) in [
+            ("claude", "id.jsonl"),
+            ("codex", "rollout-2026-12-28T10-00-00-other.jsonl"),
+            ("pi", "2026-12-28T10-00-00_id.jsonl"),
+        ] {
+            for run in ["claude", "codex", "pi"] {
+                assert_eq!(reads(Some(run), "id", file), run == tool, "{run} {file}");
+            }
+        }
     }
 
     #[test]

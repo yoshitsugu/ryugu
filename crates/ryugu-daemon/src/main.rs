@@ -853,10 +853,11 @@ fn worker_transcript(
     // store locked while the output is read, which locks it again.
     let run = daemon.lock_store().last_run(worker_id).map_err(store_err)?;
     // Then what there is comes from an earlier run.
+    let file = context["file"].as_str().unwrap_or_default();
     let unread = available
         && run
             .as_ref()
-            .is_some_and(|run| !transcript::reads(run.tool.as_deref()));
+            .is_some_and(|run| !transcript::reads(run.tool.as_deref(), &session, file));
     // What holds as of this read, unlike the note, which is on what it read.
     let notice: Vec<String> = [
         unreadable.map(|at| {
@@ -864,7 +865,7 @@ fn worker_transcript(
             format!("Could not look for the history in {at}; a newer one may be there.")
         }),
         unread.then(|| {
-            "The last run left no history that Ryugu can read; the history is from earlier runs."
+            "Ryugu can read no history of the last run; the history is from earlier runs."
                 .to_owned()
         }),
     ]

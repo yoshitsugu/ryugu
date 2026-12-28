@@ -9,7 +9,7 @@ use ryugu_client::{
     new_operation_id,
 };
 use ryugu_core::agents::Agent;
-use ryugu_core::skills;
+use ryugu_core::{skills, transcript};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -584,8 +584,16 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
             // Whether the last read was of the end of the file, not a follow-on.
             let mut from_tail = true;
             let mut said: Vec<String> = Vec::new();
+            let mut failed = Vec::new();
+            let mut last = Value::Null;
             loop {
-                let entries = v["entries"].as_array().cloned().unwrap_or_default();
+                if v["reset"] == true || v["available"] != true {
+                    failed.clear();
+                    last = Value::Null;
+                }
+                if let Some(entries) = v["entries"].as_array_mut() {
+                    transcript::settle(entries, &mut failed);
+                }
                 if json_out {
                     if first || json_follow_has_news(&v, &printed) {
                         println!("{v}");
@@ -608,8 +616,12 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
                         println!("{}", terminal_safe(notice));
                     }
                     said = notices;
-                    for entry in &entries {
-                        println!("{}", transcript_line(entry));
+                    for entry in v["entries"].as_array().into_iter().flatten() {
+                        // Printed as an answer in the read before.
+                        if !transcript::repeats(&last, entry) {
+                            println!("{}", transcript_line(entry));
+                        }
+                        last = entry.clone();
                     }
                 }
                 if !opts.contains_key("follow") {

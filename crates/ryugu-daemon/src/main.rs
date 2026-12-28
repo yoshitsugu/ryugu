@@ -797,17 +797,15 @@ fn worker_transcript(
     } else if let Some(host) = rex_host(daemon, &host_name).filter(|h| h.ssh.is_some()) {
         transcript::load_file(request, file, window, |request, len| {
             let script = transcript::remote_script(&session, request, len);
-            let before = store::now_secs();
             let out = run_ssh_bytes(host, &format!("sh -c {}", shell_quote(&script)), None)?;
             let read = transcript::parse_remote(&out, request, len)?;
             let info = transcript::remote_info(&out);
             unreadable = info.unreadable;
             // The entries carry the host's time, the run that of this clock.
-            context["clock_ahead"] = json!(info.now.map_or(0, |now| transcript::clock_ahead(
-                now,
-                before,
-                store::now_secs()
-            )));
+            // The end of the read as the same moment puts the host behind by
+            // up to the time the read took, never ahead: a step of the run
+            // may then look a little late, but not older than the run.
+            context["clock_ahead"] = json!(info.now.map_or(0, |now| now - store::now_secs()));
             Ok(read.map(|read| (read, info.file)))
         })
         .map_err(|e| ("internal", e))?
@@ -825,8 +823,10 @@ fn worker_transcript(
             context[key] = value;
         }
     }
-    // Once per view, as a poll for new lines would only repeat it.
-    if let Some(at) = unreadable.filter(|_| !matches!(request, transcript::Request::After(_))) {
+    // A poll for new lines would only repeat it, unless it moved to another
+    // file.
+    let news = !matches!(request, transcript::Request::After(_)) || context["reset"] == true;
+    if let Some(at) = unreadable.filter(|_| news) {
         let missed = format!(
             "Could not look for the history in {}; a newer one may be there.",
             at.display()

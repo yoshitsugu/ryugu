@@ -235,11 +235,10 @@ a=${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/projects
 for d in "$a" "$a"/* "$p" "$p"/*; do
   if [ -d "$d" ] && ! {{ [ -r "$d" ] && [ -x "$d" ]; }}; then u=$(printf %s "$d" | tr '\n' ' '); fi
 done
-now=$(date +%s)
 for c in "$a"/*/{session_id}.jsonl "$p"/*_{session_id}.jsonl "$p"/*/*_{session_id}.jsonl; do
   if [ -f "$c" ] && {{ [ -z "$f" ] || [ "$c" -nt "$f" ]; }}; then f=$c; fi
 done
-if [ -z "$f" ]; then printf 'RYUGU-TRANSCRIPT MISSING 0 0 - %s %s\n' "$now" "$u"; exit 0; fi
+if [ -z "$f" ]; then printf 'RYUGU-TRANSCRIPT MISSING 0 0 - %s %s\n' "$(date +%s)" "$u"; exit 0; fi
 size=$(wc -c < "$f" | tr -d ' '); mode={mode}; n={n}; len={len}; reset=0
 if [ "$mode" != tail ] && [ "$n" -gt "$size" ]; then mode=tail; reset=1; fi
 case $mode in
@@ -247,7 +246,7 @@ case $mode in
   before) end=$n; start=$((n > len ? n - len : 0)) ;;
   *) end=$size; start=$((size > len ? size - len : 0)) ;;
 esac
-printf 'RYUGU-TRANSCRIPT %s %s %s %s %s %s\n' "$size" "$start" "$reset" "${{f##*/}}" "$now" "$u"
+printf 'RYUGU-TRANSCRIPT %s %s %s %s %s %s\n' "$size" "$start" "$reset" "${{f##*/}}" "$(date +%s)" "$u"
 if [ "$end" -gt "$start" ]; then tail -c +$((start + 1)) "$f" | head -c $((end - start)); fi"#
     )
 }
@@ -275,13 +274,6 @@ pub fn remote_info(output: &[u8]) -> Remote {
         now: fields.next().and_then(|now| now.parse().ok()),
         unreadable: fields.next().filter(|at| !at.is_empty()).map(PathBuf::from),
     }
-}
-
-/// How far a host's clock is ahead of this machine's, when it read `there`
-/// between `before` and `after` here. A difference that the time in between
-/// explains is none.
-pub fn clock_ahead(there: i64, before: i64, after: i64) -> i64 {
-    there - there.clamp(before, after.max(before))
 }
 
 /// Parse the output of [`remote_script`] run with the same `request` and
@@ -1392,15 +1384,6 @@ mod tests {
         }
         set(0o700);
         std::fs::remove_dir_all(&home).unwrap();
-    }
-
-    #[test]
-    fn a_clock_is_ahead_only_by_what_the_read_does_not_explain() {
-        assert_eq!(clock_ahead(100, 98, 103), 0);
-        assert_eq!(clock_ahead(40, 98, 103), -58);
-        assert_eq!(clock_ahead(163, 98, 103), 60);
-        // The clock here was set back in between.
-        assert_eq!(clock_ahead(98, 98, 90), 0);
     }
 
     #[test]

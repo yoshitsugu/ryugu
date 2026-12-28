@@ -793,10 +793,12 @@ fn from_codex(entry: &Value) -> Option<Value> {
 fn codex_text(parts: &[Value]) -> Value {
     parts
         .iter()
-        .map(|part| match part["text"].as_str() {
-            Some(text) => json!({"type": "text", "text": text}),
-            None => json!({"type": "image"}),
-        })
+        .map(
+            |part| match part["text"].as_str().or(part["refusal"].as_str()) {
+                Some(text) => json!({"type": "text", "text": text}),
+                None => json!({"type": "image"}),
+            },
+        )
         .collect()
 }
 
@@ -857,7 +859,8 @@ fn script_commands(script: &str) -> Option<Vec<String>> {
             }
         }
         rest = chars.as_str();
-        if !rest.trim_start().starts_with([',', '}']) {
+        let put_together = quote == '`' && command.contains("${");
+        if put_together || !rest.trim_start().starts_with([',', '}']) {
             return None;
         }
         commands.push(command);
@@ -895,6 +898,7 @@ fn codex_output(output: &str) -> (bool, &str) {
         "apply_patch verification failed: ",
         "unsupported custom tool call: ",
         "unsupported call: ",
+        "aborted by user after ",
     ]) {
         return (true, output);
     }
@@ -1197,6 +1201,11 @@ mod tests {
                 c.rs\\n@@\\n+hi\\n*** End Patch\"));"),
             printed("s3", "Script failed\nWall time 0.0 seconds\nOutput:\n", "Script error:\nno"),
             script("s4", "text(1)"),
+            script("s6", "tools.exec_command({cmd: `rm ${f}`})"),
+            item(json!({"type":"custom_tool_call_output","call_id":"s6",
+                "output":"aborted by user after 27.7s"})),
+            item(json!({"type":"message","role":"assistant",
+                "content":[{"type":"refusal","refusal":"I will not."}]})),
             item(json!({"type":"function_call","name":"wait","call_id":"s5",
                 "arguments":r#"{"cell_id":"2"}"#})),
             item(json!({"type":"local_shell_call","call_id":"c6",
@@ -1252,6 +1261,9 @@ mod tests {
                 ("tool_use", "c.rs", false),
                 ("tool_result", "Script error:\nno", true),
                 ("tool_use", "text(1)", false),
+                ("tool_use", "tools.exec_command({cmd: `rm ${f}`})", false),
+                ("tool_result", "aborted by user after 27.7s", true),
+                ("assistant", "I will not.", false),
                 ("tool_use", "cell 2", false),
                 ("tool_use", "ls -l", false),
                 ("compact", "Earlier work", false),

@@ -65,6 +65,13 @@ printf '%s\n' '{"type":"message","message":{"role":"assistant","content":[{"type
   > "$HOME/.pi/agent/sessions/--remote-work--/2026-12-28T00-00-00-000Z_$SESSION.jsonl"
 touch -d '+1 minute' "$HOME/.pi/agent/sessions/--remote-work--"/*.jsonl
 $CLI transcript --worker "$WORKER" | grep -q '^worker: remote pi$'
+# Codex keeps its own ID, which its session hook leaves on the host
+mkdir -p "$HOME/.codex/sessions/2026/12/28" "$HOME/.local/state/ryugu/codex-sessions"
+printf 'cx-remote' > "$HOME/.local/state/ryugu/codex-sessions/$SESSION.seen"
+printf '%s\n' '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"remote codex"}]}}' \
+  > "$HOME/.codex/sessions/2026/12/28/rollout-2026-12-28T00-00-00-cx-remote.jsonl"
+touch -d '+2 minutes' "$HOME/.codex/sessions/2026/12/28"/*.jsonl
+$CLI transcript --worker "$WORKER" | grep -q '^worker: remote codex$'
 # remote repo_path: checked on the host against its allowed_roots
 git init -q "$STATE/remote-src/app"
 if $CLI enqueue --title "outside root" --brief "x" --host build --repo "$STATE/remote-work" >/dev/null 2>&1; then

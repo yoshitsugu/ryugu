@@ -197,6 +197,11 @@ where the worker runs:
 |---|---|---|
 | Claude Code | `~/.claude/projects/*/<session-id>.jsonl` | `CLAUDE_CONFIG_DIR` |
 | pi | `~/.pi/agent/sessions/*/*_<session-id>.jsonl` | `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` |
+| Codex | `~/.codex/sessions/*/*/*/rollout-*-<codex-id>.jsonl` | `CODEX_HOME` |
+
+Codex names its sessions itself. The hook that Ryugu gives a Codex worker
+writes that ID to `~/.local/state/ryugu/codex-sessions/<session-id>.seen` on
+the worker's host, and the work log goes by it.
 
 Give the variables absolute paths. They count as set for the daemon on this machine and for the SSH
 login on a remote host, whose transcripts are read over SSH. A local Rex
@@ -205,9 +210,9 @@ daemon the same `HOME` and variables. pi's `sessionDir` setting is not read.
 
 Print and interactive workers both have a transcript; the output of a
 command still running is not in it. When a follow-up runs on another tool,
-the work log shows the tool that wrote last. Codex, Mistral Vibe, simulated
-and adopted workers have no transcript that Ryugu reads: the work log then
-shows what the last run printed, as it does after a run that failed.
+the work log shows the tool that wrote last. Mistral Vibe, simulated and
+adopted workers have no transcript that Ryugu reads: the work log then shows
+what the last run printed, as it does after a run that failed.
 
 Claude Code deletes transcripts after 30 days by default
 (`cleanupPeriodDays`), and transcript formats can change between releases,

@@ -212,6 +212,12 @@ Ryugu はこれらを、ワーカーが実行されるホストでワーカー�
 |---|---|---|
 | Claude Code | `~/.claude/projects/*/<session-id>.jsonl` | `CLAUDE_CONFIG_DIR` |
 | pi | `~/.pi/agent/sessions/*/*_<session-id>.jsonl` | `PI_CODING_AGENT_DIR`、`PI_CODING_AGENT_SESSION_DIR` |
+| Codex | `~/.codex/sessions/*/*/*/rollout-*-<codex-id>.jsonl` | `CODEX_HOME` |
+
+Codex はセッションの ID を自分で決めます。Ryugu が Codex ワーカーに渡すフックが、
+その ID をワーカーのホストの
+`~/.local/state/ryugu/codex-sessions/<session-id>.seen` に書き、作業ログは
+それをたどります。
 
 変数には絶対パスを書いてください。このマシンではデーモンに、リモートホストでは SSH ログインに設定
 されたものを使います。リモートのトランスクリプトは SSH 経由で読み取ります。
@@ -221,7 +227,7 @@ Ryugu はこれらを、ワーカーが実行されるホストでワーカー�
 
 print ワーカーと対話型ワーカーの両方にトランスクリプトがあります。まだ
 終わっていないコマンドの出力は入りません。続きの作業が別のツールで実行
-されると、作業ログには最後に書いたツールのものが出ます。Codex、Mistral Vibe、
+されると、作業ログには最後に書いたツールのものが出ます。Mistral Vibe、
 シミュレーション、採用されたワーカーには、Ryugu が読めるトランスクリプトが
 ありません。その場合と、最後の実行が失敗した場合は、作業ログにその実行の
 標準出力が出ます。

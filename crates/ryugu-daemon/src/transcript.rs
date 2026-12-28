@@ -3,7 +3,9 @@
 //! `<config>/projects/<project>/<session-id>.jsonl`, pi at
 //! `<agent dir>/sessions/<directory>/<time>_<session-id>.jsonl`. Ryugu starts
 //! both with its own session ID, and a follow-up keeps it, so the file is
-//! found by that name alone.
+//! found by that name alone. Codex names its sessions itself and keeps them at
+//! `<codex home>/sessions/<date>/rollout-<time>-<codex-id>.jsonl`; the file
+//! that `ryugu-cli` leaves for a follow-up says which one is the worker's.
 //!
 //! The entry formats belong to the tools and change between releases:
 //! unknown entries are skipped and a line that is not JSON is shown raw.
@@ -29,6 +31,8 @@ const MAX_WINDOW: u64 = 6 * 1024 * 1024;
 const TEXT_LIMIT: usize = 20_000;
 const THINKING_LIMIT: usize = 4_000;
 const SUMMARY_LIMIT: usize = 200;
+/// Where `ryugu-cli` writes Codex's name for a session, under `$HOME`.
+const CODEX_NAMES: &str = ".local/state/ryugu/codex-sessions";
 const RESULT_HEAD_LINES: usize = 10;
 const RESULT_TAIL_LINES: usize = 30;
 const RESULT_LINE_LIMIT: usize = 400;
@@ -157,8 +161,41 @@ fn find(session_id: &str, dir: impl Fn(&str) -> Option<OsString>) -> Option<Path
             path.file_name()
                 .is_some_and(|name| name.to_string_lossy().ends_with(&pi_name))
         });
+    let codex_id = home()
+        .map(|home| home.join(CODEX_NAMES).join(format!("{session_id}.seen")))
+        .and_then(|name| std::fs::read_to_string(name).ok())
+        .map(|id| id.trim().to_owned())
+        .filter(|id| valid_session_id(id));
+    let codex = codex_id.iter().flat_map(|id| {
+        let root = dir("CODEX_HOME")
+            .map(PathBuf::from)
+            .or_else(|| Some(home()?.join(".codex")));
+        // One directory each for the year, the month and the day.
+        let mut dirs: Vec<PathBuf> = root.map(|root| root.join("sessions")).into_iter().collect();
+        for _ in 0..3 {
+            dirs = dirs
+                .iter()
+                .flat_map(|at| list(at))
+                .map(|entry| entry.path())
+                .collect();
+        }
+        // A rollout that branched off has an ID of its own after the session's.
+        let (whole, branch) = (format!("-{id}.jsonl"), format!("-{id}_"));
+        dirs.into_iter()
+            .flat_map(|day| list(&day).map(|file| file.path()).collect::<Vec<_>>())
+            .filter(move |path| {
+                path.file_name().is_some_and(|name| {
+                    let name = name.to_string_lossy();
+                    name.starts_with("rollout-")
+                        && (name.ends_with(&whole)
+                            || (name.contains(&branch) && name.ends_with(".jsonl")))
+                })
+            })
+    });
     // The last of equals wins; the remote script keeps the first.
-    pi.chain(claude)
+    codex
+        .chain(pi)
+        .chain(claude)
         .filter(|path| path.is_file())
         .max_by_key(|path| path.metadata().and_then(|meta| meta.modified()).ok())
 }
@@ -206,7 +243,10 @@ pub fn remote_script(session_id: &str, request: Request, len: u64) -> String {
     let n = n.min(u64::MAX >> 1);
     format!(
         r#"f=; p=${{PI_CODING_AGENT_SESSION_DIR:-${{PI_CODING_AGENT_DIR:-$HOME/.pi/agent}}/sessions}}
-for c in "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"/projects/*/{session_id}.jsonl "$p"/*_{session_id}.jsonl "$p"/*/*_{session_id}.jsonl; do
+x=$(cat "$HOME/{CODEX_NAMES}/{session_id}.seen" 2>/dev/null)
+case $x in *[!A-Za-z0-9_-]*) x= ;; esac
+r=${{CODEX_HOME:-$HOME/.codex}}/sessions
+for c in "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"/projects/*/{session_id}.jsonl "$p"/*_{session_id}.jsonl "$p"/*/*_{session_id}.jsonl ${{x:+"$r"/*/*/*/rollout-*-"$x".jsonl "$r"/*/*/*/rollout-*-"$x"_*.jsonl}}; do
   if [ -f "$c" ] && {{ [ -z "$f" ] || [ "$c" -nt "$f" ]; }}; then f=$c; fi
 done
 if [ -z "$f" ]; then printf 'RYUGU-TRANSCRIPT MISSING\n'; exit 0; fi
@@ -447,6 +487,10 @@ pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
             Ok(entry) if entry["type"] == "message" || entry["type"] == "compaction" => {
                 from_pi(&entry)
             }
+            Ok(entry) if entry["payload"].is_object() => match from_codex(&entry) {
+                Some(entry) => entry,
+                None => continue,
+            },
             Ok(entry) if entry.is_object() => entry,
             _ => {
                 out.push(
@@ -582,6 +626,147 @@ fn from_pi(entry: &Value) -> Value {
     }
 }
 
+/// A Codex entry in the shape Claude Code writes. `None` for what is not a
+/// part of the conversation. Codex also writes most items a second time, as
+/// an `event_msg`, which is left out.
+fn from_codex(entry: &Value) -> Option<Value> {
+    let shaped = |role: &str, content: Value| {
+        json!({
+            "type": role, "timestamp": entry["timestamp"], "message": {"content": content},
+        })
+    };
+    let item = &entry["payload"];
+    if entry["type"] == "compacted" {
+        // The summary may be kept only in a form Codex alone can read.
+        let text = item["message"].as_str().filter(|text| !text.is_empty())?;
+        let mut summary = shaped("user", json!(text));
+        summary["isCompactSummary"] = json!(true);
+        return Some(summary);
+    }
+    if entry["type"] != "response_item" {
+        return None;
+    }
+    let id = item["call_id"].as_str().or(item["id"].as_str());
+    let call = |name: &Value, input: Value| {
+        shaped(
+            "assistant",
+            json!([{"type": "tool_use", "id": id, "name": name, "input": input}]),
+        )
+    };
+    Some(match item["type"].as_str()? {
+        "message" if item["role"] == "assistant" => {
+            shaped("assistant", codex_text(item["content"].as_array()?))
+        }
+        "message" if item["role"] == "user" => {
+            // Codex puts the environment and AGENTS.md in as if the user had
+            // said them, and names the kind of each part.
+            let kinds = &item["internal_chat_message_metadata_passthrough"]["content_item_kinds"];
+            let said = |i: usize, text: &str| match kinds[i].as_str() {
+                Some(kind) => kind.starts_with("user."),
+                None => ![
+                    "<environment_context>",
+                    "<user_instructions>",
+                    "# AGENTS.md instructions",
+                ]
+                .iter()
+                .any(|start| text.starts_with(start)),
+            };
+            let parts = item["content"].as_array()?;
+            let parts: Vec<Value> = parts
+                .iter()
+                .enumerate()
+                .filter(|(i, part)| said(*i, part["text"].as_str().unwrap_or_default()))
+                .map(|(_, part)| part.clone())
+                .collect();
+            shaped("user", codex_text(&parts))
+        }
+        "reasoning" => {
+            let parts = item["summary"].as_array()?;
+            let thinking = |part: &Value| json!({"type": "thinking", "thinking": part["text"]});
+            shaped("assistant", parts.iter().map(thinking).collect())
+        }
+        "function_call" => {
+            let input = item["arguments"].as_str().unwrap_or_default();
+            let input = serde_json::from_str(input).unwrap_or_else(|_| json!({"command": input}));
+            call(&item["name"], input)
+        }
+        "custom_tool_call" => {
+            let input = item["input"].as_str().unwrap_or_default();
+            // A patch is known by its files, any other input by its text.
+            let files: Vec<&str> = input
+                .lines()
+                .filter_map(|line| line.strip_prefix("*** ")?.split_once(" File: "))
+                .map(|(_, file)| file)
+                .collect();
+            let input = if files.is_empty() {
+                json!({"command": input})
+            } else {
+                json!({"path": files.join(", ")})
+            };
+            call(&item["name"], input)
+        }
+        "local_shell_call" => {
+            let words = item["action"]["command"].as_array()?;
+            let words: Vec<&str> = words.iter().filter_map(Value::as_str).collect();
+            call(&json!("shell"), json!({"command": words.join(" ")}))
+        }
+        "tool_search_call" => call(&json!("tool_search"), item["arguments"].clone()),
+        "web_search_call" => {
+            // The model's own tool: it is over when it is written, and no
+            // result follows.
+            let done = json!({"type": "tool_result", "tool_use_id": id, "content": ""});
+            let mut search = call(&json!("web_search"), item["action"].clone());
+            search["message"]["content"].as_array_mut()?.push(done);
+            search
+        }
+        "function_call_output" | "custom_tool_call_output" => {
+            let output = &item["output"];
+            let (failed, text) = output.as_str().map_or((false, None), codex_output);
+            let content = text.map_or_else(|| output.clone(), |text| json!(text));
+            shaped(
+                "user",
+                json!([{
+                    "type": "tool_result", "tool_use_id": id,
+                    "is_error": failed, "content": content,
+                }]),
+            )
+        }
+        "tool_search_output" => shaped(
+            "user",
+            json!([{"type": "tool_result", "tool_use_id": id, "content": ""}]),
+        ),
+        _ => return None,
+    })
+}
+
+/// The parts of a Codex message: its text, and a mark for anything else.
+fn codex_text(parts: &[Value]) -> Value {
+    parts
+        .iter()
+        .map(|part| match part["text"].as_str() {
+            Some(text) => json!({"type": "text", "text": text}),
+            None => json!({"type": "image"}),
+        })
+        .collect()
+}
+
+/// Whether a command failed and what it printed, from a result in which Codex
+/// puts a few lines on the run before the output. `None` as the text when it
+/// is not of that form or the command still runs.
+fn codex_output(output: &str) -> (bool, Option<&str>) {
+    let Some((head, printed)) = output.split_once("Output:\n") else {
+        return (false, None);
+    };
+    let code = head.lines().find_map(|line| {
+        line.strip_prefix("Process exited with code ")
+            .or_else(|| line.strip_prefix("Exit code: "))
+    });
+    match code {
+        Some(code) => (code.trim() != "0", Some(printed)),
+        None => (false, None),
+    }
+}
+
 fn push_text(out: &mut Vec<Value>, offset: u64, ts: Option<&str>, role: &str, text: &str) {
     let text = text.trim();
     if !text.is_empty() {
@@ -594,6 +779,7 @@ fn push_text(out: &mut Vec<Value>, offset: u64, ts: Option<&str>, role: &str, te
 fn tool_summary(input: &Value) -> String {
     let picked = [
         "command",
+        "cmd",
         "file_path",
         "pattern",
         "path",
@@ -774,8 +960,101 @@ mod tests {
         assert_eq!(entries[0]["ts"], "2026-12-28T07:22:12.149Z");
     }
 
+    /// Lines as Codex 0.180.0 writes them, cut to the keys in use.
     #[test]
-    fn a_session_is_found_where_either_tool_keeps_it() {
+    fn a_codex_session_reads_like_a_claude_code_one() {
+        let row = |kind: &str, payload: Value| {
+            line(&json!({"timestamp":"2026-12-28T10:17:21.303Z","type":kind,"payload":payload}))
+        };
+        let item = |payload: Value| row("response_item", payload);
+        let user = |kinds: Value, texts: &[&str]| {
+            let parts: Vec<Value> = texts
+                .iter()
+                .map(|text| json!({"type":"input_text","text":text}))
+                .collect();
+            item(json!({"type":"message","role":"user","content":parts,
+                "internal_chat_message_metadata_passthrough":{"content_item_kinds":kinds}}))
+        };
+        let call = |id: &str, args: &str| {
+            item(
+                json!({"type":"function_call","id":"fc","name":"exec_command",
+                "arguments":args,"call_id":id}),
+            )
+        };
+        let ran = |id: &str, code: &str| {
+            item(
+                json!({"type":"function_call_output","call_id":id,"output":format!(
+                "Chunk ID: 7cf4ce\nWall time: 0.0 seconds\n{code}\nOutput:\nOutput:\nboom\n")}),
+            )
+        };
+        let text = [
+            row("session_meta", json!({"id":"cx","cwd":"/w"})),
+            item(json!({"type":"message","role":"developer",
+                "content":[{"type":"input_text","text":"<permissions instructions>"}]})),
+            user(
+                json!(["agents_md.instructions", "environments.environment_context"]),
+                &["# AGENTS.md instructions for /w", "<environment_context>"],
+            ),
+            // An older Codex does not name the parts.
+            user(Value::Null, &["<environment_context>", "Add tests"]),
+            user(json!(["user.text"]), &["<environment_context> is what?"]),
+            row("event_msg", json!({"type":"item_completed","item":{"type":"UserMessage"}})),
+            item(json!({"type":"reasoning","summary":[{"type":"summary_text","text":"plan"}]})),
+            item(json!({"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":"Running them."}]})),
+            call("c1", r#"{"cmd":"cargo test"}"#),
+            ran("c1", "Process exited with code 3"),
+            call("c2", r#"{"cmd":"sleep 90"}"#),
+            ran("c2", "Process running with session ID 5"),
+            item(json!({"type":"custom_tool_call","call_id":"c3","name":"apply_patch",
+                "input":"*** Begin Patch\n*** Update File: a.rs\n+x\n*** Add File: b.rs\n+y\n*** End Patch"})),
+            item(json!({"type":"custom_tool_call_output","call_id":"c3",
+                "output":"Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess"})),
+            item(json!({"type":"web_search_call","id":"ws_1","status":"completed",
+                "action":{"type":"search","query":"gtk peek"}})),
+            row("compacted", json!({"message":"Earlier work"})),
+            row("compacted", json!({"message":""})),
+        ]
+        .concat();
+        let entries = parse(text.as_bytes(), 0);
+        let shown: Vec<(&str, &str, bool)> = entries
+            .iter()
+            .map(|e| {
+                (
+                    e["kind"].as_str().unwrap(),
+                    e["text"].as_str().or(e["summary"].as_str()).unwrap(),
+                    e["is_error"] == true,
+                )
+            })
+            .collect();
+        let running = "Chunk ID: 7cf4ce\nWall time: 0.0 seconds\n\
+            Process running with session ID 5\nOutput:\nOutput:\nboom";
+        assert_eq!(
+            shown,
+            [
+                ("user", "Add tests", false),
+                ("user", "<environment_context> is what?", false),
+                ("thinking", "plan", false),
+                ("assistant", "Running them.", false),
+                ("tool_use", "cargo test", false),
+                ("tool_result", "Output:\nboom", true),
+                ("tool_use", "sleep 90", false),
+                ("tool_result", running, false),
+                ("tool_use", "a.rs, b.rs", false),
+                ("tool_result", "Success", false),
+                ("tool_use", "gtk peek", false),
+                ("tool_result", "", false),
+                ("compact", "Earlier work", false),
+            ]
+        );
+        assert_eq!(entries[4]["id"], "c1");
+        assert_eq!(entries[5]["tool_use_id"], "c1");
+        assert_eq!(entries[10]["id"], entries[11]["tool_use_id"]);
+        assert_eq!(entries[0]["ts"], "2026-12-28T10:17:21.303Z");
+    }
+
+    #[test]
+    fn a_session_is_found_where_its_tool_keeps_it() {
         let home = std::env::temp_dir().join(format!("ryugu-find-{}", std::process::id()));
         let claude = home.join(".claude/projects/-w/s1.jsonl");
         let pi = home.join(".pi/agent/sessions/--w--/2026-12-28T07-22-12-105Z_s1.jsonl");
@@ -804,6 +1083,7 @@ mod tests {
                 "CLAUDE_CONFIG_DIR",
                 "PI_CODING_AGENT_DIR",
                 "PI_CODING_AGENT_SESSION_DIR",
+                "CODEX_HOME",
             ] {
                 match vars(name) {
                     Some(value) => sh.env(name, value),
@@ -831,6 +1111,27 @@ mod tests {
         write(&own, "own\n", 0);
         std::fs::remove_dir_all(home.join(".claude")).unwrap();
         assert_eq!(found(true), Some(own));
+        // Codex goes by its own ID, which only the file from its hook tells.
+        let day = home.join(".codex/sessions/2026/12/28");
+        let codex = day.join("rollout-2026-12-28T10-17-21-cx-9.jsonl");
+        let branch = day.join("rollout-2026-12-28T10-17-21-cx-9_r-2.jsonl");
+        let name = home.join(CODEX_NAMES).join("s1.seen");
+        std::fs::remove_dir_all(home.join(".pi")).unwrap();
+        write(&codex, "codex\n", 20);
+        write(
+            &day.join("rollout-2026-12-28T10-17-21-cx-99.jsonl"),
+            "x\n",
+            0,
+        );
+        assert_eq!(found(false), None);
+        for unusable in ["", "*", "../cx-9", "cx 9"] {
+            write(&name, unusable, 0);
+            assert_eq!(found(false), None, "{unusable:?}");
+        }
+        write(&name, "cx-9\n", 0);
+        assert_eq!(found(false), Some(codex));
+        write(&branch, "branch\n", 0);
+        assert_eq!(found(false), Some(branch));
         std::fs::remove_dir_all(&home).unwrap();
     }
 

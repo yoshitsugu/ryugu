@@ -830,12 +830,6 @@ impl View {
         } else if let Some(note) = &d.note {
             self.note(note);
         }
-        if let Some(error) = &d.output_error {
-            self.note(&tr_format!(
-                "標準出力を読めませんでした: {error}",
-                "Could not read the standard output: {error}"
-            ));
-        }
         let mut items = timeline(&d.entries, &d.tasks, &d.requests, d.start > 0);
         if !self.thinking.is_active() {
             items.retain(|item| !matches!(item, Item::Entry(e) if e["kind"] == "thinking"));
@@ -877,6 +871,13 @@ impl View {
                 Some("command-text"),
             )
         });
+        // Down here, where the output is and the view opens.
+        if let Some(error) = &d.output_error {
+            self.note(&tr_format!(
+                "標準出力を読めませんでした: {error}",
+                "Could not read the standard output: {error}"
+            ));
+        }
         drop(d);
         self.update_footer(ui);
         // A result report may be on screen now; the operator can leave the

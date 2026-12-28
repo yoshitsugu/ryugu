@@ -1,18 +1,23 @@
-//! A worker's Claude Code conversation, read from the transcript Claude Code
-//! keeps at `<config>/projects/<project>/<session-id>.jsonl` on the host the
-//! worker runs on. Ryugu starts every Claude Code worker with its own session
-//! ID (`--session-id`, then `--resume`, which keeps the ID), so the file is
+//! A worker's conversation, read from the transcript its tool keeps on the
+//! host the worker runs on: Claude Code at
+//! `<config>/projects/<project>/<session-id>.jsonl`, pi at
+//! `<agent dir>/sessions/<directory>/<time>_<session-id>.jsonl`. Ryugu starts
+//! both with its own session ID, and a follow-up keeps it, so the file is
 //! found by that name alone.
 //!
-//! The entry format is internal to Claude Code and changes between releases:
+//! The entry formats belong to the tools and change between releases:
 //! unknown entries are skipped and a line that is not JSON is shown raw.
+//! Entries are taken in file order: a pi branch left with `/tree` still shows.
 //! Reads go by byte offset, so a long transcript is read a window at a time
 //! and an open view only reads what was appended since.
 //!
 //! Tool output can hold secrets. The transcript is read only for the
 //! operator who opens it and is never put into the snapshot or a manager
 //! prompt.
+use ryugu_core::agents;
 use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::ffi::OsString;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -59,6 +64,25 @@ pub struct Chunk {
     pub bytes: Vec<u8>,
 }
 
+/// What a worker command leaves a transcript as, for [`reads`]: the tool's
+/// name, or that there is none.
+pub fn kept_by(argv: &[String]) -> &'static str {
+    let none = ["--no-session-persistence", "--no-session", "--ephemeral"];
+    // `ryugu-cli worker` takes it as `--arg=--flag`.
+    let told = |arg: &String| none.contains(&arg.strip_prefix("--arg=").unwrap_or(arg));
+    let simulated = argv.get(1).is_some_and(|arg| arg == "simulated-worker");
+    if simulated || argv.iter().any(told) {
+        return "unsaved";
+    }
+    agents::identify(argv).map_or("unknown", |command| command.agent.name())
+}
+
+/// Whether Ryugu reads the transcript of a run, by what [`kept_by`] said when
+/// it started. A command it does not know may well start a tool that has one.
+pub fn reads(kept_by: Option<&str>) -> bool {
+    !matches!(kept_by, Some("codex" | "vibe" | "unsaved"))
+}
+
 /// A session ID safe to put in a file name and a shell word.
 pub fn valid_session_id(id: &str) -> bool {
     !id.is_empty()
@@ -94,7 +118,7 @@ pub fn window(request: Request, size: u64, len: u64) -> (u64, u64, bool) {
 /// A chunk that does not start the file drops everything up to its first
 /// newline: a partial line, or for a read that starts one byte early on
 /// purpose, just that byte. The last line counts only once its newline is
-/// written, since Claude Code may still be writing it.
+/// written, since the tool may still be writing it.
 pub fn complete_lines(chunk: &Chunk) -> (u64, u64, &[u8]) {
     let mut from = 0;
     if chunk.start > 0 {
@@ -111,22 +135,78 @@ pub fn complete_lines(chunk: &Chunk) -> (u64, u64, &[u8]) {
     (start, chunk.start + to as u64, &chunk.bytes[from..to])
 }
 
-/// The transcript file of a session on this machine, if Claude Code has
-/// written one.
-pub fn find_local(session_id: &str) -> Option<PathBuf> {
-    let root = match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => Path::new(&std::env::var_os("HOME")?).join(".claude"),
-    };
-    let name = format!("{session_id}.jsonl");
-    std::fs::read_dir(root.join("projects"))
-        .ok()?
-        .flatten()
-        .map(|project| project.path().join(&name))
-        .find(|path| path.is_file())
+/// The transcript file of a session on this machine, if its tool has
+/// written one, and a place that could not be searched for it.
+pub fn find_local(session_id: &str) -> (Option<PathBuf>, Option<PathBuf>) {
+    let dir = |name: &str| std::env::var_os(name).filter(|d| !d.is_empty());
+    find(session_id, dir)
 }
 
-/// `None` when the file is gone, as after Claude Code's cleanup.
+/// The newest of the session's files, since a worker's follow-up can run on
+/// another tool under the same ID. `dir` looks up an environment variable. A
+/// place that cannot be read is passed over, since it need not have to do
+/// with this session, but the last one is returned too: a newer file may be
+/// there.
+fn find(
+    session_id: &str,
+    dir: impl Fn(&str) -> Option<OsString>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let unreadable = RefCell::new(None);
+    let note = |at: &Path, e: &std::io::Error| {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        if !matches!(e.kind(), NotFound | NotADirectory) {
+            unreadable.replace(Some(at.to_path_buf()));
+        }
+    };
+    let home = || dir("HOME").map(PathBuf::from);
+    let list = |at: &Path| {
+        let entries = std::fs::read_dir(at).inspect_err(|e| note(at, e));
+        entries.into_iter().flatten().flatten()
+    };
+    let claude = dir("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| Some(home()?.join(".claude")));
+    let claude = claude
+        .iter()
+        .flat_map(|root| list(&root.join("projects")))
+        .map(|project| project.path().join(format!("{session_id}.jsonl")));
+    // With a session directory of its own, pi keeps the files right in it.
+    let pi = dir("PI_CODING_AGENT_SESSION_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let agent = dir("PI_CODING_AGENT_DIR").map(PathBuf::from);
+            Some(
+                agent
+                    .or_else(|| Some(home()?.join(".pi/agent")))?
+                    .join("sessions"),
+            )
+        });
+    let pi_name = format!("_{session_id}.jsonl");
+    let pi = pi
+        .iter()
+        .flat_map(|root| list(root))
+        .flat_map(|entry| {
+            let path = entry.path();
+            let inside: Vec<PathBuf> = list(&path).map(|file| file.path()).collect();
+            std::iter::once(path).chain(inside)
+        })
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with(&pi_name))
+        });
+    // The last of equals wins; the remote script keeps the first.
+    let newest = pi
+        .chain(claude)
+        .filter_map(|path| {
+            let meta = path.metadata().inspect_err(|e| note(&path, e)).ok()?;
+            meta.is_file().then(|| (meta.modified().ok(), path))
+        })
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, path)| path);
+    (newest, unreadable.into_inner())
+}
+
+/// `None` when the file is gone, as after the tool's cleanup.
 pub fn read_local(
     path: &Path,
     request: Request,
@@ -152,8 +232,11 @@ pub fn read_local(
 }
 
 /// A POSIX shell script that prints a marker line with `<size> <start>
-/// <reset>` and then the window's bytes, or the marker and `MISSING` when
-/// the host has no transcript for the session. The marker lets output from
+/// <reset> <file name> <time> <unreadable>` and then the window's bytes. The
+/// size is `MISSING` when the host has no transcript for the session. The
+/// time is the host's clock, and what comes last is a directory that could
+/// not be searched, if any. It looks in the same places as [`find_local`] and
+/// takes the newest file. The marker lets output from
 /// shell startup files come first. Run it with `sh -c`: a login shell such as
 /// zsh fails on a glob that matches nothing. The session ID must pass
 /// [`valid_session_id`]; it is the only value taken from outside.
@@ -167,8 +250,19 @@ pub fn remote_script(session_id: &str, request: Request, len: u64) -> String {
     // of every file anyway.
     let n = n.min(u64::MAX >> 1);
     format!(
-        r#"f=; for c in "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"/projects/*/{session_id}.jsonl; do if [ -f "$c" ]; then f=$c; break; fi; done
-if [ -z "$f" ]; then printf 'RYUGU-TRANSCRIPT MISSING\n'; exit 0; fi
+        r#"f=; u=; p=${{PI_CODING_AGENT_SESSION_DIR:-${{PI_CODING_AGENT_DIR:-$HOME/.pi/agent}}/sessions}}
+a=${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/projects
+for d in "$a" "$a"/* "$p" "$p"/*; do
+  if [ -d "$d" ] && ! {{ [ -r "$d" ] && [ -x "$d" ]; }}; then u=$(printf %s "$d" | tr '\n' ' '); fi
+done
+for d in "$a" "$p"; do
+  while [ -n "$d" ] && [ ! -e "$d" ]; do case $d in */*) d=${{d%/*}} ;; *) d= ;; esac; done
+  if [ -d "$d" ] && [ ! -x "$d" ]; then u=$(printf %s "$d" | tr '\n' ' '); fi
+done
+for c in "$a"/*/{session_id}.jsonl "$p"/*_{session_id}.jsonl "$p"/*/*_{session_id}.jsonl; do
+  if [ -f "$c" ] && {{ [ -z "$f" ] || [ "$c" -nt "$f" ]; }}; then f=$c; fi
+done
+if [ -z "$f" ]; then printf 'RYUGU-TRANSCRIPT MISSING 0 0 - %s %s\n' "$(date +%s)" "$u"; exit 0; fi
 size=$(wc -c < "$f" | tr -d ' '); mode={mode}; n={n}; len={len}; reset=0
 if [ "$mode" != tail ] && [ "$n" -gt "$size" ]; then mode=tail; reset=1; fi
 case $mode in
@@ -176,9 +270,34 @@ case $mode in
   before) end=$n; start=$((n > len ? n - len : 0)) ;;
   *) end=$size; start=$((size > len ? size - len : 0)) ;;
 esac
-printf 'RYUGU-TRANSCRIPT %s %s %s\n' "$size" "$start" "$reset"
+printf 'RYUGU-TRANSCRIPT %s %s %s %s %s %s\n' "$size" "$start" "$reset" "${{f##*/}}" "$(date +%s)" "$u"
 if [ "$end" -gt "$start" ]; then tail -c +$((start + 1)) "$f" | head -c $((end - start)); fi"#
     )
+}
+
+/// What the output of [`remote_script`] says besides the window.
+#[derive(Default)]
+pub struct Remote {
+    /// The name of the file it is from.
+    pub file: String,
+    /// The host's clock when it was read.
+    pub now: Option<i64>,
+    /// As in [`find_local`].
+    pub unreadable: Option<PathBuf>,
+}
+
+pub fn remote_info(output: &[u8]) -> Remote {
+    let header = output
+        .split(|&b| b == b'\n')
+        .find_map(|line| line.strip_prefix(MARKER))
+        .unwrap_or_default();
+    let header = String::from_utf8_lossy(header);
+    let mut fields = header.splitn(6, ' ').skip(3);
+    Remote {
+        file: fields.next().unwrap_or_default().to_owned(),
+        now: fields.next().and_then(|now| now.parse().ok()),
+        unreadable: fields.next().filter(|at| !at.is_empty()).map(PathBuf::from),
+    }
 }
 
 /// Parse the output of [`remote_script`] run with the same `request` and
@@ -202,13 +321,13 @@ pub fn parse_remote(
         .position(|&b| b == b'\n')
         .ok_or("transcript read printed no header")?;
     let header = String::from_utf8_lossy(&after_marker[..newline]);
-    if header == "MISSING" {
+    if header.split(' ').next() == Some("MISSING") {
         return Ok(None);
     }
     let bad = || format!("unexpected transcript header {header:?}");
-    let mut fields = header.split_whitespace().map(str::parse::<u64>);
-    let (Some(Ok(size)), Some(Ok(start)), Some(Ok(flag @ (0 | 1))), None) =
-        (fields.next(), fields.next(), fields.next(), fields.next())
+    let mut fields = header.split_whitespace().take(3).map(str::parse::<u64>);
+    let (Some(Ok(size)), Some(Ok(start)), Some(Ok(flag @ (0 | 1)))) =
+        (fields.next(), fields.next(), fields.next())
     else {
         return Err(bad());
     };
@@ -280,6 +399,40 @@ pub fn load(
     }
 }
 
+/// [`load`] for a worker whose transcript can move to another file, when a
+/// follow-up runs on another tool. An offset counts only in the file it came
+/// from, `asked`: from any other the end is read, marked as a reset. `read`
+/// also names the file it read.
+pub fn load_file(
+    request: Request,
+    asked: Option<&str>,
+    len: u64,
+    mut read: impl FnMut(Request, u64) -> Result<Option<((Chunk, bool), String)>, String>,
+) -> Result<Option<Value>, String> {
+    let mut file = String::new();
+    let mut load_from = |request| {
+        let loaded = load(request, len, |request, len| {
+            Ok(read(request, len)?.map(|(chunk, name)| {
+                file = name;
+                chunk
+            }))
+        })?;
+        Ok::<_, String>(loaded.map(|mut value| {
+            value["file"] = json!(file);
+            value
+        }))
+    };
+    let loaded = load_from(request)?;
+    let moved = |value: &Value| asked.is_some_and(|asked| value["file"] != asked);
+    if matches!(request, Request::Tail) || !loaded.as_ref().is_some_and(moved) {
+        return Ok(loaded);
+    }
+    Ok(load_from(Request::Tail)?.map(|mut value| {
+        value["reset"] = json!(true);
+        value
+    }))
+}
+
 /// Keep a response within `budget` bytes by whole lines: the oldest lines
 /// when reading on, the newest when reading back, with `start` or `end`
 /// moved to where the kept lines stop. A line too large to keep at all is
@@ -340,7 +493,7 @@ fn fit(
     }
 }
 
-/// Normalize transcript lines into what the conversation view shows.
+/// Normalize transcript lines into what the work log shows.
 /// `base` is the file offset of the first byte, so each entry carries the
 /// offset of its line.
 pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
@@ -355,6 +508,9 @@ pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
             continue;
         }
         let entry = match serde_json::from_str::<Value>(text) {
+            Ok(entry) if entry["type"] == "message" || entry["type"] == "compaction" => {
+                from_pi(&entry)
+            }
             Ok(entry) if entry.is_object() => entry,
             _ => {
                 out.push(
@@ -438,6 +594,56 @@ pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
         }
     }
     out
+}
+
+/// A pi entry in the shape Claude Code writes, so that both are read alike.
+fn from_pi(entry: &Value) -> Value {
+    let shaped = |role: &Value, content: Value| {
+        json!({
+            "type": role, "timestamp": entry["timestamp"], "message": {"content": content},
+        })
+    };
+    if entry["type"] == "compaction" {
+        let mut summary = shaped(&json!("user"), entry["summary"].clone());
+        summary["isCompactSummary"] = json!(true);
+        return summary;
+    }
+    let message = &entry["message"];
+    let content = &message["content"];
+    match message["role"].as_str().unwrap_or_default() {
+        "toolResult" => shaped(
+            &json!("user"),
+            json!([{
+                "type": "tool_result", "tool_use_id": message["toolCallId"],
+                "is_error": message["isError"], "content": content,
+            }]),
+        ),
+        "assistant" => {
+            let text = content
+                .as_str()
+                .map(|text| json!([{"type": "text", "text": text}]));
+            let mut blocks: Vec<Value> = text
+                .as_ref()
+                .unwrap_or(content)
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|block| match block["type"].as_str() {
+                    Some("toolCall") => json!({
+                        "type": "tool_use", "id": block["id"],
+                        "name": block["name"], "input": block["arguments"],
+                    }),
+                    _ => block.clone(),
+                })
+                .collect();
+            // A failed model call may leave nothing but this.
+            if let Some(error) = message["errorMessage"].as_str() {
+                blocks.push(json!({"type": "text", "text": format!("Error: {error}")}));
+            }
+            shaped(&message["role"], json!(blocks))
+        }
+        _ => shaped(&message["role"], content.clone()),
+    }
 }
 
 fn push_text(out: &mut Vec<Value>, offset: u64, ts: Option<&str>, role: &str, text: &str) {
@@ -582,6 +788,117 @@ mod tests {
     }
 
     #[test]
+    fn a_pi_session_reads_like_a_claude_code_one() {
+        let message = |message: Value| {
+            line(
+                &json!({"type":"message","id":"a","timestamp":"2026-12-28T07:22:12.149Z",
+                "message":message}),
+            )
+        };
+        let text = [
+            line(&json!({"type":"session","version":3,"id":"s","cwd":"/w"})),
+            line(&json!({"type":"model_change","modelId":"m"})),
+            message(json!({"role":"system","content":"","sections":{"preamble":"You are"}})),
+            message(json!({"role":"user","content":[{"type":"text","text":"Add tests"}]})),
+            message(json!({"role":"assistant","content":[
+                {"type":"thinking","thinking":"plan"},
+                {"type":"text","text":"Running them."},
+                {"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"cargo test"}}]})),
+            message(json!({"role":"toolResult","toolCallId":"c1","toolName":"bash",
+                "isError":true,"content":[{"type":"text","text":"FAILED"}]})),
+            line(&json!({"type":"compaction","summary":"Earlier work"})),
+            message(json!({"role":"assistant","content":[],"stopReason":"error",
+                "errorMessage":"429 rate limited"})),
+        ]
+        .concat();
+        let entries = parse(text.as_bytes(), 0);
+        let shown: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|e| {
+                (
+                    e["kind"].as_str().unwrap(),
+                    e["text"].as_str().or(e["summary"].as_str()).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("user", "Add tests"),
+                ("thinking", "plan"),
+                ("assistant", "Running them."),
+                ("tool_use", "cargo test"),
+                ("tool_result", "FAILED"),
+                ("compact", "Earlier work"),
+                ("assistant", "Error: 429 rate limited"),
+            ]
+        );
+        assert_eq!(entries[3]["id"], entries[4]["tool_use_id"]);
+        assert_eq!(entries[4]["is_error"], true);
+        assert_eq!(entries[0]["ts"], "2026-12-28T07:22:12.149Z");
+    }
+
+    #[test]
+    fn a_session_is_found_where_either_tool_keeps_it() {
+        let home = std::env::temp_dir().join(format!("ryugu-find-{}", std::process::id()));
+        let claude = home.join(".claude/projects/-w/s1.jsonl");
+        let pi = home.join(".pi/agent/sessions/--w--/2026-12-28T07-22-12-105Z_s1.jsonl");
+        let own = home.join("own/2026-12-28T07-22-12-105Z_s1.jsonl");
+        // Another session whose ID ends the same way.
+        let other = home.join(".pi/agent/sessions/--w--/2026-12-28T07-22-12-105Z_xs1.jsonl");
+        let write = |path: &Path, body: &str, age: u64| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+            let at = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(at).unwrap();
+        };
+        // What the local lookup finds, checked against the remote script.
+        let found = |own_dir: bool| {
+            let vars = |name: &str| match name {
+                "HOME" => Some(home.clone().into_os_string()),
+                "PI_CODING_AGENT_SESSION_DIR" if own_dir => Some(home.join("own").into()),
+                _ => None,
+            };
+            let local = find("s1", vars).0;
+            let mut sh = std::process::Command::new("sh");
+            sh.args(["-c", &remote_script("s1", Request::Tail, 12)]);
+            for name in [
+                "HOME",
+                "CLAUDE_CONFIG_DIR",
+                "PI_CODING_AGENT_DIR",
+                "PI_CODING_AGENT_SESSION_DIR",
+            ] {
+                match vars(name) {
+                    Some(value) => sh.env(name, value),
+                    None => sh.env_remove(name),
+                };
+            }
+            let out = sh.output().unwrap().stdout;
+            let remote = parse_remote(&out, Request::Tail, 12).unwrap();
+            assert_eq!(remote.is_some(), local.is_some());
+            if let (Some((chunk, _)), Some(path)) = (remote, &local) {
+                assert_eq!(chunk.bytes, std::fs::read(path).unwrap());
+                assert_eq!(*path.file_name().unwrap(), *remote_info(&out).file);
+            }
+            local
+        };
+        write(&other, "other\n", 0);
+        assert_eq!(found(false), None);
+        write(&pi, "pi\n", 20);
+        assert_eq!(found(false), Some(pi.clone()));
+        write(&claude, "claude\n", 30);
+        assert_eq!(found(false), Some(pi));
+        // The follow-up ran on Claude Code.
+        write(&claude, "claude\n", 0);
+        assert_eq!(found(false), Some(claude));
+        write(&own, "own\n", 0);
+        std::fs::remove_dir_all(home.join(".claude")).unwrap();
+        assert_eq!(found(true), Some(own));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn long_results_keep_both_ends() {
         let body = (1..=100)
             .map(|i| format!("line {i}"))
@@ -692,6 +1009,26 @@ mod tests {
         assert_eq!(lens, [1024, MAX_WINDOW]);
         assert_eq!(result["entries"][0]["kind"], "raw");
         assert_eq!(result["entries"][1]["kind"], "user");
+    }
+
+    #[test]
+    fn an_offset_from_another_file_starts_over() {
+        let said = |text: &str| line(&json!({"type":"assistant","message":{"content":text}}));
+        let data = [said("one"), said("two")].concat();
+        let half = data.len() as u64 / 2;
+        let mut lens = Vec::new();
+        let mut read = reader(data.as_bytes(), &mut lens);
+        let mut load = |request, asked| {
+            let read = |request, len| Ok(read(request, len)?.map(|r| (r, "b.jsonl".to_owned())));
+            let v = load_file(request, asked, 1024, read).unwrap().unwrap();
+            assert_eq!(v["file"], "b.jsonl");
+            (v["entries"].as_array().unwrap().len(), v["reset"] == true)
+        };
+        assert_eq!(load(Request::After(half), Some("b.jsonl")), (1, false));
+        assert_eq!(load(Request::After(half), None), (1, false));
+        assert_eq!(load(Request::After(half), Some("a.jsonl")), (2, true));
+        assert_eq!(load(Request::Before(half), Some("a.jsonl")), (2, true));
+        assert_eq!(load(Request::Tail, Some("a.jsonl")), (2, false));
     }
 
     #[test]
@@ -1003,7 +1340,7 @@ mod tests {
         assert!(parse_remote(b"RYUGU-TRANSCRIPT 10 20 0\n", Request::Tail, 3).is_err());
         assert!(parse_remote(b"RYUGU-TRANSCRIPT 10 2 2\n", Request::Tail, 3).is_err());
         assert!(
-            parse_remote(b"RYUGU-TRANSCRIPT MISSING\n", Request::Tail, 3)
+            parse_remote(b"RYUGU-TRANSCRIPT MISSING 0 0 - 5 \n", Request::Tail, 3)
                 .unwrap()
                 .is_none()
         );
@@ -1012,6 +1349,91 @@ mod tests {
         assert!(!valid_session_id("a b"));
         assert!(!valid_session_id("x;rm"));
         assert!(!valid_session_id(""));
+    }
+
+    #[test]
+    fn a_run_that_leaves_no_transcript_is_told_by_its_command() {
+        let read = |argv: &[&str]| {
+            let argv: Vec<String> = argv.iter().map(|&arg| arg.to_owned()).collect();
+            reads(Some(kept_by(&argv)))
+        };
+        assert!(read(&["ryugu-cli", "worker", "--agent", "pi"]));
+        assert!(read(&["my-wrapper"]) && reads(None));
+        assert!(!read(&["ryugu-cli", "worker", "--agent", "vibe"]));
+        assert!(!read(&["claude", "-p", "--no-session-persistence"]));
+        let told = "--arg=--no-session";
+        assert!(!read(&["ryugu-cli", "worker", "--agent", "pi", told]));
+        assert!(!read(&["ryugu-cli", "simulated-worker"]));
+    }
+
+    #[test]
+    fn a_place_that_cannot_be_searched_is_named_and_passed_over() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let home = std::env::temp_dir().join(format!("ryugu-closed-{}", std::process::id()));
+        let sessions = home.join(".pi/agent/sessions");
+        let project = home.join(".claude/projects/-w");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("s1.jsonl"), "{}\n").unwrap();
+        let local = |id| find(id, |name| (name == "HOME").then(|| home.clone().into()));
+        let remote = |id| {
+            let out = std::process::Command::new("sh")
+                .args(["-c", &remote_script(id, Request::Tail, 12)])
+                .env("HOME", &home)
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .env_remove("PI_CODING_AGENT_DIR")
+                .env_remove("PI_CODING_AGENT_SESSION_DIR")
+                .output()
+                .unwrap()
+                .stdout;
+            let found = parse_remote(&out, Request::Tail, 12).unwrap().is_some();
+            (found, remote_info(&out))
+        };
+        // A stray file beside the directories is not one of them.
+        std::fs::write(sessions.join("notes.txt"), "").unwrap();
+        assert_eq!(local("s1"), (Some(project.join("s1.jsonl")), None));
+        let (found, info) = remote("s1");
+        assert!(found && info.unreadable.is_none());
+        assert_eq!(info.file, "s1.jsonl");
+        assert!(info.now.is_some());
+
+        // Every user, root too, fails to open a link to itself.
+        let turning = sessions.join("turning");
+        symlink(&turning, &turning).unwrap();
+        assert_eq!(
+            local("s1"),
+            (Some(project.join("s1.jsonl")), Some(turning.clone()))
+        );
+        assert_eq!(local("s2"), (None, Some(turning.clone())));
+        std::fs::remove_file(&turning).unwrap();
+
+        let closed = sessions.join("--a b--");
+        std::fs::create_dir(&closed).unwrap();
+        let set =
+            |mode| std::fs::set_permissions(&closed, PermissionsExt::from_mode(mode)).unwrap();
+        set(0o000);
+        // Root can read it all the same.
+        if std::fs::read_dir(&closed).is_err() {
+            assert_eq!(local("s1").1.as_ref(), Some(&closed));
+            for (id, there) in [("s1", true), ("s2", false)] {
+                let (found, info) = remote(id);
+                assert_eq!((found, info.unreadable.as_ref()), (there, Some(&closed)));
+                assert!(info.now.is_some());
+            }
+        }
+        set(0o700);
+        // Nor is what lies below a closed directory taken for not there.
+        let above = home.join(".pi");
+        let set = |mode| std::fs::set_permissions(&above, PermissionsExt::from_mode(mode)).unwrap();
+        set(0o000);
+        if std::fs::read_dir(&above).is_err() {
+            assert_eq!(local("s2"), (None, Some(sessions.clone())));
+            assert_eq!(remote("s2").1.unreadable.as_ref(), Some(&above));
+        }
+        set(0o700);
+        std::fs::remove_dir_all(&above).unwrap();
+        assert!(remote("s2").1.unreadable.is_none());
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

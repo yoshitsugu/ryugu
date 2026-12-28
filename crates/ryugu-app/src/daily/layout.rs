@@ -108,8 +108,7 @@ pub(super) fn navigation(ui: &Rc<Ui>, s: &Value, page: usize, counts: [usize; 4]
             ui.daily.selected().replace(id.clone());
             refresh(ui);
             super::select_task(ui, &id);
-            // The conversation takes the place of the log tab here; the
-            // worker menu and the work detail still open the terminal.
+            // The worker menu and the work detail open the terminal.
             super::super::conversation::open(ui, &worker);
         });
         let row = Panel::new(Horizontal, 6);

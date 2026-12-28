@@ -61,6 +61,7 @@ case "${1:-}" in
     done
     shift
     [ -f "$(session_file "$session")" ] || { echo "no such session: $session" >&2; exit 1; }
+    [ ! -e "$STATE/run-down" ] || { echo "cannot start a block" >&2; exit 1; }
     : >"$(block_file "$session" "$label")"
     nohup "$@" >/dev/null 2>&1 &
     echo "{\"session_id\":\"session:fake-$session\",\"block_id\":\"block:fake-$session-$label\",\"label\":\"$label\",\"pid\":$!}"

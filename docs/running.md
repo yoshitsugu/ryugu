@@ -241,7 +241,7 @@ requests, with summaries cut at 1,000 characters and at most 3 MiB of JSON in
 all; `tasks_omitted` and `requests_omitted` count any older ones left out.
 
 With `--json`, `output` holds what the last run printed in the cases above,
-or `output_error` why it could not be read.
+or `output_error` why it could not be read. `output_run` says which run.
 
 Tool output in a transcript can contain secrets. Only the operator reads it,
 and it is not sent to Chief.

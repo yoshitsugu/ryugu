@@ -259,7 +259,8 @@ ryugu-cli transcript --worker WORKER_ID [--follow] [--json]
 `tasks_omitted` と `requests_omitted` は、省略された古いものの数を数えます。
 
 `--json` では、上の場合に `output` が最後の実行の標準出力を持ちます。
-読めなかったときは、`output_error` がその理由を持ちます。
+読めなかったときは、`output_error` がその理由を持ちます。`output_run` は
+どの実行のものかを示します。
 
 トランスクリプト内のツール出力には秘密情報が含まれることがあります。
 operator だけがそれを読み、Chief には送られません。

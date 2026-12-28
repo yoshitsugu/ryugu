@@ -485,6 +485,8 @@ pub struct LastRun {
     pub attempt_id: String,
     pub failed: bool,
     pub handle: Option<String>,
+    /// Its Rex block is gone, and what it printed with it.
+    pub closed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -4696,11 +4698,10 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT a.id, t.status='failed',
-                        CASE WHEN EXISTS (SELECT 1 FROM worker_blocks b
-                                          WHERE b.attempt_id=a.id AND b.kind='agent'
-                                            AND b.state='closed')
-                             THEN NULL ELSE a.backend_handle END
+                "SELECT a.id, t.status='failed', a.backend_handle,
+                        EXISTS (SELECT 1 FROM worker_blocks b
+                                WHERE b.attempt_id=a.id AND b.kind='agent'
+                                  AND b.state='closed')
                  FROM attempts a JOIN tasks t ON t.id=a.task_id
                  WHERE t.worker_id=?1 ORDER BY a.started_at DESC, a.rowid DESC LIMIT 1",
                 [worker_id],
@@ -4709,6 +4710,7 @@ impl Store {
                         attempt_id: r.get(0)?,
                         failed: r.get(1)?,
                         handle: r.get(2)?,
+                        closed: r.get(3)?,
                     })
                 },
             )
@@ -8597,7 +8599,7 @@ mod tests {
     }
 
     #[test]
-    fn the_last_run_has_no_handle_once_its_block_is_closed() {
+    fn the_last_run_says_when_its_block_is_closed() {
         let mut s = Store::open_in_memory().unwrap();
         let c = kept_interactive_claim(&mut s);
         let run = |s: &Store| s.last_run(&c.worker_id).unwrap().unwrap();
@@ -8606,11 +8608,11 @@ mod tests {
             (first.attempt_id.as_str(), first.failed),
             (&*c.attempt_id, false)
         );
-        assert!(first.handle.is_some());
+        assert!(first.handle.is_some() && !first.closed);
         s.conn
             .execute("UPDATE worker_blocks SET state='closed'", [])
             .unwrap();
-        assert_eq!(run(&s).handle, None);
+        assert!(run(&s).closed);
         // A retry is the last run, and says that the task failed.
         s.conn
             .execute_batch(&format!(
@@ -8624,6 +8626,7 @@ mod tests {
             .unwrap();
         let last = run(&s);
         assert_eq!((last.attempt_id.as_str(), last.failed), ("att_later", true));
+        assert!(last.handle.is_none() && !last.closed);
         assert!(s.last_run("w_none").unwrap().is_none());
     }
 

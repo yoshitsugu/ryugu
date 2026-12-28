@@ -20,6 +20,7 @@ while [ $# -gt 0 ]; do
     *) shift; break;;
   esac
 done
+[ ! -e "$HOME/ssh-down" ] || { echo "no route to host" >&2; exit 255; }
 exec sh -c "$1"
 EOF
 chmod +x "$STATE/bin/ssh"
@@ -72,6 +73,15 @@ printf '%s\n' '{"type":"response_item","payload":{"type":"message","role":"assis
   > "$HOME/.codex/sessions/2026/12/28/rollout-2026-12-28T00-00-00-cx-remote.jsonl"
 touch -d '+2 minutes' "$HOME/.codex/sessions/2026/12/28"/*.jsonl
 $CLI transcript --worker "$WORKER" | grep -q '^worker: remote codex$'
+# without ssh, what the last run printed still comes from Rex
+touch "$HOME/ssh-down"
+LOG="$($CLI transcript --worker "$WORKER" --json)"
+grep -q '"output":"fake screen for' <<<"$LOG"
+grep -q 'Could not read the history: .*no route to host' <<<"$LOG"
+if $CLI transcript --worker "$WORKER" >/dev/null 2>&1; then
+  echo "a failed transcript read without output was not reported" >&2; exit 1
+fi
+rm "$HOME/ssh-down"
 # remote repo_path: checked on the host against its allowed_roots
 git init -q "$STATE/remote-src/app"
 if $CLI enqueue --title "outside root" --brief "x" --host build --repo "$STATE/remote-work" >/dev/null 2>&1; then

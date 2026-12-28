@@ -2642,6 +2642,28 @@ fn select_row(list: &gtk4::ListBox, id: Option<&String>) {
     list.select_row(None::<&gtk4::ListBoxRow>);
 }
 
+/// The list of inbox items, workers or tasks that has the keyboard focus.
+fn focused_list(ui: &Ui) -> Option<gtk4::ListBox> {
+    let focus = gtk4::prelude::GtkWindowExt::focus(&ui.window)?;
+    [&ui.inbox_list, &ui.task_list, &ui.queue_list]
+        .into_iter()
+        .find(|list| focus.is_ancestor(*list))
+        .cloned()
+}
+
+/// Gives the focus back to a list whose rows were replaced, while selections
+/// are still ignored. Left to itself, GTK focuses a row later, and selects it:
+/// that would open the row over the current tab, or in place of an item that
+/// left the list.
+fn focus_selected(list: &gtk4::ListBox) {
+    let selected = list.selected_row();
+    if let Some(row) = selected.clone().or_else(|| list.row_at_index(0)) {
+        row.grab_focus();
+        // The focus selects the row, also the first one when none was selected.
+        list.select_row(selected.as_ref());
+    }
+}
+
 fn show_manager_busy(ui: &Ui, busy: bool) {
     if ui.chat_sending.replace(false) {
         ui.chat_revision.set(ui.chat_revision.get() + 1);
@@ -2710,8 +2732,7 @@ fn rebuild_chat(ui: &Rc<Ui>, snap: &Value) {
 
 fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
     ui.state.borrow_mut().rebuilding = true;
-    let focused = gtk4::prelude::GtkWindowExt::focus(&ui.window)
-        .is_some_and(|widget| widget.is_ancestor(&ui.task_list));
+    let focused = focused_list(ui);
     // Rebuild the chat only when its messages changed, so that other state
     // updates don't move a reader who scrolled up to older messages.
     let chat = &snap["reception_messages"];
@@ -2930,14 +2951,8 @@ fn rebuild_lists(ui: &Rc<Ui>, snap: &Value) {
     select_row(&ui.inbox_list, req.as_ref());
     select_row(&ui.task_list, worker.as_ref());
     select_row(&ui.queue_list, task.as_ref());
-    // The row with the focus is gone. Left to itself, GTK focuses and selects
-    // another one later, which would open that worker over the current tab.
-    let selected = ui.task_list.selected_row();
-    if focused && let Some(row) = selected.clone().or_else(|| ui.task_list.row_at_index(0)) {
-        row.grab_focus();
-        // The focus selects the row, also the first one in place of a worker
-        // that left the list.
-        ui.task_list.select_row(selected.as_ref());
+    if let Some(list) = focused {
+        focus_selected(&list);
     }
     ui.state.borrow_mut().rebuilding = false;
 }
@@ -3025,9 +3040,13 @@ fn fill_inbox(ui: &Rc<Ui>, snap: &Value) {
 /// current while the snapshot does not change.
 fn rebuild_inbox(ui: &Rc<Ui>, snap: &Value) {
     ui.state.borrow_mut().rebuilding = true;
+    let focused = focused_list(ui).filter(|list| *list == ui.inbox_list);
     fill_inbox(ui, snap);
     let selected = ui.state.borrow().selected_request.clone();
     select_row(&ui.inbox_list, selected.as_ref());
+    if let Some(list) = focused {
+        focus_selected(&list);
+    }
     ui.state.borrow_mut().rebuilding = false;
 }
 

@@ -835,7 +835,7 @@ impl View {
             self.item(ui, &item);
         }
         *self.output.borrow_mut() = (!d.output.is_empty()).then(|| {
-            self.block(
+            self.text_block(
                 tr!("標準出力", "Standard output"),
                 &d.output,
                 Some("command-text"),
@@ -939,7 +939,12 @@ impl View {
         }
     }
 
-    fn block(&self, who: &str, text: &str, class: Option<&str>) -> gtk4::Label {
+    fn block(&self, who: &str, text: &str, class: Option<&str>) {
+        self.text_block(who, text, class);
+    }
+
+    /// Adds a block and returns the label of its text.
+    fn text_block(&self, who: &str, text: &str, class: Option<&str>) -> gtk4::Label {
         let head = text_label(who);
         head.add_css_class("brief-note");
         let body = text_label(text);

@@ -47,6 +47,10 @@
 .daily .daily-content expander > title label { color: @ryugu_secondary; }
 .daily .daily-content button.utility { border-color: transparent; background: transparent; }
 .daily .daily-content button.utility:hover { background: @ryugu_daily_control; }
+.daily .work-now { border: 1px solid @ryugu_daily_rule; border-radius: 5px; padding: 8px 12px; min-height: 58px; }
+.daily .work-now .running label { color: @ryugu_accent; font-weight: bold; }
+.daily .work-now .waiting label { color: @ryugu_orange; font-weight: bold; }
+.daily .work-now .failed label { color: @ryugu_red; }
 .daily .section { padding: 10px 0 2px; border-top: 1px solid @ryugu_daily_rule; }
 .daily .preview { background: @ryugu_daily_panel; border: 1px solid @ryugu_daily_rule; border-radius: 5px; }
 .daily label.step-title { background: @ryugu_daily_control; font-weight: bold; padding: 6px 10px; }
@@ -79,9 +83,6 @@
 button.compact-action, .daily button.compact-action, .daily menubutton.reminder-menu > button {
     min-width: 72px; min-height: 26px;
     padding: 2px 11px; border-width: 1px; border-style: solid;
-}
-.daily flowbox.action-group > flowboxchild {
-    padding: 0; margin: 0; background: transparent; border: none;
 }
 .daily .daily-content button.handoff-link {
     background: transparent; border: none; border-radius: 0;

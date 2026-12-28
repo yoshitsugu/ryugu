@@ -46,6 +46,15 @@ find "$STATE/workspaces" -name ryugu-result.txt | sort
 has() { grep -qF -- "$2" <<<"$1"; }
 must_have() { has "$1" "$2" || { echo "missing: $2"; exit 1; }; }
 must_lack() { ! has "$1" "$2" || { echo "unexpected: $2"; exit 1; }; }
+# A worker without a transcript has what its run printed instead, read without
+# holding up the daemon.
+W1=$(grep -oE 'worker_[0-9a-f]+' <<<"$($CLI status)" | head -1)
+must_have "$(timeout 20 $CLI transcript --worker "$W1" --json)" '"output":'
+# An output that is gone is not an empty one.
+mv "$STATE/logs" "$STATE/logs-away"
+must_have "$($CLI transcript --worker "$W1" --json)" '"output_error":"No worker log file'
+mv "$STATE/logs-away" "$STATE/logs"
+
 $CLI space-add --name work --instructions "Work only."
 TODO=$($CLI todo-add --space work --title "Review the notes")
 must_have "$($CLI inbox --space work)" "Review the notes"

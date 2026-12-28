@@ -1,11 +1,13 @@
-//! The 会話 tab: what a worker said and ran, read from its Claude Code
-//! transcript while the tab is shown. Like terminal content, the transcript
+//! The 作業ログ tab: what a worker said and ran, read from its tool's
+//! transcript while the tab is shown, or what its last run printed when there
+//! is none. Like terminal content, the transcript
 //! may hold secrets, so it stays in this tab and never enters the snapshot
 //! or Chief. One tab follows the worker last opened.
 use super::{Ui, Value, attention, call_async, daily, language, mark_request_error, spaces};
 use gtk4::glib;
 use gtk4::prelude::*;
 use ryugu_client::ClientError;
+use ryugu_core::transcript;
 use serde_json::json;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -17,13 +19,14 @@ use std::time::{Duration, Instant};
 const LOCAL_POLL: Duration = Duration::from_millis(900);
 // Each read of a remote transcript is an SSH round trip.
 const REMOTE_POLL: Duration = Duration::from_millis(2900);
-// A remote read can make two SSH reads of up to 30 s each, as in the CLI.
-const TIMEOUT: Duration = Duration::from_secs(70);
+// A remote read can make four SSH reads of the transcript and one of the
+// output, of up to 30 s each, as in the CLI.
+pub(super) const TIMEOUT: Duration = Duration::from_secs(160);
 // A long follow drops the oldest lines; scrolling back reads them again.
 const KEEP: usize = 2000;
 // Rows drawn at once; each redraw builds them all again.
 const PAGE: usize = 300;
-const WORKER_PROMPT: &str = "You are a Ryugu worker. Task: ";
+pub(super) const WORKER_PROMPT: &str = "You are a Ryugu worker. Task: ";
 
 pub(super) struct View {
     page: gtk4::Box,
@@ -37,6 +40,10 @@ pub(super) struct View {
     list: gtk4::Box,
     scroll: gtk4::ScrolledWindow,
     footer: gtk4::Label,
+    // The standard output as drawn. Its text changes in place: a screen can
+    // change with every read, and drawing the list again would drop the focus
+    // and any selection in it.
+    output: RefCell<Option<gtk4::Label>>,
     follow_up: gtk4::Button,
     follow_up_task: RefCell<Option<String>>,
     data: RefCell<Data>,
@@ -64,48 +71,94 @@ pub(super) struct View {
 pub(super) struct Gate(Option<u64>);
 
 impl Gate {
-    fn sent_on(connection: u64) -> Self {
+    pub(super) fn sent_on(connection: u64) -> Self {
         Self(Some(connection))
     }
 
-    fn busy(self, connection: u64) -> bool {
+    pub(super) fn busy(self, connection: u64) -> bool {
         self.0 == Some(connection)
     }
 }
 
 #[derive(Default)]
-struct Data {
-    loaded: bool,
+pub(super) struct Data {
+    pub(super) loaded: bool,
     // A failure that asking again will not fix, such as a daemon without
     // the method; polling waits for the tab to be opened again.
-    stopped: bool,
+    pub(super) stopped: bool,
     last_poll: Option<Instant>,
     history_key: String,
-    available: Option<bool>,
+    pub(super) available: Option<bool>,
+    // What the last run printed, without a transcript or after it failed.
+    output: String,
+    // The run that printed it.
+    output_run: Value,
+    // Why the output could not be read.
+    output_error: Option<String>,
+    // The file the offsets count in, as the daemon named it.
+    file: Value,
+    // Seconds by which the clock of the worker's host is ahead, at least: a
+    // read that took long says less.
+    pub(super) clock_ahead: Option<i64>,
     start: u64,
     end: u64,
-    entries: Vec<Value>,
+    pub(super) entries: Vec<Value>,
+    // Calls that failed whose result is on a page not read yet.
+    failed: Vec<Value>,
     tasks: Vec<Value>,
     requests: Vec<Value>,
     title: String,
     host: String,
     note: Option<String>,
-    error: Option<String>,
+    // What the daemon says of the history as of the last read.
+    notice: Option<String>,
+    pub(super) error: Option<String>,
     read_at: Option<i64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Read {
+pub(super) enum Read {
     Tail,
     After,
     Before,
 }
 
 impl Data {
+    /// The next read when one is due, and its parameters. The reply names the
+    /// host; `remote`, from the snapshot, is only a guess before it and lacks
+    /// workers of other spaces.
+    pub(super) fn next_read(&mut self, worker: &str, remote: bool) -> Option<(Read, Value)> {
+        let remote = if self.loaded {
+            self.host != "local"
+        } else {
+            remote
+        };
+        let interval = if remote { REMOTE_POLL } else { LOCAL_POLL };
+        if self.stopped || self.last_poll.is_some_and(|at| at.elapsed() < interval) {
+            return None;
+        }
+        self.last_poll = Some(Instant::now());
+        let mut params = json!({"worker_id": worker, "output": true});
+        if self.loaded && self.available == Some(true) {
+            params["after"] = json!(self.end);
+            params["file"] = self.file.clone();
+            Some((Read::After, params))
+        } else {
+            Some((Read::Tail, params))
+        }
+    }
+
+    /// Takes a failed read in. Once loaded, a failure only waits for the next
+    /// poll.
+    pub(super) fn fail(&mut self, error: &ClientError) {
+        self.error = Some(error.to_string());
+        self.stopped = !self.loaded && permanent(error);
+    }
+
     /// Takes a reply in; true when there is something new to draw.
     /// `following` is false while the reader is up in the history, which
     /// then must not be trimmed away.
-    fn absorb(
+    pub(super) fn absorb(
         &mut self,
         value: &Value,
         read: Read,
@@ -138,6 +191,31 @@ impl Data {
         let available = value["available"] == true;
         changed |= self.available != Some(available);
         self.available = Some(available);
+        // Reading back does not ask for the output.
+        if read != Read::Before {
+            let error = value["output_error"].as_str();
+            changed |= error != self.output_error.as_deref();
+            self.output_error = error.map(str::to_owned);
+            let output = value["output"].as_str().unwrap_or_default().trim_end();
+            // What another run printed is not this one's.
+            let another = self.output_run != value["output_run"];
+            if another && !self.output.is_empty() {
+                changed = true;
+                self.output.clear();
+            }
+            self.output_run = value["output_run"].clone();
+            // What was read last stays when it cannot be read again.
+            if error.is_none() && output != self.output {
+                // New text goes into the label drawn already.
+                changed |= output.is_empty() || self.output.is_empty();
+                output.clone_into(&mut self.output);
+            }
+        }
+        if read != Read::Before {
+            let notice = value["notice"].as_str();
+            changed |= notice != self.notice.as_deref();
+            self.notice = notice.map(str::to_owned);
+        }
         // A note on a skipped line comes once; the next reads say nothing.
         let note = value["note"].as_str().map(str::to_owned);
         if note.is_some() || read != Read::After || value["reset"] == true {
@@ -147,8 +225,16 @@ impl Data {
         if !available {
             changed |= !self.entries.is_empty();
             self.entries.clear();
+            self.failed.clear();
             return changed;
         }
+        self.file = value["file"].clone();
+        // What an earlier read said holds until the clock is set back.
+        let most = value["clock_ahead_max"].as_i64();
+        let known = self.clock_ahead;
+        self.clock_ahead = known
+            .filter(|known| most.is_none_or(|most| *known <= most))
+            .max(value["clock_ahead"].as_i64());
         let entries = value["entries"].as_array().cloned().unwrap_or_default();
         let start = value["start"].as_u64().unwrap_or(0);
         let end = value["end"].as_u64().unwrap_or(0);
@@ -156,27 +242,31 @@ impl Data {
         match read {
             Read::Before if reset => {
                 // The file was replaced while scrolling back: read it anew.
-                let (title, host) = (
-                    std::mem::take(&mut self.title),
-                    std::mem::take(&mut self.host),
-                );
+                let old = std::mem::take(self);
                 *self = Self {
-                    title,
-                    host,
+                    title: old.title,
+                    host: old.host,
+                    output: old.output,
+                    output_run: old.output_run,
+                    output_error: old.output_error,
                     ..Self::default()
                 };
                 return true;
             }
             Read::Before => {
                 self.entries.splice(0..0, entries);
+                transcript::settle(&mut self.entries, &mut self.failed);
                 self.start = start;
                 return true;
             }
             Read::Tail => changed = true,
             Read::After if reset => changed = true,
             Read::After => {
-                changed |= !entries.is_empty();
-                self.entries.extend(entries);
+                if !entries.is_empty() {
+                    changed = true;
+                    self.entries.extend(entries);
+                    transcript::settle(&mut self.entries, &mut self.failed);
+                }
                 self.end = end;
                 if following {
                     self.trim();
@@ -185,6 +275,8 @@ impl Data {
             }
         }
         self.entries = entries;
+        self.failed.clear();
+        transcript::settle(&mut self.entries, &mut self.failed);
         self.start = start;
         self.end = end;
         changed
@@ -296,30 +388,14 @@ pub(super) fn poll(ui: &Rc<Ui>) {
         // A report drawn before may be for an earlier finish of the task.
         view.reported.borrow_mut().clear();
     }
-    // The reply names the host; the snapshot is only a guess before it,
-    // and lacks workers of other spaces.
-    let remote = if data.loaded {
-        data.host != "local"
-    } else {
-        facts.remote
-    };
-    let interval = if remote { REMOTE_POLL } else { LOCAL_POLL };
-    if ui.state.borrow().transcript_read.busy(connection)
-        || data.last_poll.is_some_and(|at| at.elapsed() < interval)
-    {
+    if ui.state.borrow().transcript_read.busy(connection) {
         return;
     }
-    let read = if data.loaded && data.available == Some(true) {
-        Read::After
-    } else {
-        Read::Tail
-    };
     let history = !data.loaded || data.history_key != facts.history_key;
-    let mut params = json!({"worker_id": worker, "history": history});
-    if read == Read::After {
-        params["after"] = json!(data.end);
-    }
-    data.last_poll = Some(Instant::now());
+    let Some((read, mut params)) = data.next_read(&worker, facts.remote) else {
+        return;
+    };
+    params["history"] = json!(history);
     drop(data);
     request(
         ui,
@@ -375,6 +451,12 @@ fn request(ui: &Rc<Ui>, view: &Rc<View>, params: Value, read: Read, history: Opt
                     view2.render(&ui2, read == Read::Before);
                 } else {
                     view2.update_footer(&ui2);
+                    if let Some(label) = &*view2.output.borrow() {
+                        let output = plain(&view2.data.borrow().output).into_owned();
+                        if label.text() != output {
+                            label.set_text(&output);
+                        }
+                    }
                 }
                 if view2.want_earlier.take() {
                     let weak = Rc::downgrade(&view2);
@@ -391,9 +473,7 @@ fn request(ui: &Rc<Ui>, view: &Rc<View>, params: Value, read: Read, history: Opt
                 view2.want_earlier.set(false);
                 let loaded = {
                     let mut data = view2.data.borrow_mut();
-                    data.error = Some(error.to_string());
-                    // Once loaded, a failure only waits for the next poll.
-                    data.stopped = !data.loaded && permanent(&error);
+                    data.fail(&error);
                     data.loaded
                 };
                 if loaded {
@@ -489,7 +569,7 @@ fn worker_title(ui: &Ui, worker_id: &str) -> String {
 
 fn tab_text(title: &str) -> String {
     let short: String = title.chars().take(18).collect();
-    format!("💬 {short}")
+    tr_format!("作業ログ {short}", "Log {short}")
 }
 
 impl View {
@@ -568,6 +648,7 @@ impl View {
             list,
             scroll,
             footer,
+            output: RefCell::default(),
             follow_up,
             follow_up_task: RefCell::default(),
             data: RefCell::default(),
@@ -678,7 +759,9 @@ impl View {
         let params = json!({
             "worker_id": *self.worker.borrow(),
             "before": data.start,
+            "file": data.file,
             "history": false,
+            "output": false,
         });
         drop(data);
         self.earlier_inflight.set(Gate::sent_on(connection));
@@ -709,8 +792,8 @@ impl View {
         let mut text = parts.join(" · ");
         if let Some(error) = &d.error {
             text = tr_format!(
-                "{text}\n会話記録を読めませんでした: {error}",
-                "{text}\nCould not read the conversation: {error}"
+                "{text}\n作業ログを読めませんでした: {error}",
+                "{text}\nCould not read the work log: {error}"
             );
         }
         self.footer.set_text(text.trim());
@@ -749,18 +832,27 @@ impl View {
         if !d.loaded {
             match &d.error {
                 Some(error) => self.note(&tr_format!(
-                    "会話記録を読めませんでした: {error}",
-                    "Could not read the conversation: {error}"
+                    "作業ログを読めませんでした: {error}",
+                    "Could not read the work log: {error}"
                 )),
-                None => self.note(tr!("会話記録を読み込み中…", "Loading conversation…")),
+                None => self.note(tr!("作業ログを読み込み中…", "Loading work log…")),
             }
-        } else if d.available == Some(false) {
-            self.note(d.note.as_deref().unwrap_or(tr!(
-                "会話記録が見つかりません。作業を始める前か、Codex・デモ・取り込んだセッションのワーカーです。Ryugu の記録だけを出します。",
-                "No conversation record found. The work has not started, or the worker is Codex, a demo or an adopted session. Only Ryugu's records are shown."
-            )));
-        } else if let Some(note) = &d.note {
-            self.note(note);
+        } else if d.available == Some(false) && d.notice.is_none() {
+            self.note(d.note.as_deref().unwrap_or(if d.output.is_empty() {
+                tr!(
+                    "ワーカーの履歴はありません。作業を始める前か、履歴を読めない種類のワーカーです。Ryugu の記録だけを出します。",
+                    "This worker has no history. The work has not started, or Ryugu cannot read this kind of worker's history. Only Ryugu's records are shown."
+                )
+            } else {
+                tr!(
+                    "ワーカーの履歴はありません。代わりに標準出力を表示しています。",
+                    "This worker has no history. Its standard output is shown instead."
+                )
+            }));
+        } else {
+            for note in [&d.note, &d.notice].into_iter().flatten() {
+                self.note(note);
+            }
         }
         let mut items = timeline(&d.entries, &d.tasks, &d.requests, d.start > 0);
         if !self.thinking.is_active() {
@@ -791,10 +883,24 @@ impl View {
             self.list.append(&more);
         }
         if d.loaded && items.is_empty() && d.available == Some(true) {
-            self.note(tr!("まだ会話はありません。", "No conversation yet."));
+            self.note(tr!("まだ何も記録されていません。", "Nothing recorded yet."));
         }
         for item in items.into_iter().skip(hidden) {
             self.item(ui, &item);
+        }
+        *self.output.borrow_mut() = (!d.output.is_empty()).then(|| {
+            self.text_block(
+                tr!("標準出力", "Standard output"),
+                &d.output,
+                Some("command-text"),
+            )
+        });
+        // Down here, where the output is and the view opens.
+        if let Some(error) = &d.output_error {
+            self.note(&tr_format!(
+                "標準出力を読めませんでした: {error}",
+                "Could not read the standard output: {error}"
+            ));
         }
         drop(d);
         self.update_footer(ui);
@@ -895,6 +1001,11 @@ impl View {
     }
 
     fn block(&self, who: &str, text: &str, class: Option<&str>) {
+        self.text_block(who, text, class);
+    }
+
+    /// Adds a block and returns the label of its text.
+    fn text_block(&self, who: &str, text: &str, class: Option<&str>) -> gtk4::Label {
         let head = text_label(who);
         head.add_css_class("brief-note");
         let body = text_label(text);
@@ -906,9 +1017,11 @@ impl View {
         block.append(&head);
         block.append(&body);
         self.list.append(&block);
+        body
     }
 
-    /// One line per tool call; the result opens under it.
+    /// One line per tool call; the result opens under it. Here every call
+    /// without a result reads as running; `peek::steps` is stricter.
     fn tool(self: &Rc<Self>, tool: &Value, result: Option<&Value>) {
         let (head, result, key) = if tool["kind"] == "tool_use" {
             let name = tool["tool"].as_str().unwrap_or("?");
@@ -1044,7 +1157,7 @@ fn on_today(snap: &Value, request_id: &str) -> bool {
 }
 
 /// Transcript text can hold NUL, which GTK's C strings cannot.
-fn plain(text: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn plain(text: &str) -> std::borrow::Cow<'_, str> {
     if text.contains('\0') {
         text.replace('\0', "\u{FFFD}").into()
     } else {
@@ -1076,7 +1189,7 @@ fn result_label(result: &Value) -> gtk4::Label {
     label
 }
 
-fn clock(unix: i64, format: &str) -> Option<String> {
+pub(super) fn clock(unix: i64, format: &str) -> Option<String> {
     glib::DateTime::from_unix_local(unix)
         .ok()?
         .format(format)
@@ -1084,7 +1197,7 @@ fn clock(unix: i64, format: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-fn time_of(entry: &Value) -> Option<i64> {
+pub(super) fn time_of(entry: &Value) -> Option<i64> {
     glib::DateTime::from_iso8601(entry["ts"].as_str()?, None)
         .ok()
         .map(|t| t.to_unix())
@@ -1397,6 +1510,45 @@ mod tests {
     }
 
     #[test]
+    fn what_one_page_says_of_another_counts() {
+        let page = |entries: Value, start: u64, end: u64| json!({"available": true, "start": start, "end": end, "entries": entries});
+        let says = json!({"offset": 10, "kind": "tool_failed", "tool_use_id": "a"});
+        let result =
+            json!({"offset": 20, "kind": "tool_result", "tool_use_id": "a", "is_error": false});
+        let said = json!({"offset": 30, "kind": "assistant", "text": "Earlier work"});
+        let summary = json!({"offset": 40, "kind": "compact", "text": "Earlier work"});
+        let (says, result) = (page(json!([says]), 10, 20), page(json!([result]), 20, 30));
+        let (said, summary) = (page(json!([said]), 30, 40), page(json!([summary]), 40, 50));
+        let on = [&says, &result, &said, &summary];
+        let back = [&summary, &said, &result, &says];
+        for (pages, then) in [(on, Read::After), (back, Read::Before)] {
+            let mut d = Data::default();
+            for (i, page) in pages.into_iter().enumerate() {
+                let read = if i == 0 { Read::Tail } else { then };
+                d.absorb(page, read, None, true, 1);
+            }
+            let left: Vec<_> = d
+                .entries
+                .iter()
+                .map(|e| (e["kind"].as_str().unwrap(), e["is_error"] == true))
+                .collect();
+            assert_eq!(left, [("tool_result", true), ("compact", false)]);
+            assert_eq!(d.failed, Vec::<Value>::new());
+        }
+        // Not once the file is another one, or is gone.
+        let mut replaced = says.clone();
+        replaced["reset"] = json!(true);
+        replaced["entries"] = json!([]);
+        for gone in [replaced, json!({"available": false})] {
+            let mut d = Data::default();
+            d.absorb(&says, Read::Tail, None, true, 1);
+            assert_eq!(d.failed.len(), 1);
+            d.absorb(&gone, Read::After, None, true, 1);
+            assert_eq!(d.failed, Vec::<Value>::new());
+        }
+    }
+
+    #[test]
     fn replies_merge_by_how_they_were_read() {
         let mut d = Data::default();
         assert!(d.absorb(
@@ -1454,6 +1606,49 @@ mod tests {
         assert!(d.absorb(&gone, Read::After, Some("k2".into()), true, 2));
         assert_eq!(d.entries, Vec::<Value>::new());
         assert_eq!((d.tasks.len(), d.history_key.as_str()), (1, "k2"));
+        // What the worker printed shows until there is a transcript.
+        let mut printed = gone.clone();
+        printed["output"] = json!("cannot exec pi\n");
+        assert!(d.absorb(&printed, Read::Tail, None, true, 3));
+        assert!(!d.absorb(&printed, Read::Tail, None, true, 4));
+        assert_eq!(d.output, "cannot exec pi");
+        printed["output"] = json!("cannot exec pi\nretrying");
+        assert!(!d.absorb(&printed, Read::Tail, None, true, 4));
+        assert_eq!(d.output, "cannot exec pi\nretrying");
+        // Another run that cannot be read does not go by its words.
+        let mut next = gone.clone();
+        next["output_run"] = json!("att_2");
+        next["output_error"] = json!("closed");
+        assert!(d.absorb(&next, Read::Tail, None, true, 4));
+        assert_eq!(d.output, "");
+        assert!(d.absorb(&printed, Read::Tail, None, true, 4));
+        // Neither a failed read of it nor reading back clears it.
+        let mut unread = gone.clone();
+        unread["output_error"] = json!("rex is gone");
+        assert!(d.absorb(&unread, Read::Tail, None, true, 5));
+        assert!(!d.absorb(&unread, Read::Tail, None, true, 5));
+        assert_eq!(d.output_error.as_deref(), Some("rex is gone"));
+        assert_eq!(d.output, "cannot exec pi\nretrying");
+        let mut moved = reply(&[], 0, 0, false);
+        moved["file"] = json!("b.jsonl");
+        assert!(d.absorb(&moved, Read::Before, None, true, 6));
+        assert_eq!(d.output, "cannot exec pi\nretrying");
+        moved["reset"] = json!(true);
+        assert!(d.absorb(&moved, Read::Before, None, true, 6));
+        assert!(!d.loaded);
+        assert_eq!(d.output, "cannot exec pi\nretrying");
+        assert_eq!(d.output_error.as_deref(), Some("rex is gone"));
+        assert!(d.absorb(&moved, Read::Tail, None, true, 7));
+        assert_eq!((d.output.as_str(), &d.output_error), ("", &None));
+        assert_eq!(d.file, "b.jsonl");
+        // The quickest read tells the clock of the host best.
+        // Once the clock is set back, not even that read holds.
+        for (least, most, best) in [(-9, 1, -9), (-2, 0, -2), (-30, 1, -2), (-40, -38, -40)] {
+            moved["clock_ahead"] = json!(least);
+            moved["clock_ahead_max"] = json!(most);
+            d.absorb(&moved, Read::Tail, None, true, 8);
+            assert_eq!(d.clock_ahead, Some(best));
+        }
     }
 
     #[test]
@@ -1535,6 +1730,16 @@ mod tests {
         assert!(d.absorb(&noted, Read::After, None, true, 2));
         assert!(!d.absorb(&reply(&[], 9, 9, false), Read::After, None, true, 3));
         assert_eq!(d.note.as_deref(), Some("skipped a long line"));
+        // What holds as of now goes when it no longer does, but reading back
+        // does not say.
+        noted["notice"] = json!("a folder is closed");
+        assert!(d.absorb(&noted, Read::After, None, true, 3));
+        d.absorb(&reply(&[], 9, 9, false), Read::Before, None, true, 3);
+        assert!(d.notice.is_some());
+        noted["notice"] = Value::Null;
+        noted["note"] = Value::Null;
+        assert!(d.absorb(&noted, Read::After, None, true, 3));
+        assert_eq!(d.notice, None);
         // A read of the tail starts the notes over.
         assert!(d.absorb(&reply(&[(0, "a")], 0, 9, false), Read::Tail, None, true, 4));
         assert_eq!(d.note, None);

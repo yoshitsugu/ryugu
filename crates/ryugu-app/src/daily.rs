@@ -8,6 +8,7 @@ mod reminder;
 mod report;
 pub(super) mod resize;
 mod todo;
+mod wrap;
 use super::{
     MUTATION_TIMEOUT, Rc, RefCell, Ui, Value, adw, attention, call_async, force_refresh, glib,
     json, mark_request_error, now_unix, select_row, select_task, set_status, spaces, update_detail,
@@ -480,18 +481,12 @@ fn section(p: &Panel, name: &str, v: &Value) {
 // Keep actions a single line at the user's font size. Wrap whole buttons
 // when a group no longer fits, leaving navigation rows full-width.
 fn action_group(parent: &Panel) -> impl Fn() -> Panel + use<> {
-    let flow = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .min_children_per_line(1)
-        .column_spacing(8)
-        .row_spacing(8)
-        .halign(gtk4::Align::Start)
-        .build();
-    flow.add_css_class("action-group");
-    parent.append(&flow);
+    let group = Panel::new(Vertical, 0);
+    group.set_layout_manager(Some(wrap::Wrap::new()));
+    parent.append(&group);
     move || {
         let slot = Panel::new(Vertical, 0);
-        flow.append(&slot);
+        group.append(&slot);
         slot
     }
 }
@@ -1522,6 +1517,46 @@ fn follow_up(title: &str, text: &str, change: bool) -> (&'static str, String) {
     }
 }
 
+/// What the worker is doing and the way to all of it, first in the detail
+/// while it runs.
+fn work_log(ui: &Rc<Ui>, p: &Panel, s: &Value, row: &Value) {
+    if !row["worker_id"].is_string() {
+        return;
+    }
+    let running = row["status"] == "active";
+    if running {
+        super::peek::show(ui, p, s, row);
+    }
+    let asked = items(&s["inbox"])
+        .iter()
+        .any(|i| i["task_id"] == row["task_id"]);
+    let slot = action_group(p);
+    // One main action at a time: a request waiting for an answer comes first.
+    open_log(ui, &slot(), row, running && !asked);
+    if super::takes_input(s, row) {
+        let id = field(row, "task_id").to_owned();
+        let name = field(row, "title").to_owned();
+        let caption = tr!("端末で操作する", "Use terminal");
+        button(ui, &slot(), caption, false, move |ui| {
+            ui.daily.show_tools();
+            select_task(ui, &id);
+            super::add_terminal_tab(ui, &id, &name);
+        });
+    }
+}
+
+fn open_log(ui: &Rc<Ui>, p: &Panel, row: &Value, main: bool) {
+    let Some(worker) = row["worker_id"].as_str().map(str::to_owned) else {
+        return;
+    };
+    let task = field(row, "task_id").to_owned();
+    let caption = tr!("作業ログを見る", "View work log");
+    button(ui, p, caption, main, move |ui| {
+        select_task(ui, &task);
+        super::conversation::open(ui, &worker);
+    });
+}
+
 fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
     let p = &ui.daily.detail;
     let w = &s["workflow"];
@@ -1575,40 +1610,8 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
                 &r["task_id"],
             );
         }
+        work_log(ui, p, s, row);
         evidence::work(p, s, row);
-        let terminal = super::has_worker_terminal(s, row);
-        let standby = items(&s["workers"])
-            .iter()
-            .any(|w| w["latest_task_id"] == row["task_id"] && w["standby"] == true);
-        if (row["status"] == "active" || standby || !terminal)
-            && row["attempt"]["attempt_id"].is_string()
-        {
-            let id = field(row, "task_id").to_owned();
-            let name = field(row, "title").to_owned();
-            let caption = if terminal {
-                tr!("ワーカー端末を開く", "Open terminal")
-            } else {
-                tr!("実行ログを開く", "Open log")
-            };
-            button(ui, p, caption, false, move |ui| {
-                ui.daily.show_tools();
-                select_task(ui, &id);
-                super::add_terminal_tab(ui, &id, &name);
-            });
-        }
-        if let Some(worker) = row["worker_id"].as_str().map(str::to_owned) {
-            let task = field(row, "task_id").to_owned();
-            button(
-                ui,
-                p,
-                tr!("ワーカーの会話を開く", "Open conversation"),
-                false,
-                move |ui| {
-                    select_task(ui, &task);
-                    super::conversation::open(ui, &worker);
-                },
-            );
-        }
         if row["decision_id"].is_string() {
             let brief =
                 card::expandable(p, tr!("依頼全文と決定事項", "Full request and decisions"));
@@ -1698,19 +1701,7 @@ fn task_detail(ui: &Rc<Ui>, s: &Value, row: &Value, page: usize) {
                 },
             );
         }
-        if let Some(worker) = row["worker_id"].as_str().map(str::to_owned) {
-            let task = field(row, "task_id").to_owned();
-            button(
-                ui,
-                p,
-                tr!("ワーカーの会話を開く", "Open conversation"),
-                false,
-                move |ui| {
-                    select_task(ui, &task);
-                    super::conversation::open(ui, &worker);
-                },
-            );
-        }
+        open_log(ui, p, row, false);
         if row["outcome"] == "changes" {
             let prompt = tr_format!(
                 "「{}」を要修正にしました。完了報告と期待結果を比較し、修正方針を提案して。まだ着手しないでください。",

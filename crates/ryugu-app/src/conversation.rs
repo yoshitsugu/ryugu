@@ -39,7 +39,8 @@ pub(super) struct View {
     scroll: gtk4::ScrolledWindow,
     footer: gtk4::Label,
     // The standard output as drawn. Its text changes in place: a screen can
-    // change with every read, and drawing the list again drops a selection.
+    // change with every read, and drawing the list again would drop the focus
+    // and any selection in it.
     output: RefCell<Option<gtk4::Label>>,
     follow_up: gtk4::Button,
     follow_up_task: RefCell<Option<String>>,
@@ -88,6 +89,8 @@ pub(super) struct Data {
     pub(super) available: Option<bool>,
     // What the last run printed, without a transcript or after it failed.
     output: String,
+    // The file the offsets count in.
+    file: Value,
     start: u64,
     end: u64,
     pub(super) entries: Vec<Value>,
@@ -125,6 +128,7 @@ impl Data {
         let mut params = json!({"worker_id": worker});
         if self.loaded && self.available == Some(true) {
             params["after"] = json!(self.end);
+            params["file"] = self.file.clone();
             Some((Read::After, params))
         } else {
             Some((Read::Tail, params))
@@ -174,7 +178,22 @@ impl Data {
         let available = value["available"] == true;
         changed |= self.available != Some(available);
         self.available = Some(available);
-        let output = value["output"].as_str().unwrap_or_default().trim_end();
+        // Reading back does not ask for the output.
+        let kept = self.output.clone();
+        let unread = value["output_error"].as_str().map(|error| {
+            tr_format!(
+                "標準出力を読めませんでした: {error}",
+                "Could not read the standard output: {error}"
+            )
+        });
+        let output = match read {
+            Read::Before => kept.as_str(),
+            Read::Tail | Read::After => unread
+                .as_deref()
+                .or(value["output"].as_str())
+                .unwrap_or_default()
+                .trim_end(),
+        };
         if output != self.output {
             // New text goes into the label drawn already.
             changed |= output.is_empty() || self.output.is_empty();
@@ -191,6 +210,7 @@ impl Data {
             self.entries.clear();
             return changed;
         }
+        self.file = value["file"].clone();
         let entries = value["entries"].as_array().cloned().unwrap_or_default();
         let start = value["start"].as_u64().unwrap_or(0);
         let end = value["end"].as_u64().unwrap_or(0);
@@ -709,7 +729,9 @@ impl View {
         let params = json!({
             "worker_id": *self.worker.borrow(),
             "before": data.start,
+            "file": data.file,
             "history": false,
+            "output": false,
         });
         drop(data);
         self.earlier_inflight.set(Gate::sent_on(connection));
@@ -959,7 +981,8 @@ impl View {
         body
     }
 
-    /// One line per tool call; the result opens under it.
+    /// One line per tool call; the result opens under it. Here every call
+    /// without a result reads as running; `peek::steps` is stricter.
     fn tool(self: &Rc<Self>, tool: &Value, result: Option<&Value>) {
         let (head, result, key) = if tool["kind"] == "tool_use" {
             let name = tool["tool"].as_str().unwrap_or("?");

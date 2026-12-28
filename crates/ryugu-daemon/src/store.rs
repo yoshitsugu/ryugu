@@ -477,7 +477,7 @@ impl WorkerLimitSetting {
     }
 }
 
-/// The run a worker started last. `handle` is `None` before it is spawned
+/// The run a worker started last. `failed` is of its task. `handle` is `None` before it is spawned
 /// and once its Rex block is closed.
 #[derive(Debug)]
 pub struct LastRun {

@@ -21,6 +21,8 @@ pub(super) struct Peek {
     target: RefCell<Target>,
     // Bumped with the worker, so a late reply for the old one is dropped.
     generation: Cell<u64>,
+    // The connection the data came over; another may read what this could not.
+    connection: Cell<u64>,
     data: RefCell<Data>,
     drawn: RefCell<Vec<Row>>,
 }
@@ -63,11 +65,12 @@ pub(super) fn show(ui: &Ui, parent: &gtk4::Box, snap: &Value, task: &Value) {
         return;
     };
     let peek = &ui.peek;
-    if peek.target.borrow().worker != worker {
+    let connection = *ui.generation.borrow();
+    if peek.target.borrow().worker != worker || peek.connection.get() != connection {
+        peek.connection.set(connection);
         peek.generation.set(peek.generation.get() + 1);
         *peek.data.borrow_mut() = Data::default();
     }
-    peek.data.borrow_mut().stopped = false;
     *peek.target.borrow_mut() = Target {
         worker: worker.to_owned(),
         remote: snap["workers"].as_array().is_some_and(|workers| {
@@ -160,8 +163,8 @@ impl Peek {
             Some(tr!("まだ途中経過はありません。", "Nothing to show yet."))
         } else {
             Some(tr!(
-                "ワーカーの履歴はありません。標準出力は作業ログに出ます。",
-                "This worker has no history. The work log shows its output."
+                "ワーカーの履歴はまだありません。標準出力は作業ログで確かめられます。",
+                "This worker has no history yet. See its output in the work log."
             ))
         };
         lines.extend(note.map(|note| Row {
@@ -182,7 +185,7 @@ impl Peek {
             let step = label(text);
             step.set_hexpand(true);
             step.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            step.set_tooltip_text(Some(text));
+            step.set_tooltip_text(Some(&plain(text)));
             line.append(&step);
             if let Some((words, style)) = state {
                 line.append(&label(words));

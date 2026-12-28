@@ -571,10 +571,11 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
         "transcript" => {
             let worker = need(opts, "worker")?;
             let json_out = opts.contains_key("json");
-            // The text view shows no task history, so it does not ask for it.
+            // The text view shows neither the task history nor what a run
+            // printed, so it does not ask for them.
             let mut v = op(
                 "worker_transcript",
-                &json!({"worker_id": worker, "history": json_out}),
+                &json!({"worker_id": worker, "history": json_out, "output": json_out}),
             )?;
             let mut first = true;
             // The state as last printed, so a follow reports a change.
@@ -615,7 +616,9 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
                 }
                 first = false;
                 std::thread::sleep(Duration::from_secs(1));
-                let mut params = json!({"worker_id": worker, "history": false});
+                let mut params = json!({
+                    "worker_id": worker, "history": false, "output": json_out, "file": v["file"],
+                });
                 from_tail = v["end"].as_u64().is_none();
                 if let Some(end) = v["end"].as_u64() {
                     params["after"] = json!(end);
@@ -628,7 +631,9 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
                         let mut same = v.clone();
                         same["entries"] = json!([]);
                         same["reset"] = json!(false);
-                        same["note"] = Value::Null;
+                        if !json_out {
+                            same["note"] = Value::Null;
+                        }
                         from_tail = false;
                         same
                     }
@@ -2122,7 +2127,7 @@ fn hook_decision(answer: &Value) -> Option<Value> {
 /// What stays the same from read to read while nothing happens: whether the
 /// transcript can be read, the note, and what a run without one printed.
 fn follow_state(v: &Value) -> Value {
-    json!([v["available"], v["note"], v["output"]])
+    json!([v["available"], v["note"], v["output"], v["output_error"]])
 }
 
 /// Whether a followed transcript read in JSON says anything new since

@@ -754,6 +754,7 @@ fn worker_transcript(
     daemon: &Daemon,
     worker_id: &str,
     request: transcript::Request,
+    file: Option<&str>,
     history: bool,
     output: bool,
 ) -> Result<Value, (&'static str, String)> {
@@ -771,10 +772,14 @@ fn worker_transcript(
         None
     } else if host_name == "local" {
         match transcript::find_local(&session) {
-            Some(path) => transcript::load(request, window, |request, len| {
-                transcript::read_local(&path, request, len)
-            })
-            .map_err(|e| ("internal", e))?,
+            Some(path) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                transcript::load_file(request, file, window, |request, len| {
+                    let read = transcript::read_local(&path, request, len)?;
+                    Ok(read.map(|read| (read, name.to_string())))
+                })
+                .map_err(|e| ("internal", e))?
+            }
             None => None,
         }
     } else {
@@ -785,10 +790,11 @@ fn worker_transcript(
             ));
             return Ok(context);
         };
-        transcript::load(request, window, |request, len| {
+        transcript::load_file(request, file, window, |request, len| {
             let script = transcript::remote_script(&session, request, len);
             let out = run_ssh_bytes(host, &format!("sh -c {}", shell_quote(&script)), None)?;
-            transcript::parse_remote(&out, request, len)
+            let read = transcript::parse_remote(&out, request, len)?;
+            Ok(read.map(|read| (read, transcript::remote_file(&out))))
         })
         .map_err(|e| ("internal", e))?
     };
@@ -799,15 +805,17 @@ fn worker_transcript(
             context[key] = value;
         }
     }
-    if output
-        && let Some(run) = daemon.lock_store().last_run(worker_id).map_err(store_err)?
-        && (!available || run.failed)
-    {
+    // On its own line, so that the store is free again while the output is
+    // read.
+    let run = if output {
+        daemon.lock_store().last_run(worker_id).map_err(store_err)?
+    } else {
+        None
+    };
+    if let Some(run) = run.filter(|run| !available || run.failed) {
         match run_output(daemon, &run) {
             Ok(output) => context["output"] = json!(output),
-            Err((_, error)) => {
-                context["note"] = json!(format!("The worker's output could not be read: {error}"));
-            }
+            Err((_, error)) => context["output_error"] = json!(error),
         }
     }
     Ok(context)
@@ -2152,7 +2160,10 @@ fn handle_method(
         // `entries` from `start` to `end`, `reset` when the file was replaced
         // and `history` (tasks and requests) unless `history` is false.
         // With no transcript, or after a failed run, it holds `output`, what
-        // the last run printed, unless `output` is false.
+        // the last run printed, unless `output` is false; `output_error` says
+        // why that could not be read. `file` names the file read; given back
+        // with an offset, it makes a read of another file start over with
+        // `reset`, as after a follow-up on another tool.
         // A replaced file is noticed only when it is shorter than `after` or
         // `before`, and then its end is read; one that has already grown
         // past it is read on (or back) from that offset.
@@ -2179,6 +2190,7 @@ fn handle_method(
                 daemon,
                 param_str(params, "worker_id")?,
                 request,
+                params["file"].as_str(),
                 history,
                 output,
             )

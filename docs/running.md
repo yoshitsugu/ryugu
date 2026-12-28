@@ -262,7 +262,9 @@ investigation, review and unattended work stay on the default.
 Select the worker's task and press **Use terminal** to open its terminal in
 the details area. The button is there only for interactive workers; others
 print to a terminal but take no input, and their raw output is under
-**Standard output** in the worker's menu. Click the terminal output or the input field to focus it. When the
+**Standard output** in the worker's menu. If such a run stops at a prompt,
+as for a passphrase, cancel it, or run the command with `--interactive`.
+Click the terminal output or the input field to focus it. When the
 field is empty, arrow keys, Enter and Esc go to the running worker. While
 editing a message or composing with an IME, the field keeps those keys.
 Press Enter after typing to submit the message. The on-screen buttons

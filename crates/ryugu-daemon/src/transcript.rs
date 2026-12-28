@@ -7,6 +7,7 @@
 //!
 //! The entry formats belong to the tools and change between releases:
 //! unknown entries are skipped and a line that is not JSON is shown raw.
+//! Entries are taken in file order: a pi branch left with `/tree` still shows.
 //! Reads go by byte offset, so a long transcript is read a window at a time
 //! and an open view only reads what was appended since.
 //!
@@ -188,7 +189,7 @@ pub fn read_local(
 }
 
 /// A POSIX shell script that prints a marker line with `<size> <start>
-/// <reset>` and then the window's bytes, or the marker and `MISSING` when
+/// <reset> <file name>` and then the window's bytes, or the marker and `MISSING` when
 /// the host has no transcript for the session. It looks in the same places as
 /// [`find_local`] and takes the newest file. The marker lets output from
 /// shell startup files come first. Run it with `sh -c`: a login shell such as
@@ -216,9 +217,23 @@ case $mode in
   before) end=$n; start=$((n > len ? n - len : 0)) ;;
   *) end=$size; start=$((size > len ? size - len : 0)) ;;
 esac
-printf 'RYUGU-TRANSCRIPT %s %s %s\n' "$size" "$start" "$reset"
+printf 'RYUGU-TRANSCRIPT %s %s %s %s\n' "$size" "$start" "$reset" "${{f##*/}}"
 if [ "$end" -gt "$start" ]; then tail -c +$((start + 1)) "$f" | head -c $((end - start)); fi"#
     )
+}
+
+/// The name of the file that the output of [`remote_script`] is from.
+pub fn remote_file(output: &[u8]) -> String {
+    let header = output
+        .split(|&b| b == b'\n')
+        .find_map(|line| line.strip_prefix(MARKER))
+        .unwrap_or_default();
+    let header = String::from_utf8_lossy(header);
+    header
+        .split_whitespace()
+        .nth(3)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Parse the output of [`remote_script`] run with the same `request` and
@@ -246,9 +261,9 @@ pub fn parse_remote(
         return Ok(None);
     }
     let bad = || format!("unexpected transcript header {header:?}");
-    let mut fields = header.split_whitespace().map(str::parse::<u64>);
-    let (Some(Ok(size)), Some(Ok(start)), Some(Ok(flag @ (0 | 1))), None) =
-        (fields.next(), fields.next(), fields.next(), fields.next())
+    let mut fields = header.split_whitespace().take(3).map(str::parse::<u64>);
+    let (Some(Ok(size)), Some(Ok(start)), Some(Ok(flag @ (0 | 1)))) =
+        (fields.next(), fields.next(), fields.next())
     else {
         return Err(bad());
     };
@@ -318,6 +333,40 @@ pub fn load(
             "note": note,
         })));
     }
+}
+
+/// [`load`] for a worker whose transcript can move to another file, when a
+/// follow-up runs on another tool. An offset counts only in the file it came
+/// from, `asked`: from any other the end is read, marked as a reset. `read`
+/// also names the file it read.
+pub fn load_file(
+    request: Request,
+    asked: Option<&str>,
+    len: u64,
+    mut read: impl FnMut(Request, u64) -> Result<Option<((Chunk, bool), String)>, String>,
+) -> Result<Option<Value>, String> {
+    let mut file = String::new();
+    let mut load_from = |request| {
+        let loaded = load(request, len, |request, len| {
+            Ok(read(request, len)?.map(|(chunk, name)| {
+                file = name;
+                chunk
+            }))
+        })?;
+        Ok::<_, String>(loaded.map(|mut value| {
+            value["file"] = json!(file);
+            value
+        }))
+    };
+    let loaded = load_from(request)?;
+    let moved = |value: &Value| asked.is_some_and(|asked| value["file"] != asked);
+    if matches!(request, Request::Tail) || !loaded.as_ref().is_some_and(moved) {
+        return Ok(loaded);
+    }
+    Ok(load_from(Request::Tail)?.map(|mut value| {
+        value["reset"] = json!(true);
+        value
+    }))
 }
 
 /// Keep a response within `budget` bytes by whole lines: the oldest lines
@@ -506,7 +555,12 @@ fn from_pi(entry: &Value) -> Value {
             }]),
         ),
         "assistant" => {
-            let mut blocks: Vec<Value> = content
+            let text = content
+                .as_str()
+                .map(|text| json!([{"type": "text", "text": text}]));
+            let mut blocks: Vec<Value> = text
+                .as_ref()
+                .unwrap_or(content)
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -761,6 +815,7 @@ mod tests {
             assert_eq!(remote.is_some(), local.is_some());
             if let (Some((chunk, _)), Some(path)) = (remote, &local) {
                 assert_eq!(chunk.bytes, std::fs::read(path).unwrap());
+                assert_eq!(*path.file_name().unwrap(), *remote_file(&out));
             }
             local
         };
@@ -890,6 +945,26 @@ mod tests {
         assert_eq!(lens, [1024, MAX_WINDOW]);
         assert_eq!(result["entries"][0]["kind"], "raw");
         assert_eq!(result["entries"][1]["kind"], "user");
+    }
+
+    #[test]
+    fn an_offset_from_another_file_starts_over() {
+        let said = |text: &str| line(&json!({"type":"assistant","message":{"content":text}}));
+        let data = [said("one"), said("two")].concat();
+        let half = data.len() as u64 / 2;
+        let mut lens = Vec::new();
+        let mut read = reader(data.as_bytes(), &mut lens);
+        let mut load = |request, asked| {
+            let read = |request, len| Ok(read(request, len)?.map(|r| (r, "b.jsonl".to_owned())));
+            let v = load_file(request, asked, 1024, read).unwrap().unwrap();
+            assert_eq!(v["file"], "b.jsonl");
+            (v["entries"].as_array().unwrap().len(), v["reset"] == true)
+        };
+        assert_eq!(load(Request::After(half), Some("b.jsonl")), (1, false));
+        assert_eq!(load(Request::After(half), None), (1, false));
+        assert_eq!(load(Request::After(half), Some("a.jsonl")), (2, true));
+        assert_eq!(load(Request::Before(half), Some("a.jsonl")), (2, true));
+        assert_eq!(load(Request::Tail, Some("a.jsonl")), (2, false));
     }
 
     #[test]

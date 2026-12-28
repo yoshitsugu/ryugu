@@ -3925,9 +3925,7 @@ fn add_capture_tab(ui: &Rc<Ui>, kind: &'static str, id: &str, title: &str) {
             && ui.state.borrow().snapshot["tasks"]
                 .as_array()
                 .and_then(|tasks| tasks.iter().find(|task| task["task_id"] == id))
-                .is_some_and(|task| {
-                    task["attempt"]["state"] == "running" && task["attempt"]["interactive"] == false
-                }));
+                .is_some_and(|task| task["attempt"]["interactive"] == false));
     if output_only {
         let note = language::tab(
             "標準出力（読み取り専用）　このワーカーは端末で操作できません。",
@@ -4763,6 +4761,8 @@ fn show_sidecar_popover(ui: &Rc<Ui>, anchor: &gtk4::Button, worker_id: Option<&s
 }
 
 fn update_terminal_tabs(ui: &Rc<Ui>) {
+    // The peek and the work log share one read at a time. They are never on
+    // screen together, so neither keeps the other waiting for long.
     peek::poll(ui);
     if !ui.daily.tools_visible() {
         return;

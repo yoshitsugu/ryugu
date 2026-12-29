@@ -10,6 +10,7 @@
 // socket nor its credentials, and an extension that confines pi may refuse
 // tools it does not know.
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 
 // How often the model is asked to try again before Ryugu takes a message.
 // Without an end, a model that never gets it right would go on for ever.
@@ -65,15 +66,15 @@ export default function (pi: any) {
 
   let reported = false;
   // The question whose answer the session does not have yet. It has no ID if
-  // it was cut short before Ryugu's reply; Ryugu knows the same text again.
-  let asked: { text: string; id?: string } | undefined;
+  // it was cut short before Ryugu's reply; sent again, its key finds the card.
+  let asked: { text: string; key: string; id?: string } | undefined;
   // Whether its answer was handed to pi at the end of the last turn, and
   // whether the wait for it was cut short.
   let handed = false;
   let interrupted = false;
   // Questions whose answer the session has and Ryugu does not know of yet.
   const receipts: string[] = [];
-  let sending = Promise.resolve();
+  let sending = false;
   let notesLeft = NOTES;
 
   // pi's notices go nowhere without a screen; stderr is in the run's output.
@@ -106,14 +107,16 @@ export default function (pi: any) {
     }
     void sendReceipts();
   });
-  const sendReceipts = () =>
-    (sending = sending.then(async () => {
-      while (receipts.length > 0) {
-        const { ok } = await run(["pi-relay", "--request", receipts[0], "--received"], "");
-        if (!ok) break;
-        receipts.shift();
-      }
-    }));
+  const sendReceipts = async () => {
+    if (sending) return;
+    sending = true;
+    while (receipts.length > 0) {
+      const { ok } = await run(["pi-relay", "--request", receipts[0], "--received"], "");
+      if (!ok) break;
+      receipts.shift();
+    }
+    sending = false;
+  };
 
   pi.on("turn_end", async (event: any, ctx: any) => {
     const { message } = event;
@@ -134,11 +137,11 @@ export default function (pi: any) {
       complain(ctx, text);
     };
 
-    const text = message.content
+    const said = message.content
       .filter((block: any) => block.type === "text")
       .map((block: any) => block.text)
       .join("\n");
-    const relayed = relayMessage(text);
+    const relayed = relayMessage(said);
     if (reported) {
       if (relayed) complain(ctx, "this task was reported already, so nothing was delivered.");
       return;
@@ -150,7 +153,7 @@ export default function (pi: any) {
       // At its prompt a session may just be talking with the operator. A run
       // without one ends here, and as failed if nothing was reported.
       if (event.continue || ctx.hasPendingMessages() ||
-          (interactive && !/"ryugu"\s*:/.test(text))) return;
+          (interactive && !/"ryugu"\s*:/.test(said))) return;
       return note(
         "nothing was delivered. End the turn with only one valid JSON object, " +
           "a question or the result, as your rules describe.",
@@ -158,31 +161,25 @@ export default function (pi: any) {
     }
 
     const waits = relayed.ryugu === "wait";
-    const asks = relayed.ryugu === "question";
     if (waits && !asked) return note("no question is waiting for an answer.");
-    if (asks) asked = { text: JSON.stringify(relayed) };
-    const id = waits ? asked!.id : undefined;
-    if ((asks || waits) && !id && receipts.length > 0) {
-      const aborted = new Promise((done) =>
-        ctx.signal?.addEventListener("abort", done, { once: true }));
-      await Promise.race([sendReceipts(), aborted]);
-      // The same question asked once more would get its old answer.
-      if (receipts.length > 0) {
-        interrupted = true;
-        if (!ctx.signal?.aborted) complain(ctx, "the question was not sent, since Ryugu does not reply.");
-        return;
-      }
-    }
+    const text = JSON.stringify(relayed);
+    // A new key even for a text that was answered before: that is a new question.
+    const question = waits || asked?.text === text ? asked
+      : relayed.ryugu === "question" ? { text, key: randomUUID() } as typeof asked
+      : undefined;
+    const id = waits ? question!.id : undefined;
     const { out, err } = await run(
-      id ? ["pi-relay", "--request", id] : ["pi-relay"],
-      id ? "" : waits ? asked!.text : JSON.stringify(relayed),
+      ["pi-relay", ...(id ? ["--request", id] : question ? ["--key", question.key] : [])],
+      id ? "" : question?.text ?? text,
       ctx.signal,
     );
     const reply = relayReply(out);
     if (reply.request_id) {
-      asked!.id = reply.request_id;
+      question!.id = reply.request_id;
       notesLeft = NOTES;
     }
+    if (question && (question.id || reply.stopped || ctx.signal?.aborted)) asked = question;
+    else if (waits) asked = undefined;
     if (reply.reported) {
       reported = true;
       return;
@@ -200,13 +197,11 @@ export default function (pi: any) {
       );
     }
     if (reply.answer === undefined) {
-      if (waits || asks) {
-        if (asked!.id) {
-          return note(`the wait for the answer failed (${err}). End a turn with only {"ryugu":"wait"} to wait again.`);
-        }
-        asked = undefined;
-      }
-      return note(`the message was not accepted (${err}). Correct it and send it again.`);
+      return note(
+        question?.id
+          ? `the wait for the answer failed (${err}). End a turn with only {"ryugu":"wait"} to wait again.`
+          : `the message was not accepted (${err}). Correct it and send it again.`,
+      );
     }
     handed = true;
     return goOn("ryugu-answer", `Ryugu Inbox answer (not permission): ${reply.answer}`);

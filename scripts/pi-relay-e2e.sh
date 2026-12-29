@@ -13,6 +13,7 @@ cd "$(dirname "$0")/.."
 # As pi itself; from 22.18 on, node reads the extension's TypeScript.
 node -e 'const [a, b] = process.versions.node.split("."); process.exit(a > 22 || (a == 22 && b >= 18) ? 0 : 1)' ||
   { echo "needs Node 22.18 or newer" >&2; exit 1; }
+node --no-warnings scripts/pi-extension-test.mjs
 BIN="$PWD/target/debug"
 STATE="$(mktemp -d /tmp/ryugu-pi-relay-e2e.XXXXXX)"
 export RYUGU_STATE_DIR="$STATE" RYUGU_SOCKET="$STATE/ryugu.sock"
@@ -23,7 +24,7 @@ export FAKE_PI_TURNS='{
     "{\"ryugu\":\"question\",\"summary\":\"Which format?\"}",
     "```json\n{\"ryugu\":\"question\",\"summary\":\"Which format?\",\"decision_needed\":\"CSV or JSON\",\"background\":\"export\",\"impact\":\"the export waits\",\"recommendation\":\"CSV\"}\n```",
     "{\"ryugu\":\"result\",\"summary\":\"Exported\",\"tests\":\"ok\"}",
-    "{\"ryugu\":\"result\",\"summary\":\"Exported as CSV\",\"tests_run\":\"ok\",\"todos\":[\"Tell the readers\"]}",
+    "{\"ryugu\":\"result\",\"summary\":\"Exported as CSV\",\"tests_run\":\"ok\",\"todos\":[\"Tell the readers of https://github.com/o/r/pull/5\"]}",
     "This turn must not come."
   ],
   "stops-at-answer": [
@@ -112,4 +113,5 @@ has "closed without an answer" "$(cat "$FAKE_PI_LOGS/restarted.log")" ||
   fail "the model did not hear of the closed question"
 has "$LOST needs_attention" "$(status)" || fail "the task is not left to the operator"
 if has "Not without the report" "$(inbox)"; then fail "a TODO of a report that was not taken"; fi
+if has "Independent review" "$(status)"; then fail "a pull request in a TODO was reviewed"; fi
 echo "PI RELAY E2E OK"

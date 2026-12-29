@@ -2918,13 +2918,17 @@ fn handle_method(
         "report_result" => {
             require(role, &[Role::Worker])?;
             let attempt_id = param_str(params, "attempt_id")?;
-            let result = params.get("result").cloned().unwrap_or(Value::Null);
+            let mut result = params.get("result").cloned().unwrap_or(Value::Null);
             let receipt = daemon
                 .lock_store()
                 .report_result(attempt_id, worker_token, &result)
                 .map_err(store_err)?;
             if receipt["repeated"] == true {
                 return Ok(receipt);
+            }
+            // A pull request that only a TODO names is not this task's work.
+            if let Some(fields) = result.as_object_mut() {
+                fields.remove("todos");
             }
             if let Some(sender) = &daemon.digests
                 && digest::needed(&result)

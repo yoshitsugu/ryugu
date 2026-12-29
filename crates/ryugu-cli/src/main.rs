@@ -1213,10 +1213,11 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
 /// model could do nothing about it, and a run that gives up ends as failed.
 const DAEMON_AWAY: Duration = Duration::from_secs(300);
 
-/// Carries what pi's extension took from a turn. An error is for the model to
-/// correct. Each line printed is a JSON object: a question's request ID comes
-/// before the wait, so the extension can come back for the answer when the
-/// wait is cut short, and `stopped` says what the model can do nothing about.
+/// Carries what pi's extension took from a turn. `--key` names a question, so
+/// that one sent again finds its card. An error is for the model to correct.
+/// Each line printed is a JSON object: a question's request ID comes before
+/// the wait, so the extension can come back for the answer when the wait is
+/// cut short, and `stopped` says what the model can do nothing about.
 fn pi_relay(opts: &HashMap<String, String>) -> Result<(), String> {
     let pause = Duration::from_secs(1);
     let request = if opts.contains_key("request") {
@@ -1231,7 +1232,7 @@ fn pi_relay(opts: &HashMap<String, String>) -> Result<(), String> {
     } else {
         let message = serde_json::from_reader(std::io::stdin().lock())
             .map_err(|e| format!("not a JSON object: {e}"))?;
-        let sent = relay_pi_message(message, worker_full, pause)?;
+        let sent = relay_pi_message(message, opts.get("key"), worker_full, pause)?;
         println!("{sent}");
         let Some(id) = sent["request_id"].as_str() else {
             return Ok(());
@@ -1262,6 +1263,7 @@ fn call_patiently(
 
 fn relay_pi_message(
     mut message: Value,
+    key: Option<&String>,
     call: impl Fn(&str, Value) -> Result<Value, ClientError>,
     pause: Duration,
 ) -> Result<Value, String> {
@@ -1298,10 +1300,7 @@ fn relay_pi_message(
         }
     }
     if action == "question" {
-        // The same question sent again, by the model or because the reply was
-        // lost, joins the card that is still open.
-        let params = json!({"kind": "question", "payload": message,
-            "dedupe_key": message.to_string()});
+        let params = json!({"kind": "question", "payload": message, "dedupe_key": key});
         let request = match call_patiently(call, "ask_human", &params, pause) {
             Ok(request) => request,
             Err(e) => return refused_relay("the question", &e),
@@ -3321,7 +3320,7 @@ mod tests {
                 calls.borrow_mut().push((method.to_owned(), params));
                 Ok(json!({"request_id": "q"}))
             };
-            relay_pi_message(message, call, Duration::ZERO)
+            relay_pi_message(message, Some(&"k".to_owned()), call, Duration::ZERO)
         };
         let question = json!({"ryugu":"question","summary":"format","decision_needed":"CSV?",
             "background":"export","impact":"blocked","recommendation":"CSV"});
@@ -3360,16 +3359,15 @@ mod tests {
             Ok(json!({"request_id": "q"}))
         };
         let question = json!({"ryugu":"question","summary":"s"});
-        let sent = relay_pi_message(question, ask, Duration::ZERO).unwrap();
+        let sent = relay_pi_message(question, Some(&"k".to_owned()), ask, Duration::ZERO).unwrap();
         assert_eq!(sent["request_id"], "q");
-        let keys = keys.take();
-        assert!(keys[0].is_string() && keys[0] == keys[1]);
+        assert_eq!(keys.take(), ["k", "k"]);
 
         let result = json!({"ryugu":"result","summary":"s"});
         let report = |second: Result<Value, ClientError>| {
             let replies = std::cell::RefCell::new(vec![second, Err(ClientError::Disconnected)]);
             let call = |_: &str, _: Value| replies.borrow_mut().pop().unwrap();
-            relay_pi_message(result.clone(), call, Duration::ZERO).unwrap()
+            relay_pi_message(result.clone(), None, call, Duration::ZERO).unwrap()
         };
         let sent = report(Ok(json!({"repeated": true})));
         assert_eq!(sent, json!({"reported": true}));
@@ -3380,7 +3378,7 @@ mod tests {
         for message in [result, json!({"ryugu":"question","summary":"s"})] {
             let refused_with = |code: &str| {
                 let call = |_: &str, _: Value| Err(refused(code, "why"));
-                relay_pi_message(message.clone(), call, Duration::ZERO)
+                relay_pi_message(message.clone(), None, call, Duration::ZERO)
             };
             assert!(refused_with("invalid_argument").is_err());
             assert!(refused_with("unauthorized").unwrap()["stopped"].is_string());
@@ -3405,7 +3403,7 @@ mod tests {
             ),
         ] {
             let call = |_: &str, _: Value| panic!("called");
-            let why = relay_pi_message(message, call, Duration::ZERO).unwrap_err();
+            let why = relay_pi_message(message, None, call, Duration::ZERO).unwrap_err();
             assert!(why.contains(named), "{why}");
         }
     }

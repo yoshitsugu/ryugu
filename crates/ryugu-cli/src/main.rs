@@ -1224,9 +1224,11 @@ fn pi_relay(opts: &HashMap<String, String>) -> Result<(), String> {
         let id = need(opts, "request")?.to_owned();
         if opts.contains_key("received") {
             let params = json!({"request_id": id});
-            return call_patiently(worker_full, "answer_received", &params, pause)
-                .map(|_| ())
-                .map_err(|e| e.to_string());
+            return match call_patiently(worker_full, "answer_received", &params, pause) {
+                Err(e) if e.is_transport() => Err(e.to_string()),
+                // A refusal would be the same the next time.
+                _ => Ok(()),
+            };
         }
         id
     } else {

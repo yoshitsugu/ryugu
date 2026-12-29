@@ -6,8 +6,8 @@
 #   adds its TODOs
 # - an answer the session did not go on with is not marked as received
 # - a model that never writes a message is not asked for ever
-# - after a restart of the daemon, which gives up on its workers, neither the
-#   question nor the report is taken for delivered
+# - after a restart of the daemon, which gives up on its workers, the session
+#   that waits for an answer ends and leaves the task to the operator
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # As pi itself; from 22.18 on, node reads the extension's TypeScript.
@@ -32,7 +32,7 @@ export FAKE_PI_TURNS='{
   ],
   "restarted": [
     "{\"ryugu\":\"question\",\"summary\":\"Which size?\",\"decision_needed\":\"S or L\",\"background\":\"b\",\"impact\":\"i\",\"recommendation\":\"r\"}",
-    "{\"ryugu\":\"result\",\"summary\":\"Done in L\",\"todos\":[\"Not without the report\"]}"
+    "This turn must not come."
   ],
   "only-talks": ["one", "two", "three", "four", "This turn must not come."]
 }'
@@ -108,10 +108,8 @@ kill -9 "$DAEMON_PID"
 wait "$DAEMON_PID" 2>/dev/null || true
 start_daemon
 output() { cat "$STATE"/logs/*; }
-wait_for "the report was not taken" output
-has "closed without an answer" "$(cat "$FAKE_PI_LOGS/restarted.log")" ||
-  fail "the model did not hear of the closed question"
+wait_for "closed without an answer" output
+if has "must not come" "$(cat "$FAKE_PI_LOGS/restarted.log")"; then fail "a lost session went on"; fi
 has "$LOST needs_attention" "$(status)" || fail "the task is not left to the operator"
-if has "Not without the report" "$(inbox)"; then fail "a TODO of a report that was not taken"; fi
 if has "Independent review" "$(status)"; then fail "a pull request in a TODO was reviewed"; fi
 echo "PI RELAY E2E OK"

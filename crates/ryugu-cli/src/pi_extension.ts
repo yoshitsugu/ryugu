@@ -87,12 +87,9 @@ export default function (pi: any) {
     ctx.hasUI ? ctx.ui.notify(`Ryugu: ${text}`, "error") : console.error(`Ryugu: ${text}`);
 
   pi.on("before_agent_start", () => {
-    // The operator is back at the prompt, or pi did not go on after the answer.
-    const missed = interrupted || handed;
-    interrupted = false;
-    handed = undefined;
     notesLeft = NOTES;
-    if (!missed) return;
+    if (!interrupted) return;
+    interrupted = false;
     return {
       message: {
         customType: "ryugu-note",
@@ -187,7 +184,8 @@ export default function (pi: any) {
     }
     if (question) {
       settle(question);
-      if (question.id || reply.away || ctx.signal?.aborted) open.push(question);
+      const taken = question.id ? !reply.closed : reply.away || ctx.signal?.aborted;
+      if (taken) open.push(question);
     }
     if (reply.reported) {
       reported = true;
@@ -199,11 +197,8 @@ export default function (pi: any) {
       return;
     }
     if (reply.closed) {
-      settle(question);
-      return note(
-        "the question was closed without an answer, as when Ryugu restarts. " +
-          "Ask again if the decision is still needed, or report what is blocked.",
-      );
+      // It would not take the report either.
+      return complain(ctx, "the question was closed without an answer, since Ryugu has given up on this run.");
     }
     if (reply.answer === undefined) {
       return note(

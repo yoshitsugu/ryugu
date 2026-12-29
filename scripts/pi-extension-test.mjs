@@ -21,9 +21,9 @@ case "$*|$said" in
   *stopped*) echo '{"stopped":"no","away":false}' ;;
   *away*) [ "$(grep -c away "${calls}")" = 1 ] && echo '{"stopped":"no","away":true}' && exit
     echo '{"request_id":"q2"}'; echo '{"answer":"back"}' ;;
-  *early*) [ "$(grep -c early "${calls}")" = 1 ] && exec sleep 9
+  *early*) [ "$(grep -c early "${calls}")" = 1 ] && echo waiting >>"${calls}" && exec sleep 9
     echo '{"request_id":"q1"}'; echo '{"answer":"found"}' ;;
-  *waits*) echo '{"request_id":"q1"}'; exec sleep 9 ;;
+  *waits*) echo '{"request_id":"q1"}'; echo waiting >>"${calls}"; exec sleep 9 ;;
   *refused*) echo why >&2; exit 1 ;;
   *) echo '{"request_id":"q1"}'; echo '{"answer":"yes"}' ;;
 esac
@@ -50,8 +50,7 @@ function session() {
     const abort = new AbortController();
     ctx.signal = abort.signal;
     const said = say(message);
-    while (!existsSync(calls)) await sleep(20);
-    await sleep(200); // For what the CLI prints after its call is logged.
+    while (!(existsSync(calls) && readFileSync(calls, "utf8").endsWith("waiting\n"))) await sleep(20);
     abort.abort();
     assert.equal(await said, undefined);
     ctx.signal = undefined;

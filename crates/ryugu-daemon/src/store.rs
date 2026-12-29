@@ -7154,7 +7154,7 @@ mod tests {
             titles.sort_by_cached_key(Value::to_string);
             titles
         };
-        assert!(titles(&s, &d()).is_empty());
+        assert_eq!(titles(&s, &d()).len(), 0);
         report(&mut s, json!(["one", "two"])).unwrap();
         assert_eq!(titles(&s, &d()), ["one", "two"]);
         let snapshot = s.snapshot(&d()).unwrap();

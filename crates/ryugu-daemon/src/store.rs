@@ -3362,7 +3362,11 @@ impl Store {
         )?;
         let cur = TaskStatus::from_db_str(&status).unwrap_or(TaskStatus::NeedsAttention);
         // The worker did not see the reply to this very report.
-        if cur == TaskStatus::Done && stored.is_some_and(|stored| stored == result.to_string()) {
+        if cur == TaskStatus::Done
+            && stored.is_some_and(|stored| {
+                serde_json::from_str::<Value>(&stored).is_ok_and(|stored| stored == *result)
+            })
+        {
             return Ok(json!({"ok": true, "task_id": task_id, "repeated": true}));
         }
         if !cur.can_transition_to(TaskStatus::Done) {

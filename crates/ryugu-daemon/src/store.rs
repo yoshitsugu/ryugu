@@ -3355,11 +3355,16 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_secs();
-        let status: String =
-            tx.query_row("SELECT status FROM tasks WHERE id=?1", [&task_id], |r| {
-                r.get(0)
-            })?;
+        let (status, stored): (String, Option<String>) = tx.query_row(
+            "SELECT status, result_json FROM tasks WHERE id=?1",
+            [&task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         let cur = TaskStatus::from_db_str(&status).unwrap_or(TaskStatus::NeedsAttention);
+        // The worker did not see the reply to this very report.
+        if cur == TaskStatus::Done && stored.is_some_and(|stored| stored == result.to_string()) {
+            return Ok(json!({"ok": true, "task_id": task_id, "repeated": true}));
+        }
         if !cur.can_transition_to(TaskStatus::Done) {
             return rejected(
                 "conflict",
@@ -7048,11 +7053,33 @@ mod tests {
         answer(&mut s, &first);
         assert_eq!(ask(&mut s, "question"), first);
         s.received(&first, &c.attempt_id, &c.capability).unwrap();
-        assert_ne!(ask(&mut s, "question"), first);
+        let second = ask(&mut s, "question");
+        assert_ne!(second, first);
         // An answered permission is for the call it was asked for.
         let permission = ask(&mut s, "permission");
         answer(&mut s, &permission);
         assert_ne!(ask(&mut s, "permission"), permission);
+        // A restart expires what is open, and nobody answers that any more.
+        s.reconcile_on_startup().unwrap();
+        assert_ne!(ask(&mut s, "question"), second);
+    }
+
+    #[test]
+    fn only_the_same_report_is_taken_twice() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "t");
+        let c = s.claim_next().unwrap().unwrap();
+        let report = |s: &mut Store, summary: &str| {
+            s.report_result(&c.attempt_id, &c.capability, &json!({"summary": summary}))
+        };
+        assert!(report(&mut s, "one").unwrap().get("repeated").is_none());
+        let revision = s.snapshot(&d()).unwrap()["tasks"][0]["revision"].clone();
+        assert_eq!(report(&mut s, "one").unwrap()["repeated"], true);
+        assert_eq!(s.snapshot(&d()).unwrap()["tasks"][0]["revision"], revision);
+        assert!(matches!(
+            report(&mut s, "two"),
+            Err(StoreError::Rejected("conflict", _))
+        ));
     }
 
     #[test]

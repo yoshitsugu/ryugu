@@ -1318,13 +1318,10 @@ fn relay_pi_message(
     if todos.iter().any(|title| title.trim().is_empty()) {
         return Err("a TODO needs a title".into());
     }
-    match call_patiently(&call, "report_result", &json!({"result": message}), pause) {
-        Ok(_) => {}
-        // Done already: an earlier try got through, or the worker used the
-        // command. In any other state the report is not kept, as after a
-        // restart of the daemon, which gives up on its workers.
-        Err(e) if e.code() == Some("conflict") && e.to_string().contains("in state done") => {}
-        Err(e) => return refused_relay("the report", &e),
+    // The daemon takes the same report again, in case only its reply was lost.
+    let params = json!({"result": message});
+    if let Err(e) = call_patiently(&call, "report_result", &params, pause) {
+        return refused_relay("the report", &e);
     }
     let mut lost = Vec::new();
     for title in todos {
@@ -3404,31 +3401,28 @@ mod tests {
         let keys = keys.take();
         assert!(keys[0].is_string() && keys[0] == keys[1]);
 
-        // The first try got through, so the second finds the task done.
         let result = json!({"ryugu":"result","summary":"s","todos":["t"]});
-        let todos = std::cell::Cell::new(0);
-        let report = |state: &str| {
-            let tries = std::cell::Cell::new(0);
+        let methods = std::cell::RefCell::new(Vec::new());
+        let report = |second: Result<Value, ClientError>| {
+            let second = std::cell::Cell::new(Some(second));
             let call = |method: &str, _: Value| {
-                tries.set(tries.get() + 1);
-                if method == "add_todo" {
-                    todos.set(todos.get() + 1);
-                    Ok(json!({}))
-                } else if tries.get() == 1 {
-                    Err(ClientError::Disconnected)
-                } else {
-                    let why = format!("task in state {state} cannot accept a result");
-                    Err(refused("conflict", &why))
+                methods.borrow_mut().push(method.to_owned());
+                match methods.borrow().len() {
+                    1 => Err(ClientError::Disconnected),
+                    2 => second.take().unwrap(),
+                    _ => Ok(json!({})),
                 }
             };
-            relay_pi_message(result.clone(), call, Duration::ZERO).unwrap()
+            let sent = relay_pi_message(result.clone(), call, Duration::ZERO).unwrap();
+            (sent, methods.take())
         };
-        assert_eq!(report("done")["reported"], true);
-        assert_eq!(todos.get(), 1);
-        // A restarted daemon has given up on the task: nothing was kept.
-        let stopped = report("needs_attention");
-        assert!(stopped["stopped"].as_str().unwrap().contains("not taken"));
-        assert_eq!((stopped.get("reported"), todos.get()), (None, 1));
+        let (sent, methods) = report(Ok(json!({"repeated": true})));
+        assert_eq!(sent["reported"], true);
+        assert_eq!(methods, ["report_result", "report_result", "add_todo"]);
+        // As after a restart of the daemon, which has given up on the task.
+        let (sent, methods) = report(Err(refused("conflict", "task in state needs_attention")));
+        assert!(sent["stopped"].as_str().unwrap().contains("not taken"));
+        assert_eq!(methods, ["report_result", "report_result"]);
         // Only what the model can correct is an error.
         for message in [result, json!({"ryugu":"question","summary":"s"})] {
             let refused_with = |code: &str| {

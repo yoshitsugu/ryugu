@@ -2925,6 +2925,9 @@ fn handle_method(
                 .lock_store()
                 .report_result(attempt_id, worker_token, &result)
                 .map_err(store_err)?;
+            if receipt["repeated"] == true {
+                return Ok(receipt);
+            }
             if let Some(sender) = &daemon.digests
                 && digest::needed(&result)
             {

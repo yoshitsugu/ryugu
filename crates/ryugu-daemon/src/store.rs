@@ -6657,6 +6657,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(answer(&s)["completed"], true);
+        s.worker_exited(&claim.attempt_id, 0).unwrap();
+        s.received(id, &claim.attempt_id, &claim.capability)
+            .unwrap();
     }
 
     #[test]

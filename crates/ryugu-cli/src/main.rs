@@ -1317,13 +1317,15 @@ fn relay_pi_message(
 }
 
 /// What a failed call means to the worker: an error if the message is at
-/// fault, which it can correct, and otherwise that the relay `stopped`.
+/// fault, which it can correct, and otherwise that the relay `stopped`. If the
+/// daemon was `away`, it may have taken the message and only its reply is lost.
 fn refused_relay(what: &str, error: &ClientError) -> Result<Value, String> {
     // `InvalidProfile` is also how the client refuses a message too large.
     if error.code() == Some("invalid_argument") || matches!(error, ClientError::InvalidProfile(_)) {
         return Err(error.to_string());
     }
-    Ok(json!({"stopped": format!("{what} was not taken: {error}")}))
+    let stopped = format!("{what} was not taken: {error}");
+    Ok(json!({"stopped": stopped, "away": error.is_transport()}))
 }
 
 /// Waits for the operator's answer to a relayed question.
@@ -3381,7 +3383,8 @@ mod tests {
                 relay_pi_message(message.clone(), None, call, Duration::ZERO)
             };
             assert!(refused_with("invalid_argument").is_err());
-            assert!(refused_with("unauthorized").unwrap()["stopped"].is_string());
+            let stopped = refused_with("unauthorized").unwrap();
+            assert!(stopped["stopped"].is_string() && stopped["away"] == false);
         }
     }
 

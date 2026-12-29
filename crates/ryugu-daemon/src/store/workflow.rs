@@ -38,6 +38,8 @@ CREATE TABLE IF NOT EXISTS daily_cursor(
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_plan_per_action ON inbox_items(dedupe_key)
     WHERE kind='decision' AND dedupe_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS todos_by_key ON inbox_items(dedupe_key)
+    WHERE kind='todo' AND dedupe_key IS NOT NULL;
 ";
 
 impl Store {
@@ -200,7 +202,8 @@ impl Store {
     }
 
     pub fn received(&mut self, id: &str, attempt: &str, cap: &str) -> StoreResult<Value> {
-        self.verify_capability(attempt, cap)?;
+        // As the answer itself, its receipt may come just after the slot's release.
+        self.inbox_answer_authorized(id, Some(attempt), Some(cap))?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;

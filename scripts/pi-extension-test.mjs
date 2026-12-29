@@ -18,6 +18,9 @@ echo "$*|$said" >>"${calls}"
 case "$*|$said" in
   *--received*) exit 1 ;;
   *--request*) echo '{"answer":"late"}' ;;
+  *stopped*) echo '{"stopped":"no","away":false}' ;;
+  *away*) [ "$(grep -c away "${calls}")" = 1 ] && echo '{"stopped":"no","away":true}' && exit
+    echo '{"request_id":"q2"}'; echo '{"answer":"back"}' ;;
   *early*) [ "$(grep -c early "${calls}")" = 1 ] && exec sleep 9
     echo '{"request_id":"q1"}'; echo '{"answer":"found"}' ;;
   *waits*) echo '{"request_id":"q1"}'; exec sleep 9 ;;
@@ -64,14 +67,27 @@ const keys = () => [...readFileSync(calls, "utf8").matchAll(/--key (\S+)/g)].map
 let pi = session();
 await pi.interrupt(ask("early"));
 assert.match(await pi.say(wait), /found/);
-assert.equal(keys().length, 2);
-assert.equal(keys()[0], keys()[1]);
+assert.match(await pi.say({ summary: "early", ryugu: "question" }), /found/);
+assert.equal(keys().length, 3);
+assert.equal(new Set(keys()).size, 1);
 
 // A refused question does not take the place of the one that is open.
 pi = session();
 await pi.interrupt(ask("waits"));
 assert.match(await pi.say(ask("refused")), /not accepted \(why\)/);
+assert.equal(await pi.say(ask("stopped")), undefined);
 assert.match(await pi.say(wait), /late/);
+
+// One that Ryugu may have taken is asked for first, and then the other.
+pi = session();
+await pi.interrupt(ask("waits"));
+assert.equal(await pi.say(ask("away")), undefined);
+assert.match(await pi.say(wait), /back/);
+assert.equal(keys()[1], keys()[2]);
+await pi.emit("turn_start");
+assert.match(await pi.say(wait), /late/);
+await pi.emit("turn_start");
+assert.match(await pi.say(wait), /no question is waiting/);
 
 // Asked again after its answer, a question is a new one, even while Ryugu
 // does not know that the answer came.

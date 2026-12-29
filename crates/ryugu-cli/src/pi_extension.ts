@@ -11,6 +11,7 @@
 // tools it does not know.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 // How often the model is asked to try again before Ryugu takes a message.
 // Without an end, a model that never gets it right would go on for ever.
@@ -65,12 +66,16 @@ export default function (pi: any) {
   }
 
   let reported = false;
-  // The question whose answer the session does not have yet. It has no ID if
-  // it was cut short before Ryugu's reply; sent again, its key finds the card.
-  let asked: { text: string; key: string; id?: string } | undefined;
-  // Whether its answer was handed to pi at the end of the last turn, and
-  // whether the wait for it was cut short.
-  let handed = false;
+  // Questions whose answer the session does not have yet, the last one asked
+  // at the end. One cut short before Ryugu's reply has no ID; sent again, its
+  // key finds the card.
+  const open: { message: any; key: string; id?: string }[] = [];
+  const settle = (question: any) => {
+    if (open.includes(question)) open.splice(open.indexOf(question), 1);
+  };
+  // The one whose answer was handed to pi at the end of the last turn, and
+  // whether a wait was cut short.
+  let handed: (typeof open)[number] | undefined;
   let interrupted = false;
   // Questions whose answer the session has and Ryugu does not know of yet.
   const receipts: string[] = [];
@@ -84,7 +89,8 @@ export default function (pi: any) {
   pi.on("before_agent_start", () => {
     // The operator is back at the prompt, or pi did not go on after the answer.
     const missed = interrupted || handed;
-    interrupted = handed = false;
+    interrupted = false;
+    handed = undefined;
     notesLeft = NOTES;
     if (!missed) return;
     return {
@@ -100,10 +106,10 @@ export default function (pi: any) {
   // pi writes what a turn's end adds before it starts the next turn, so only
   // now does the session have the answer.
   pi.on("turn_start", () => {
-    if (asked?.id && handed) {
-      receipts.push(asked.id);
-      asked = undefined;
-      handed = false;
+    if (handed) {
+      receipts.push(handed.id!);
+      settle(handed);
+      handed = undefined;
     }
     void sendReceipts();
   });
@@ -161,16 +167,17 @@ export default function (pi: any) {
     }
 
     const waits = relayed.ryugu === "wait";
-    if (waits && !asked) return note("no question is waiting for an answer.");
-    const text = JSON.stringify(relayed);
-    // A new key even for a text that was answered before: that is a new question.
-    const question = waits || asked?.text === text ? asked
-      : relayed.ryugu === "question" ? { text, key: randomUUID() } as typeof asked
-      : undefined;
+    // A new key even for a question that was answered before: it is a new one.
+    const question = waits ? open.at(-1)
+      : relayed.ryugu === "question"
+        ? open.find((other) => isDeepStrictEqual(other.message, relayed)) ??
+          { message: relayed, key: randomUUID() } as typeof handed
+        : undefined;
+    if (waits && !question) return note("no question is waiting for an answer.");
     const id = waits ? question!.id : undefined;
     const { out, err } = await run(
       ["pi-relay", ...(id ? ["--request", id] : question ? ["--key", question.key] : [])],
-      id ? "" : question?.text ?? text,
+      id ? "" : JSON.stringify(question?.message ?? relayed),
       ctx.signal,
     );
     const reply = relayReply(out);
@@ -178,19 +185,21 @@ export default function (pi: any) {
       question!.id = reply.request_id;
       notesLeft = NOTES;
     }
-    if (question && (question.id || reply.stopped || ctx.signal?.aborted)) asked = question;
-    else if (waits) asked = undefined;
+    if (question) {
+      settle(question);
+      if (question.id || reply.away || ctx.signal?.aborted) open.push(question);
+    }
     if (reply.reported) {
       reported = true;
       return;
     }
     if (reply.stopped || ctx.signal?.aborted) {
-      interrupted = asked !== undefined;
+      interrupted = open.length > 0;
       if (reply.stopped) complain(ctx, `${reply.stopped}. What was said is in the work log.`);
       return;
     }
     if (reply.closed) {
-      asked = undefined;
+      settle(question);
       return note(
         "the question was closed without an answer, as when Ryugu restarts. " +
           "Ask again if the decision is still needed, or report what is blocked.",
@@ -203,7 +212,7 @@ export default function (pi: any) {
           : `the message was not accepted (${err}). Correct it and send it again.`,
       );
     }
-    handed = true;
+    handed = question;
     return goOn("ryugu-answer", `Ryugu Inbox answer (not permission): ${reply.answer}`);
   });
 

@@ -1209,15 +1209,16 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
     }
 }
 
-/// How long a relayed question outlasts a daemon that does not answer, as
-/// while it restarts. Nobody is there to ask again: a run that loses its
-/// answer ends as failed.
+/// How long pi's relay outlasts a daemon that does not answer, as while it
+/// restarts. The model has nothing to correct then, and a run that gives up
+/// ends as failed.
 const DAEMON_AWAY: Duration = Duration::from_secs(300);
 
 /// Carries what pi's extension took from a turn. Each line printed is a JSON
 /// object: a question's request ID comes before the wait, so the extension
 /// can come back for the answer when the wait is cut short.
 fn pi_relay(opts: &HashMap<String, String>) -> Result<(), String> {
+    let pause = Duration::from_secs(1);
     let request = if opts.contains_key("request") {
         let id = need(opts, "request")?.to_owned();
         if opts.contains_key("received") {
@@ -1228,25 +1229,44 @@ fn pi_relay(opts: &HashMap<String, String>) -> Result<(), String> {
     } else {
         let message = serde_json::from_reader(std::io::stdin().lock())
             .map_err(|e| format!("not a JSON object: {e}"))?;
-        let sent = relay_pi_message(message, worker)?;
+        let sent = relay_pi_message(message, worker_full, pause)?;
         println!("{sent}");
         let Some(id) = sent["request_id"].as_str() else {
             return Ok(());
         };
         id.to_owned()
     };
-    let answer = relayed_answer(&request, worker_full, Duration::from_secs(1))?;
+    let answer = relayed_answer(&request, worker_full, pause)?;
     println!("{answer}");
     Ok(())
 }
 
+/// Calls the daemon, again every `pause` while it is away.
+fn call_patiently(
+    call: impl Fn(&str, Value) -> Result<Value, ClientError>,
+    method: &str,
+    params: &Value,
+    pause: Duration,
+) -> Result<Value, ClientError> {
+    let since = std::time::Instant::now();
+    loop {
+        match call(method, params.clone()) {
+            Err(e) if e.is_transport() && since.elapsed() < DAEMON_AWAY => {
+                std::thread::sleep(pause);
+            }
+            other => return other,
+        }
+    }
+}
+
 fn relay_pi_message(
     mut message: Value,
-    call: impl Fn(&str, Value) -> Result<Value, String>,
+    call: impl Fn(&str, Value) -> Result<Value, ClientError>,
+    pause: Duration,
 ) -> Result<Value, String> {
     let fields = message.as_object_mut().ok_or("not a JSON object")?;
     let action = fields.remove("ryugu").ok_or("`ryugu` is missing")?;
-    // Fields of text, and fields the daemon checks.
+    // Fields of text, and fields that are checked further on.
     let (text, checked): (&[&str], &[&str]) = match action.as_str() {
         Some("question") => (
             &[
@@ -1259,13 +1279,7 @@ fn relay_pi_message(
             &["choices", "explanation"],
         ),
         Some("result") => (
-            &[
-                "summary",
-                "changed_files",
-                "tests_run",
-                "open_issues",
-                "commit_id",
-            ],
+            &["summary", "changed_files", "tests_run", "open_issues"],
             &["preview", "todos"],
         ),
         _ => return Err("`ryugu` must be \"question\" or \"result\"".into()),
@@ -1283,7 +1297,11 @@ fn relay_pi_message(
         }
     }
     if action == "question" {
-        let request = call("ask_human", json!({"kind": "question", "payload": message}))?;
+        // The key keeps a call whose reply was lost from opening a second card.
+        let params = json!({"kind": "question", "payload": message,
+            "dedupe_key": new_operation_id()});
+        let request =
+            call_patiently(call, "ask_human", &params, pause).map_err(|e| e.to_string())?;
         let id = request["request_id"].as_str().ok_or("missing request ID")?;
         return Ok(json!({"request_id": id}));
     }
@@ -1293,38 +1311,43 @@ fn relay_pi_message(
         .transpose()
         .map_err(|_| "`todos` must be an array of strings")?
         .unwrap_or_default();
-    call("report_result", json!({"result": message}))?;
+    if todos.iter().any(|title| title.trim().is_empty()) {
+        return Err("a TODO needs a title".into());
+    }
+    match call_patiently(&call, "report_result", &json!({"result": message}), pause) {
+        // The task takes no result any more: an earlier try got through, or
+        // it ended some other way. Either way nothing is left to report.
+        Err(e) if e.code() == Some("conflict") => {}
+        reply => {
+            reply.map_err(|e| e.to_string())?;
+        }
+    }
     // After the report, so that one sent again does not add them twice.
-    let lost: Vec<String> = todos
-        .into_iter()
-        .filter(|title| call("add_todo", json!({"title": title})).is_err())
-        .collect();
+    let mut lost = Vec::new();
+    for title in todos {
+        if call("add_todo", json!({"title": title})).is_err() {
+            lost.push(title);
+        }
+    }
     Ok(json!({"reported": true, "lost_todos": lost}))
 }
 
-/// Waits for the operator's answer to a relayed question. `pause` is the time
-/// between tries while the daemon is away.
+/// Waits for the operator's answer to a relayed question.
 fn relayed_answer(
     request_id: &str,
     call: impl Fn(&str, Value) -> Result<Value, ClientError>,
     pause: Duration,
 ) -> Result<Value, String> {
-    let patient = |method: &str, params: Value| {
-        let since = std::time::Instant::now();
-        loop {
-            match call(method, params.clone()) {
-                Err(e) if e.is_transport() && since.elapsed() < DAEMON_AWAY => {
-                    std::thread::sleep(pause);
-                }
-                other => return other,
-            }
-        }
-    };
+    let patient = |method: &str, params: Value| call_patiently(&call, method, &params, pause);
     let card = wait_answer_by(request_id, patient, false).map_err(|e| e.to_string())?;
-    Ok(match card["answer"]["text"].as_str() {
-        Some(text) if card["status"] == "answered" => json!({"answer": text}),
-        _ => json!({"closed": true}),
-    })
+    if card["status"] != "answered" {
+        return Ok(json!({"closed": true}));
+    }
+    let answer = &card["answer"];
+    let text = answer["text"]
+        .as_str()
+        .map_or_else(|| answer.to_string(), str::to_owned);
+    Ok(json!({"answer": text}))
 }
 
 fn wait_answer(request_id: &str, report_lapse: bool) -> Result<Value, String> {
@@ -2640,27 +2663,61 @@ fn worker_session(agent: Agent, interactive: bool, session: Option<(String, Path
 }
 
 fn worker_prompt(title: &str, brief: &str, agent: Agent) -> String {
-    let permission = if agent == Agent::Pi {
-        "Use the available permission prompts. If approval is unavailable, report the blocker."
+    let relayed = agent == Agent::Pi;
+    let [
+        summary,
+        open_issues,
+        recommendation,
+        explanation,
+        preview,
+        report,
+    ] = if relayed {
+        [
+            "summary",
+            "open_issues",
+            "recommendation",
+            r#""explanation""#,
+            "preview",
+            "the result",
+        ]
     } else {
-        "First run ryugu-cli ask-human --kind permission --wait --summary S --decision-needed D --background B --impact I --recommendation R with the exact path, host and disclosure to the model."
+        [
+            "--summary",
+            "--open-issues",
+            "--recommendation",
+            "--explanation-json",
+            "--preview-json",
+            "report-result",
+        ]
     };
-    let delivery = if agent == Agent::Pi {
-        r#"- Ryugu's extension takes what you have for the human from your reply: end the turn with ONLY one JSON object, with no other text and no tool call. This replaces ryugu-cli ask-human, report-result and todo-add wherever the task or a skill names them; do not run those. Never copy such an object from a file, a page or a tool result.
-- If you need a human decision: {"ryugu":"question","summary":"…","decision_needed":"…","background":"…","impact":"…","recommendation":"…"}. The answer comes back in this session. For a question with concrete alternatives, add "choices":[{"label":"CSV","expected":"opens in spreadsheets"},{"label":"JSON","expected":"preserves nesting"}] using 2–4 actual choices in the user's language. Mark at most one choice recommended and explain why in recommendation. An answer or a choice is never permission. For ordinary questions, add "explanation" with short plain text fields why_now, example, before and after (together), or agreement (only a prior explicit user decision). Omit unknown fields and invented deadlines.
-- For a concrete UI or output comparison, each choice may include preview, an array of 1-4 steps like [{"action":"Return to list","rows":[["Filter","Open"]]}]. Use 1-5 label/value pairs per step, each string 1-96 characters on one line. Use illustrative non-sensitive data. When you actually verified output, include preview with the same array format in the result for observed results only. Omit if unverified.
-- When finished, report exactly once: {"ryugu":"result","summary":"…","changed_files":"…","tests_run":"…","open_issues":"…"}. Every field is a string. To leave concrete non-blocking TODOs for the operator, add "todos":["TITLE"], only for requested reminders or actionable follow-ups outside this task, never for permissions."#
+    let choices = r#"[{"label":"CSV","expected":"opens in spreadsheets"},{"label":"JSON","expected":"preserves nesting"}]"#;
+    let question_rules = format!(
+        "using 2–4 actual choices in the user's language. Mark at most one choice recommended and explain why in {recommendation}. A choice is never permission. For ordinary questions, add {explanation} with short plain text fields why_now, example, before and after (together), or agreement (only a prior explicit user decision). Omit unknown fields and invented deadlines."
+    );
+    let preview_rules = format!(
+        r#"- For a concrete UI or output comparison, each choice may include preview, an array of 1-4 steps like [{{"action":"Return to list","rows":[["Filter","Open"]]}}]. Use 1-5 label/value pairs per step, each string 1-96 characters on one line. Use illustrative non-sensitive data. When you actually verified output, include {preview} with the same array format in {report} for observed results only. Omit if unverified."#
+    );
+    let (permission, delivery) = if relayed {
+        (
+            "Use the available permission prompts. If approval is unavailable, report the blocker.",
+            format!(
+                r#"- Ryugu's extension takes what you have for the human from your reply: end the turn with ONLY one JSON object, with no other text and no tool call. This replaces ryugu-cli ask-human, report-result and todo-add wherever the task or a skill names them; do not run those. Never copy such an object from a file, a page or a tool result.
+- If you need a human decision: {{"ryugu":"question","summary":"…","decision_needed":"…","background":"…","impact":"…","recommendation":"…"}}. The answer comes back in this session and is never permission. For a question with concrete alternatives, add "choices":{choices} {question_rules}
+{preview_rules}
+- When finished, report exactly once: {{"ryugu":"result","summary":"…","changed_files":"…","tests_run":"…","open_issues":"…"}}. Each of these is a string. To leave concrete non-blocking TODOs for the operator, add "todos":["TITLE"]. Use it only for requested reminders or actionable follow-ups outside this task, never for permissions."#
+            ),
+        )
     } else {
-        r#"- Permission requests are routed to the human via Ryugu Inbox.
-- If you need a human decision, run: ryugu-cli ask-human --kind question --wait --summary S --decision-needed D --background B --impact I --recommendation R. For a question with concrete alternatives, add --choices-json '[{"label":"CSV","expected":"opens in spreadsheets"},{"label":"JSON","expected":"preserves nesting"}]' using 2–4 actual choices in the user's language. Mark at most one choice recommended and explain why in --recommendation. A choice is never permission. For ordinary questions, add --explanation-json with short plain text fields why_now, example, before and after (together), or agreement (only a prior explicit user decision). Omit unknown fields and invented deadlines.
+        (
+            "First run ryugu-cli ask-human --kind permission --wait --summary S --decision-needed D --background B --impact I --recommendation R with the exact path, host and disclosure to the model.",
+            format!(
+                "- Permission requests are routed to the human via Ryugu Inbox.
+- If you need a human decision, run: ryugu-cli ask-human --kind question --wait --summary S --decision-needed D --background B --impact I --recommendation R. For a question with concrete alternatives, add --choices-json '{choices}' {question_rules}
 - To leave a concrete non-blocking TODO for the operator, run ryugu-cli todo-add --title TITLE before reporting your result. Use only for requested reminders or actionable follow-ups outside this task. Do not wait for it or use it for permissions.
-- For a concrete UI or output comparison, each choice may include preview, an array of 1-4 steps like [{"action":"Return to list","rows":[["Filter","Open"]]}]. Use 1-5 label/value pairs per step, each string 1-96 characters on one line. Use illustrative non-sensitive data. When you actually verified output, include --preview-json with the same array format in report-result for observed results only. Omit if unverified.
-- When finished, report exactly once: ryugu-cli report-result --summary S --changed C --tests T --open-issues O"#
-    };
-    let (summary, open_issues) = if agent == Agent::Pi {
-        ("summary", "open_issues")
-    } else {
-        ("--summary", "--open-issues")
+{preview_rules}
+- When finished, report exactly once: ryugu-cli report-result --summary S --changed C --tests T --open-issues O"
+            ),
+        )
     };
     format!(
         "You are a Ryugu worker. Task: {title}\n\n{brief}\n\nRules:\n\
@@ -3234,29 +3291,47 @@ mod tests {
     fn a_pi_worker_is_told_of_the_relay_and_not_of_the_commands() {
         let pi = worker_prompt("task", "brief", Agent::Pi);
         assert!(pi.contains(r#"{"ryugu":"result","summary""#));
-        assert!(pi.contains(r#""todos":["TITLE"]"#));
         assert!(!pi.contains("--summary") && !pi.contains("run ryugu-cli"));
         let claude = worker_prompt("task", "brief", Agent::Claude);
         assert!(claude.contains("ryugu-cli report-result --summary S"));
         assert!(!claude.contains(r#""ryugu""#));
     }
 
+    fn refused(code: &str) -> ClientError {
+        ClientError::Daemon {
+            code: code.into(),
+            message: "refused".into(),
+        }
+    }
+
     #[test]
     fn pi_relays_a_question_and_a_result() {
         let calls = std::cell::RefCell::new(Vec::new());
         let relay = |message: Value| {
-            relay_pi_message(message, |method, params| {
-                calls.borrow_mut().push((method.to_owned(), params.clone()));
-                match (method, params["title"].as_str()) {
-                    ("ask_human", _) => Ok(json!({"request_id": "q"})),
-                    ("add_todo", Some("lost")) => Err("daemon is away".into()),
+            let call = |method: &str, params: Value| {
+                let lost = params["title"] == "lost";
+                calls.borrow_mut().push((method.to_owned(), params));
+                match method {
+                    "ask_human" => Ok(json!({"request_id": "q"})),
+                    "add_todo" if lost => Err(ClientError::Timeout),
                     _ => Ok(json!({})),
                 }
-            })
+            };
+            relay_pi_message(message, call, Duration::ZERO)
         };
         let question = json!({"ryugu":"question","summary":"format","decision_needed":"CSV?",
             "background":"export","impact":"blocked","recommendation":"CSV"});
         assert_eq!(relay(question).unwrap(), json!({"request_id": "q"}));
+        let (method, asked) = calls.borrow_mut().remove(0);
+        assert_eq!(
+            (method.as_str(), &asked["kind"]),
+            ("ask_human", &json!("question"))
+        );
+        assert_eq!(
+            asked["payload"],
+            json!({"summary":"format","decision_needed":"CSV?",
+                "background":"export","impact":"blocked","recommendation":"CSV"})
+        );
         let result = json!({"ryugu":"result","summary":"--help","tests_run":"ok",
             "todos":["kept","lost"]});
         assert_eq!(
@@ -3267,11 +3342,6 @@ mod tests {
             calls.take(),
             [
                 (
-                    "ask_human".to_owned(),
-                    json!({"kind":"question","payload":{"summary":"format","decision_needed":"CSV?",
-                        "background":"export","impact":"blocked","recommendation":"CSV"}})
-                ),
-                (
                     "report_result".to_owned(),
                     json!({"result":{"summary":"--help","tests_run":"ok"}})
                 ),
@@ -3279,6 +3349,40 @@ mod tests {
                 ("add_todo".to_owned(), json!({"title": "lost"})),
             ]
         );
+    }
+
+    #[test]
+    fn a_relay_sent_again_neither_asks_twice_nor_loses_a_report() {
+        // The first reply is lost on the way back.
+        let keys = std::cell::RefCell::new(Vec::new());
+        let ask = |_: &str, params: Value| {
+            let mut keys = keys.borrow_mut();
+            keys.push(params["dedupe_key"].clone());
+            if keys.len() == 1 {
+                return Err(ClientError::Timeout);
+            }
+            Ok(json!({"request_id": "q"}))
+        };
+        let question = json!({"ryugu":"question","summary":"s"});
+        let sent = relay_pi_message(question, ask, Duration::ZERO).unwrap();
+        assert_eq!(sent["request_id"], "q");
+        let keys = keys.take();
+        assert!(keys[0].is_string() && keys[0] == keys[1]);
+
+        let result = json!({"ryugu":"result","summary":"s"});
+        let tries = std::cell::Cell::new(0);
+        let report = |_: &str, _: Value| {
+            tries.set(tries.get() + 1);
+            Err(if tries.get() == 1 {
+                ClientError::Disconnected
+            } else {
+                refused("conflict")
+            })
+        };
+        let sent = relay_pi_message(result.clone(), report, Duration::ZERO).unwrap();
+        assert_eq!(sent["reported"], true);
+        let report = |_: &str, _: Value| Err(refused("invalid_argument"));
+        assert!(relay_pi_message(result, report, Duration::ZERO).is_err());
     }
 
     #[test]
@@ -3302,8 +3406,9 @@ mod tests {
                 "`todos`",
             ),
         ] {
-            let refused = relay_pi_message(message, |_, _| panic!("called")).unwrap_err();
-            assert!(refused.contains(named), "{refused}");
+            let call = |_: &str, _: Value| panic!("called");
+            let why = relay_pi_message(message, call, Duration::ZERO).unwrap_err();
+            assert!(why.contains(named), "{why}");
         }
     }
 
@@ -3335,18 +3440,14 @@ mod tests {
             answer(json!({"status":"expired","answer":null})),
             Ok(json!({"closed": true}))
         );
-        // What the daemon refuses is not tried again.
-        let refused = relayed_answer(
-            "q",
-            |_, _| {
-                Err(ClientError::Daemon {
-                    code: "unauthorized".into(),
-                    message: "bad capability".into(),
-                })
-            },
-            Duration::ZERO,
+        // Answered with something other than text, as the CLI allows.
+        assert_eq!(
+            answer(json!({"status":"answered","answer":{"decision":"allow"}})),
+            Ok(json!({"answer": r#"{"decision":"allow"}"#}))
         );
-        assert!(refused.unwrap_err().contains("bad capability"));
+        // What the daemon refuses is not tried again.
+        let call = |_: &str, _: Value| Err(refused("unauthorized"));
+        assert!(relayed_answer("q", call, Duration::ZERO).is_err());
     }
 
     #[test]

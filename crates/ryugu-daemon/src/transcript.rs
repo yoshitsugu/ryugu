@@ -755,7 +755,7 @@ fn relayed_by_pi(text: &str) -> Option<String> {
     let text = text.trim();
     let text = text
         .strip_prefix("```")
-        .and_then(|rest| rest.strip_suffix("```")?.split_once('\n'))
+        .and_then(|rest| rest.strip_suffix("\n```")?.split_once('\n'))
         .map_or(text, |(_, body)| body);
     let mut fields = serde_json::from_str::<serde_json::Map<String, Value>>(text).ok()?;
     let action = fields.remove("ryugu")?;
@@ -766,7 +766,19 @@ fn relayed_by_pi(text: &str) -> Option<String> {
         Some(Value::String(summary)) => vec![summary],
         _ => return None,
     };
-    for (key, value) in &fields {
+    // In the order the worker is told to write them; the map has its own.
+    let order = [
+        "decision_needed",
+        "background",
+        "impact",
+        "changed_files",
+        "tests_run",
+        "open_issues",
+    ];
+    let known = order.iter().filter_map(|key| fields.remove_entry(*key));
+    let mut fields_in_order: Vec<(String, Value)> = known.collect();
+    fields_in_order.extend(fields);
+    for (key, value) in fields_in_order {
         let value = value
             .as_str()
             .map_or_else(|| value.to_string(), str::to_owned);
@@ -1775,13 +1787,15 @@ mod tests {
             });
             shown.collect::<Vec<_>>()
         };
-        let question = r#"{"ryugu":"question","summary":"Which format?","impact":"blocked"}"#;
+        let question = r#"{"ryugu":"question","summary":"Which format?",
+            "background":"export","choices":[],"decision_needed":"CSV?"}"#;
         assert_eq!(
             shown(&[says(question), custom("ryugu-answer", "Answer: CSV")].concat()),
             [
                 (
                     "assistant".to_owned(),
-                    "Which format?\nimpact: blocked".to_owned()
+                    "Which format?\ndecision_needed: CSV?\nbackground: export\nchoices: []"
+                        .to_owned()
                 ),
                 ("user".to_owned(), "Answer: CSV".to_owned()),
             ]

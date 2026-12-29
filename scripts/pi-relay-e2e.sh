@@ -2,24 +2,35 @@
 # The questions and the report of a pi worker, from the end of its turns to
 # the Inbox and back, with a fake pi that loads the real extension:
 # - a reply Ryugu cannot take, or refuses, comes back to the model
-# - the answer reaches the session, and only then counts as received
-# - the report completes the task and adds its TODOs
+# - the answer reaches the session, and the report completes the task and
+#   adds its TODOs
+# - an answer the session did not go on with is not marked as received
+# - a model that never writes a message is not asked for ever
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# As pi itself; from 22.18 on, node reads the extension's TypeScript.
+node -e 'const [a, b] = process.versions.node.split("."); process.exit(a > 22 || (a == 22 && b >= 18) ? 0 : 1)' ||
+  { echo "needs Node 22.18 or newer" >&2; exit 1; }
 BIN="$PWD/target/debug"
 STATE="$(mktemp -d /tmp/ryugu-pi-relay-e2e.XXXXXX)"
 export RYUGU_STATE_DIR="$STATE" RYUGU_SOCKET="$STATE/ryugu.sock"
-export HOME="$STATE/home" FAKE_PI_LOG="$STATE/fake-pi.log"
-export FAKE_PI_TURNS='[
-  "I will ask which format to use.",
-  "{\"ryugu\":\"question\",\"summary\":\"Which format?\"}",
-  "```json\n{\"ryugu\":\"question\",\"summary\":\"Which format?\",\"decision_needed\":\"CSV or JSON\",\"background\":\"export\",\"impact\":\"the export waits\",\"recommendation\":\"CSV\"}\n```",
-  "{\"ryugu\":\"result\",\"summary\":\"Exported\",\"tests\":\"ok\"}",
-  "{\"ryugu\":\"result\",\"summary\":\"Exported as CSV\",\"tests_run\":\"ok\",\"todos\":[\"Tell the readers\"]}",
-  "This turn must not come."
-]'
-mkdir -p "$STATE/bin" "$HOME"
-printf '#!/bin/sh\nexec node --no-warnings --experimental-strip-types "%s" "$@"\n' \
+export HOME="$STATE/home" FAKE_PI_LOGS="$STATE/fake-pi"
+export FAKE_PI_TURNS='{
+  "asks": [
+    "I will ask which format to use.",
+    "{\"ryugu\":\"question\",\"summary\":\"Which format?\"}",
+    "```json\n{\"ryugu\":\"question\",\"summary\":\"Which format?\",\"decision_needed\":\"CSV or JSON\",\"background\":\"export\",\"impact\":\"the export waits\",\"recommendation\":\"CSV\"}\n```",
+    "{\"ryugu\":\"result\",\"summary\":\"Exported\",\"tests\":\"ok\"}",
+    "{\"ryugu\":\"result\",\"summary\":\"Exported as CSV\",\"tests_run\":\"ok\",\"todos\":[\"Tell the readers\"]}",
+    "This turn must not come."
+  ],
+  "stops-at-answer": [
+    "{\"ryugu\":\"question\",\"summary\":\"Which color?\",\"decision_needed\":\"Red or blue\",\"background\":\"b\",\"impact\":\"i\",\"recommendation\":\"r\"}"
+  ],
+  "only-talks": ["one", "two", "three", "four", "This turn must not come."]
+}'
+mkdir -p "$STATE/bin" "$HOME" "$FAKE_PI_LOGS"
+printf '#!/bin/sh\nexec node --no-warnings "%s" "$@"\n' \
   "$PWD/scripts/fake-pi.mjs" >"$STATE/bin/pi"
 chmod +x "$STATE/bin/pi"
 export PATH="$STATE/bin:$BIN:$PATH"
@@ -33,8 +44,10 @@ CLI="$BIN/ryugu-cli"
 
 fail() {
   echo "$1" >&2
-  $CLI status; $CLI inbox; $CLI events --since 0
-  cat "$STATE/daemon.log" "$FAKE_PI_LOG" "$STATE"/logs/* || true
+  $CLI status || true
+  $CLI inbox || true
+  $CLI events --since 0 || true
+  tail -n +1 "$STATE/daemon.log" "$FAKE_PI_LOGS"/* "$STATE"/logs/* || true
   exit 1
 }
 has() { grep -qF -- "$1" <<<"$2"; }
@@ -48,23 +61,34 @@ wait_for() {
 inbox() { $CLI inbox; }
 status() { $CLI status; }
 events() { $CLI events --since 0; }
-session() { cat "$FAKE_PI_LOG"; }
+request() { grep -oE 'req_[0-9a-f]+' <<<"$($CLI inbox)" | head -1; }
 
-$CLI enqueue --title "pi task" --brief "Export the data." >/dev/null
+ASKS="$($CLI enqueue --title asks --brief "Export the data.")"
 wait_for "Which format?" inbox
-has "nothing was delivered" "$(session)" || fail "a reply without a message was not returned"
-has "decision_needed is required" "$(session)" || fail "a refused question was not returned"
-REQ="$($CLI inbox | grep -oE 'req_[0-9a-f]+' | head -1)"
-if has "answer_received" "$(events)"; then fail "received before it was answered"; fi
-$CLI answer --request "$REQ" --revision 1 --text "CSV で"
-
-wait_for " done " status
-wait_for "Tell the readers" inbox
+SESSION="$(cat "$FAKE_PI_LOGS/asks.log")"
+has "nothing was delivered" "$SESSION" || fail "a reply without a message was not returned"
+has "decision_needed is required" "$SESSION" || fail "a refused question was not returned"
+$CLI answer --request "$(request)" --revision 1 --text "CSV で"
+wait_for "$ASKS done" status
 wait_for "answer_received" events
-LOG="$(session)"
-has "Ryugu Inbox answer (not permission): CSV で" "$LOG" || fail "the answer did not reach the session"
-has 'unknown field `tests`' "$LOG" || fail "a refused report was not returned"
-if has "must not come" "$LOG"; then fail "the session went on after its report"; fi
-[ "$(grep -c '"said"' "$FAKE_PI_LOG")" = "$(grep -c 'of-another-extension' "$FAKE_PI_LOG")" ] ||
+wait_for "Tell the readers" inbox
+SESSION="$(cat "$FAKE_PI_LOGS/asks.log")"
+has "Ryugu Inbox answer (not permission): CSV で" "$SESSION" ||
+  fail "the answer did not reach the session"
+has 'unknown field `tests`' "$SESSION" || fail "a refused report was not returned"
+if has "must not come" "$SESSION"; then fail "the session went on after its report"; fi
+[ "$(grep -c '"said"' <<<"$SESSION")" = "$(grep -c 'of-another-extension' <<<"$SESSION")" ] ||
   fail "another extension's entry was dropped"
+
+$CLI todo-done --request "$(request)" --revision 1
+STOPS="$($CLI enqueue --title stops-at-answer --brief "b")"
+wait_for "Which color?" inbox
+$CLI answer --request "$(request)" --revision 1 --text "blue"
+wait_for "$STOPS failed" status
+has "blue" "$(cat "$FAKE_PI_LOGS/stops-at-answer.log")" || fail "the second answer did not come"
+[ "$(events | grep -c answer_received)" = 1 ] || fail "received by a session that did not go on"
+
+TALKS="$($CLI enqueue --title only-talks --brief "b")"
+wait_for "$TALKS failed" status
+[ "$(grep -c '"said"' "$FAKE_PI_LOGS/only-talks.log")" = 4 ] || fail "asked again more than 3 times"
 echo "PI RELAY E2E OK"

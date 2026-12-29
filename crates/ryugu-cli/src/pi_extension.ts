@@ -11,7 +11,8 @@
 // tools it does not know.
 import { spawn } from "node:child_process";
 
-// Notes in a row that ask the model for a message Ryugu can take.
+// How often the model is asked to try again before Ryugu takes a message.
+// Without an end, a model that never gets it right would go on for ever.
 const NOTES = 3;
 
 /** The one JSON object `text` holds, with or without a code fence around it. */
@@ -42,15 +43,15 @@ export default function (pi: any) {
   const cli = process.env.RYUGU_CLI ?? "ryugu-cli";
   const interactive = process.env.RYUGU_PI_INTERACTIVE === "1";
   const run = (args: string[], input: string, signal?: AbortSignal) =>
-    new Promise<{ ok: boolean; out: string; err: string }>((done) => {
+    new Promise<{ out: string; err: string }>((done) => {
       // Not inherited: stderr would draw over pi's own screen.
       const child = spawn(cli, args, { signal, stdio: ["pipe", "pipe", "pipe"] });
       let out = "";
       let err = "";
       child.stdout.setEncoding("utf8").on("data", (chunk) => (out += chunk));
       child.stderr.setEncoding("utf8").on("data", (chunk) => (err += chunk));
-      child.on("error", (error) => done({ ok: false, out, err: err || String(error) }));
-      child.on("close", (code) => done({ ok: code === 0, out, err: err.trim() }));
+      child.on("error", (error) => done({ out, err: err || String(error) }));
+      child.on("close", () => done({ out, err: err.trim() }));
       child.stdin.on("error", () => {});
       child.stdin.end(input);
     });
@@ -62,19 +63,24 @@ export default function (pi: any) {
   }
 
   let reported = false;
-  // The question whose answer the session does not have yet, and whether the
-  // answer was handed to pi at the end of the last turn.
+  // The question whose answer the session does not have yet.
   let asked: string | undefined;
+  // Whether its answer was handed to pi at the end of the last turn, and
+  // whether the wait for it was cut short.
   let handed = false;
-  let notes = NOTES;
+  let interrupted = false;
+  let notesLeft = NOTES;
 
   // pi's notices go nowhere without a screen; stderr is in the run's output.
   const complain = (ctx: any, text: string) =>
     ctx.hasUI ? ctx.ui.notify(`Ryugu: ${text}`, "error") : console.error(`Ryugu: ${text}`);
 
   pi.on("before_agent_start", () => {
-    handed = false;
-    if (!asked) return;
+    // The operator is back at the prompt, or pi did not go on after the answer.
+    const missed = interrupted || handed;
+    interrupted = handed = false;
+    notesLeft = NOTES;
+    if (!missed) return;
     return {
       message: {
         customType: "ryugu-note",
@@ -109,7 +115,7 @@ export default function (pi: any) {
       entries: [...event.entries, { type: "custom_message", customType, content, display: true }],
     });
     const note = (text: string) => {
-      if (notes-- > 0) return goOn("ryugu-note", `Ryugu: ${text}`);
+      if (notesLeft-- > 0) return goOn("ryugu-note", `Ryugu: ${text}`);
       complain(ctx, text);
     };
 
@@ -131,17 +137,23 @@ export default function (pi: any) {
 
     const waits = relayed.ryugu === "wait";
     if (waits && !asked) return note("no question is waiting for an answer.");
-    const { ok, out, err } = await run(
+    const { out, err } = await run(
       waits ? ["pi-relay", "--request", asked!] : ["pi-relay"],
       waits ? "" : JSON.stringify(relayed),
       ctx.signal,
     );
     const reply = relayReply(out);
-    asked = reply.request_id ?? asked;
-    if (ctx.signal?.aborted) return;
+    if (reply.request_id) {
+      asked = reply.request_id;
+      notesLeft = NOTES;
+    }
     if (reply.reported) {
       reported = true;
       for (const title of reply.lost_todos) complain(ctx, `could not add the TODO "${title}".`);
+      return;
+    }
+    if (ctx.signal?.aborted) {
+      interrupted = asked !== undefined;
       return;
     }
     if (reply.closed) {
@@ -156,7 +168,6 @@ export default function (pi: any) {
           : `the message was not accepted (${err}). Correct it and send it again.`,
       );
     }
-    notes = NOTES;
     handed = true;
     return goOn("ryugu-answer", `Ryugu Inbox answer (not permission): ${reply.answer}`);
   });

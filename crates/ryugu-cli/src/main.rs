@@ -3431,12 +3431,12 @@ mod tests {
         assert_eq!((stopped.get("reported"), todos.get()), (None, 1));
         // Only what the model can correct is an error.
         for message in [result, json!({"ryugu":"question","summary":"s"})] {
-            let send = |code: &str| {
+            let refused_with = |code: &str| {
                 let call = |_: &str, _: Value| Err(refused(code, "why"));
                 relay_pi_message(message.clone(), call, Duration::ZERO)
             };
-            assert!(send("invalid_argument").is_err());
-            assert!(send("unauthorized").unwrap()["stopped"].is_string());
+            assert!(refused_with("invalid_argument").is_err());
+            assert!(refused_with("unauthorized").unwrap()["stopped"].is_string());
         }
     }
 

@@ -1309,29 +1309,12 @@ fn relay_pi_message(
         let id = request["request_id"].as_str().ok_or("missing request ID")?;
         return Ok(json!({"request_id": id}));
     }
-    let todos: Vec<String> = fields
-        .remove("todos")
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|_| "`todos` must be an array of strings")?
-        .unwrap_or_default();
-    if todos.iter().any(|title| title.trim().is_empty()) {
-        return Err("a TODO needs a title".into());
-    }
     // The daemon takes the same report again, in case only its reply was lost.
     let params = json!({"result": message});
-    if let Err(e) = call_patiently(&call, "report_result", &params, pause) {
-        return refused_relay("the report", &e);
+    match call_patiently(call, "report_result", &params, pause) {
+        Ok(_) => Ok(json!({"reported": true})),
+        Err(e) => refused_relay("the report", &e),
     }
-    let mut lost = Vec::new();
-    for title in todos {
-        // A report sent again brings its TODOs along; the key keeps them single.
-        let params = json!({"title": title, "dedupe_key": title});
-        if call_patiently(&call, "add_todo", &params, pause).is_err() {
-            lost.push(title);
-        }
-    }
-    Ok(json!({"reported": true, "lost_todos": lost}))
 }
 
 /// What a failed call means to the worker: an error if the message is at
@@ -3335,13 +3318,8 @@ mod tests {
         let calls = std::cell::RefCell::new(Vec::new());
         let relay = |message: Value| {
             let call = |method: &str, params: Value| {
-                let lost = params["title"] == "lost";
                 calls.borrow_mut().push((method.to_owned(), params));
-                match method {
-                    "ask_human" => Ok(json!({"request_id": "q"})),
-                    "add_todo" if lost => Err(refused("unauthorized", "finished attempt")),
-                    _ => Ok(json!({})),
-                }
+                Ok(json!({"request_id": "q"}))
             };
             relay_pi_message(message, call, Duration::ZERO)
         };
@@ -3358,28 +3336,14 @@ mod tests {
             json!({"summary":"format","decision_needed":"CSV?",
                 "background":"export","impact":"blocked","recommendation":"CSV"})
         );
-        let result = json!({"ryugu":"result","summary":"--help","tests_run":"ok",
-            "todos":["kept","lost"]});
-        assert_eq!(
-            relay(result).unwrap(),
-            json!({"reported": true, "lost_todos": ["lost"]})
-        );
+        let result = json!({"ryugu":"result","summary":"--help","tests_run":"ok","todos":["t"]});
+        assert_eq!(relay(result).unwrap(), json!({"reported": true}));
         assert_eq!(
             calls.take(),
-            [
-                (
-                    "report_result".to_owned(),
-                    json!({"result":{"summary":"--help","tests_run":"ok"}})
-                ),
-                (
-                    "add_todo".to_owned(),
-                    json!({"title": "kept", "dedupe_key": "kept"})
-                ),
-                (
-                    "add_todo".to_owned(),
-                    json!({"title": "lost", "dedupe_key": "lost"})
-                ),
-            ]
+            [(
+                "report_result".to_owned(),
+                json!({"result":{"summary":"--help","tests_run":"ok","todos":["t"]}})
+            )]
         );
     }
 
@@ -3401,28 +3365,17 @@ mod tests {
         let keys = keys.take();
         assert!(keys[0].is_string() && keys[0] == keys[1]);
 
-        let result = json!({"ryugu":"result","summary":"s","todos":["t"]});
-        let methods = std::cell::RefCell::new(Vec::new());
+        let result = json!({"ryugu":"result","summary":"s"});
         let report = |second: Result<Value, ClientError>| {
-            let second = std::cell::Cell::new(Some(second));
-            let call = |method: &str, _: Value| {
-                methods.borrow_mut().push(method.to_owned());
-                match methods.borrow().len() {
-                    1 => Err(ClientError::Disconnected),
-                    2 => second.take().unwrap(),
-                    _ => Ok(json!({})),
-                }
-            };
-            let sent = relay_pi_message(result.clone(), call, Duration::ZERO).unwrap();
-            (sent, methods.take())
+            let replies = std::cell::RefCell::new(vec![second, Err(ClientError::Disconnected)]);
+            let call = |_: &str, _: Value| replies.borrow_mut().pop().unwrap();
+            relay_pi_message(result.clone(), call, Duration::ZERO).unwrap()
         };
-        let (sent, methods) = report(Ok(json!({"repeated": true})));
-        assert_eq!(sent["reported"], true);
-        assert_eq!(methods, ["report_result", "report_result", "add_todo"]);
+        let sent = report(Ok(json!({"repeated": true})));
+        assert_eq!(sent, json!({"reported": true}));
         // As after a restart of the daemon, which has given up on the task.
-        let (sent, methods) = report(Err(refused("conflict", "task in state needs_attention")));
+        let sent = report(Err(refused("conflict", "task in state needs_attention")));
         assert!(sent["stopped"].as_str().unwrap().contains("not taken"));
-        assert_eq!(methods, ["report_result", "report_result"]);
         // Only what the model can correct is an error.
         for message in [result, json!({"ryugu":"question","summary":"s"})] {
             let refused_with = |code: &str| {
@@ -3449,10 +3402,6 @@ mod tests {
             (
                 json!({"ryugu":"result","summary":["wrong type"]}),
                 "`summary`",
-            ),
-            (
-                json!({"ryugu":"result","summary":"s","todos":"t"}),
-                "`todos`",
             ),
         ] {
             let call = |_: &str, _: Value| panic!("called");

@@ -64,15 +64,16 @@ export default function (pi: any) {
   }
 
   let reported = false;
-  // The question whose answer the session does not have yet.
-  let asked: string | undefined;
+  // The question whose answer the session does not have yet. It has no ID if
+  // it was cut short before Ryugu's reply; Ryugu knows the same text again.
+  let asked: { text: string; id?: string } | undefined;
   // Whether its answer was handed to pi at the end of the last turn, and
   // whether the wait for it was cut short.
   let handed = false;
   let interrupted = false;
   // Questions whose answer the session has and Ryugu does not know of yet.
   const receipts: string[] = [];
-  let sending = false;
+  let sending = Promise.resolve();
   let notesLeft = NOTES;
 
   // pi's notices go nowhere without a screen; stderr is in the run's output.
@@ -98,23 +99,21 @@ export default function (pi: any) {
   // pi writes what a turn's end adds before it starts the next turn, so only
   // now does the session have the answer.
   pi.on("turn_start", () => {
-    if (asked && handed) {
-      receipts.push(asked);
+    if (asked?.id && handed) {
+      receipts.push(asked.id);
       asked = undefined;
       handed = false;
     }
     void sendReceipts();
   });
-  const sendReceipts = async () => {
-    if (sending) return;
-    sending = true;
-    while (receipts.length > 0) {
-      const { ok } = await run(["pi-relay", "--request", receipts[0], "--received"], "");
-      if (!ok) break;
-      receipts.shift();
-    }
-    sending = false;
-  };
+  const sendReceipts = () =>
+    (sending = sending.then(async () => {
+      while (receipts.length > 0) {
+        const { ok } = await run(["pi-relay", "--request", receipts[0], "--received"], "");
+        if (!ok) break;
+        receipts.shift();
+      }
+    }));
 
   pi.on("turn_end", async (event: any, ctx: any) => {
     const { message } = event;
@@ -159,20 +158,33 @@ export default function (pi: any) {
     }
 
     const waits = relayed.ryugu === "wait";
+    const asks = relayed.ryugu === "question";
     if (waits && !asked) return note("no question is waiting for an answer.");
+    if (asks) asked = { text: JSON.stringify(relayed) };
+    const id = waits ? asked!.id : undefined;
+    if ((asks || waits) && !id && receipts.length > 0) {
+      const aborted = new Promise((done) =>
+        ctx.signal?.addEventListener("abort", done, { once: true }));
+      await Promise.race([sendReceipts(), aborted]);
+      // The same question asked once more would get its old answer.
+      if (receipts.length > 0) {
+        interrupted = true;
+        if (!ctx.signal?.aborted) complain(ctx, "the question was not sent, since Ryugu does not reply.");
+        return;
+      }
+    }
     const { out, err } = await run(
-      waits ? ["pi-relay", "--request", asked!] : ["pi-relay"],
-      waits ? "" : JSON.stringify(relayed),
+      id ? ["pi-relay", "--request", id] : ["pi-relay"],
+      id ? "" : waits ? asked!.text : JSON.stringify(relayed),
       ctx.signal,
     );
     const reply = relayReply(out);
     if (reply.request_id) {
-      asked = reply.request_id;
+      asked!.id = reply.request_id;
       notesLeft = NOTES;
     }
     if (reply.reported) {
       reported = true;
-      for (const title of reply.lost_todos) complain(ctx, `could not add the TODO "${title}".`);
       return;
     }
     if (reply.stopped || ctx.signal?.aborted) {
@@ -188,11 +200,13 @@ export default function (pi: any) {
       );
     }
     if (reply.answer === undefined) {
-      return note(
-        waits || reply.request_id
-          ? `the wait for the answer failed (${err}). End a turn with only {"ryugu":"wait"} to wait again.`
-          : `the message was not accepted (${err}). Correct it and send it again.`,
-      );
+      if (waits || asks) {
+        if (asked!.id) {
+          return note(`the wait for the answer failed (${err}). End a turn with only {"ryugu":"wait"} to wait again.`);
+        }
+        asked = undefined;
+      }
+      return note(`the message was not accepted (${err}). Correct it and send it again.`);
     }
     handed = true;
     return goOn("ryugu-answer", `Ryugu Inbox answer (not permission): ${reply.answer}`);

@@ -2519,15 +2519,12 @@ impl Store {
         attempt: &str,
         capability: &str,
         title: &str,
-        dedupe_key: Option<&str>,
     ) -> StoreResult<Value> {
         let task = self.verify_capability(attempt, capability)?;
         let Some(space) = self.task_space(&task)? else {
             return rejected("not_found", "worker task not found");
         };
-        // The item has no attempt to scope the key.
-        let key = dedupe_key.map(|key| format!("{attempt}:{key}"));
-        self.add_todo_once(&space, title, None, key.as_deref())
+        self.add_todo(&space, title, None)
     }
 
     fn validate_todo_payload(payload: &Value) -> StoreResult<()> {
@@ -2692,16 +2689,6 @@ impl Store {
         title: &str,
         extra: Option<&Value>,
     ) -> StoreResult<Value> {
-        self.add_todo_once(space, title, extra, None)
-    }
-
-    fn add_todo_once(
-        &mut self,
-        space: &SpaceId,
-        title: &str,
-        extra: Option<&Value>,
-        dedupe_key: Option<&str>,
-    ) -> StoreResult<Value> {
         let title = title.trim();
         if title.is_empty() {
             return rejected("invalid_argument", "TODO title is required");
@@ -2731,7 +2718,7 @@ impl Store {
         // Outside the insert's transaction: the store is the only
         // connection and is held by `&mut self` across both calls.
         Self::require_free_external_ids(&self.conn, space, &payload, None)?;
-        self.open_inbox_item(Some(space), None, None, "todo", &payload, dedupe_key)
+        self.open_inbox_item(Some(space), None, None, "todo", &payload, None)
     }
 
     /// `fields` may set or clear (null) any of `TODO_FIELDS`, set `title`,
@@ -3089,13 +3076,12 @@ impl Store {
         }
         if let Some(key) = dedupe_key {
             // The caller may not have seen the first call's reply. A worker's
-            // question that was answered since still has an answer to pick up,
-            // and a TODO that was closed since is not added again.
+            // question that was answered since still has an answer to pick up.
             let existing: Option<String> = tx
                 .query_row(
                     "SELECT request_id FROM inbox_items WHERE dedupe_key=?1
                      AND attempt_id IS ?2 AND space_id IS ?3 AND kind=?4
-                     AND (status='open' OR kind='todo' OR (kind='question'
+                     AND (status='open' OR (kind='question'
                           AND attempt_id IS NOT NULL AND status='answered'
                           AND received_at IS NULL))
                      ORDER BY status='open' DESC, created_at DESC LIMIT 1",
@@ -3112,6 +3098,28 @@ impl Store {
                 return Ok(json!({"request_id": id, "deduplicated": true}));
             }
         }
+        let request_id = Self::insert_inbox_item(
+            &tx,
+            item_space.as_ref(),
+            task_id,
+            attempt_id,
+            kind,
+            payload,
+            dedupe_key,
+        )?;
+        tx.commit()?;
+        Ok(json!({"request_id": request_id, "deduplicated": false}))
+    }
+
+    fn insert_inbox_item(
+        tx: &rusqlite::Transaction,
+        space: Option<&SpaceId>,
+        task_id: Option<&str>,
+        attempt_id: Option<&str>,
+        kind: &str,
+        payload: &Value,
+        dedupe_key: Option<&str>,
+    ) -> StoreResult<String> {
         let request_id = new_id("req");
         let now = now_secs();
         tx.execute(
@@ -3126,7 +3134,7 @@ impl Store {
                 payload.to_string(),
                 dedupe_key,
                 now,
-                item_space.as_ref().map(SpaceId::as_str)
+                space.map(SpaceId::as_str)
             ],
         )?;
         if let Some(a) = attempt_id {
@@ -3141,7 +3149,7 @@ impl Store {
             )?;
         }
         Self::event(
-            &tx,
+            tx,
             "inbox_opened",
             &json!({
                 "request_id": request_id,
@@ -3150,8 +3158,31 @@ impl Store {
                 "title": payload.get("summary"),
             }),
         )?;
-        tx.commit()?;
-        Ok(json!({"request_id": request_id, "deduplicated": false}))
+        Ok(request_id)
+    }
+
+    /// Adds the TODOs of a report. One sent again brings them along again, maybe
+    /// after the worker moved to another space or the operator closed them.
+    fn add_reported_todos(
+        tx: &rusqlite::Transaction,
+        space: &SpaceId,
+        attempt_id: &str,
+        titles: &[String],
+    ) -> StoreResult<()> {
+        for title in titles {
+            let title = title.trim();
+            let key = format!("{attempt_id}:{title}");
+            let known: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM inbox_items WHERE kind='todo' AND dedupe_key=?1)",
+                [&key],
+                |r| r.get(0),
+            )?;
+            if !known {
+                let payload = json!({"summary": title});
+                Self::insert_inbox_item(tx, Some(space), None, None, "todo", &payload, Some(&key))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn inbox_answer(&self, request_id: &str) -> StoreResult<Value> {
@@ -3330,6 +3361,8 @@ impl Store {
         Ok(())
     }
 
+    /// `result.todos`, titles for the operator's TODO list, is added with the
+    /// report and not kept as a part of it.
     pub fn report_result(
         &mut self,
         attempt_id: &str,
@@ -3351,6 +3384,21 @@ impl Store {
                 _ => return rejected("invalid_argument", format!("result.{field} is required")),
             }
         }
+        let mut result = result.clone();
+        let todos: Vec<String> = result
+            .as_object_mut()
+            .and_then(|fields| fields.remove("todos"))
+            .map_or(Ok(Vec::new()), serde_json::from_value)
+            .map_err(|_| {
+                let why = "result.todos must be an array of strings";
+                StoreError::Rejected("invalid_argument", why.into())
+            })?;
+        if todos.iter().any(|title| title.trim().is_empty()) {
+            return rejected("invalid_argument", "a TODO needs a title");
+        }
+        let space = self
+            .task_space(&task_id)?
+            .unwrap_or_else(SpaceId::default_space);
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3364,9 +3412,11 @@ impl Store {
         // The worker did not see the reply to this very report.
         if cur == TaskStatus::Done
             && stored.is_some_and(|stored| {
-                serde_json::from_str::<Value>(&stored).is_ok_and(|stored| stored == *result)
+                serde_json::from_str::<Value>(&stored).is_ok_and(|stored| stored == result)
             })
         {
+            Self::add_reported_todos(&tx, &space, attempt_id, &todos)?;
+            tx.commit()?;
             return Ok(json!({"ok": true, "task_id": task_id, "repeated": true}));
         }
         if !cur.can_transition_to(TaskStatus::Done) {
@@ -3385,6 +3435,7 @@ impl Store {
              WHERE attempt_id=?1 AND status='open'",
             [attempt_id],
         )?;
+        Self::add_reported_todos(&tx, &space, attempt_id, &todos)?;
         // A clean collection run has nothing to review: what it found is
         // already on the TODO list. One that reports open issues (a
         // source it could not read) or never handed candidates over
@@ -6759,17 +6810,14 @@ mod tests {
         let work = space(&mut s, "Work");
         enqueue_in(&mut s, &work, "check");
         let c = s.claim_next().unwrap().unwrap();
-        assert!(
-            s.add_worker_todo(&c.attempt_id, "wrong", "no", None)
-                .is_err()
-        );
-        s.add_worker_todo(&c.attempt_id, &c.capability, "Review notes", None)
+        assert!(s.add_worker_todo(&c.attempt_id, "wrong", "no").is_err());
+        s.add_worker_todo(&c.attempt_id, &c.capability, "Review notes")
             .unwrap();
         s.report_result(&c.attempt_id, &c.capability, &json!({"summary":"ok"}))
             .unwrap();
         s.worker_exited(&c.attempt_id, 0).unwrap();
         assert!(
-            s.add_worker_todo(&c.attempt_id, &c.capability, "too late", None)
+            s.add_worker_todo(&c.attempt_id, &c.capability, "too late")
                 .is_err()
         );
         assert_eq!(s.snapshot(&d()).unwrap()["inbox"], json!([]));
@@ -7087,20 +7135,42 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_todo_sent_again_is_added_once() {
+    fn a_report_brings_its_todos_once() {
         let mut s = Store::open_in_memory().unwrap();
+        let work = space(&mut s, "Work");
         enqueue(&mut s, "t");
         let c = s.claim_next().unwrap().unwrap();
-        let add = |s: &mut Store, key: Option<&str>| {
-            let added = s.add_worker_todo(&c.attempt_id, &c.capability, "Tell them", key);
-            added.unwrap()["request_id"].as_str().unwrap().to_owned()
+        let report = |s: &mut Store, todos: Value| {
+            let result = json!({"summary": "s", "todos": todos});
+            s.report_result(&c.attempt_id, &c.capability, &result)
         };
-        let first = add(&mut s, Some("k"));
-        assert_eq!(add(&mut s, Some("k")), first);
-        s.answer_inbox(&first, 1, &json!({"done": true}), "operator")
+        for wrong in [json!("one"), json!(["one", " "])] {
+            assert!(report(&mut s, wrong).is_err());
+        }
+        let titles = |s: &Store, space: &SpaceId| {
+            let snapshot = s.snapshot(space).unwrap();
+            let inbox = snapshot["inbox"].as_array().unwrap().iter();
+            let mut titles: Vec<_> = inbox.map(|i| i["payload"]["summary"].clone()).collect();
+            titles.sort_by_cached_key(Value::to_string);
+            titles
+        };
+        assert!(titles(&s, &d()).is_empty());
+        report(&mut s, json!(["one", "two"])).unwrap();
+        assert_eq!(titles(&s, &d()), ["one", "two"]);
+        let snapshot = s.snapshot(&d()).unwrap();
+        assert!(snapshot["tasks"][0]["result"].get("todos").is_none());
+        let closed = snapshot["inbox"][0]["request_id"].as_str().unwrap();
+        s.answer_inbox(closed, 1, &json!({"done": true}), "operator")
             .unwrap();
-        assert_eq!(add(&mut s, Some("k")), first);
-        assert_ne!(add(&mut s, None), first);
+        // The worker may have moved before it sends the report again.
+        let worker: String = s
+            .conn
+            .query_row("SELECT worker_id FROM tasks", [], |r| r.get(0))
+            .unwrap();
+        s.move_worker(&worker, &work).unwrap();
+        report(&mut s, json!(["one", "two", "three"])).unwrap();
+        assert_eq!(titles(&s, &d()).len(), 1);
+        assert_eq!(titles(&s, &work), ["three"]);
     }
 
     #[test]

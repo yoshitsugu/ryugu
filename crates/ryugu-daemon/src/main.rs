@@ -2638,11 +2638,9 @@ fn handle_method(
                         "worker TODOs do not support extended fields".into(),
                     ));
                 }
-                let attempt = param_str(params, "attempt_id")?;
-                let dedupe = params.get("dedupe_key").and_then(Value::as_str);
                 return daemon
                     .lock_store()
-                    .add_worker_todo(attempt, worker_token, title, dedupe)
+                    .add_worker_todo(param_str(params, "attempt_id")?, worker_token, title)
                     .map_err(store_err);
             }
             let space = param_space(daemon, params)?;

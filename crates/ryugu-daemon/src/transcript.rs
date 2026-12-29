@@ -576,9 +576,7 @@ pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
             continue;
         }
         let entry = match serde_json::from_str::<Value>(text) {
-            Ok(entry) if entry["type"] == "message" || entry["type"] == "compaction" => {
-                from_pi(&entry)
-            }
+            Ok(entry) if is_pi(&entry) => from_pi(&entry),
             Ok(entry) if entry["payload"].is_object() => {
                 if let Some(call) = codex_failed(&entry) {
                     out.push(json!({
@@ -676,6 +674,13 @@ pub fn parse(bytes: &[u8], base: u64) -> Vec<Value> {
     out
 }
 
+fn is_pi(entry: &Value) -> bool {
+    matches!(
+        entry["type"].as_str(),
+        Some("message" | "compaction" | "custom_message")
+    )
+}
+
 /// A pi entry in the shape Claude Code writes, so that both are read alike.
 fn from_pi(entry: &Value) -> Value {
     let shaped = |role: &Value, content: Value| {
@@ -687,6 +692,18 @@ fn from_pi(entry: &Value) -> Value {
         let mut summary = shaped(&json!("user"), entry["summary"].clone());
         summary["isCompactSummary"] = json!(true);
         return summary;
+    }
+    if entry["type"] == "custom_message" {
+        // What Ryugu's own extension said to the worker, such as the answer
+        // to a question. Other extensions' messages are theirs to show.
+        let ours = entry["customType"]
+            .as_str()
+            .is_some_and(|kind| kind.starts_with("ryugu-"));
+        return if ours {
+            shaped(&json!("user"), entry["content"].clone())
+        } else {
+            Value::Null
+        };
     }
     let message = &entry["message"];
     let content = &message["content"];
@@ -713,6 +730,11 @@ fn from_pi(entry: &Value) -> Value {
                         "type": "tool_use", "id": block["id"],
                         "name": block["name"], "input": block["arguments"],
                     }),
+                    Some("text") => {
+                        let text = block["text"].as_str().unwrap_or_default();
+                        let text = relayed_by_pi(text).unwrap_or_else(|| text.to_owned());
+                        json!({"type": "text", "text": text})
+                    }
                     _ => block.clone(),
                 })
                 .collect();
@@ -724,6 +746,33 @@ fn from_pi(entry: &Value) -> Value {
         }
         _ => shaped(&message["role"], content.clone()),
     }
+}
+
+/// The question or report that ends a pi worker's turn as one JSON object,
+/// as lines to read. It may have been refused, so the work log can be the only
+/// place that has it.
+fn relayed_by_pi(text: &str) -> Option<String> {
+    let text = text.trim();
+    let text = text
+        .strip_prefix("```")
+        .and_then(|rest| rest.strip_suffix("```")?.split_once('\n'))
+        .map_or(text, |(_, body)| body);
+    let mut fields = serde_json::from_str::<serde_json::Map<String, Value>>(text).ok()?;
+    let action = fields.remove("ryugu")?;
+    if action != "question" && action != "result" {
+        return None;
+    }
+    let mut lines = match fields.remove("summary") {
+        Some(Value::String(summary)) => vec![summary],
+        _ => return None,
+    };
+    for (key, value) in &fields {
+        let value = value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned);
+        lines.push(format!("{key}: {value}"));
+    }
+    Some(lines.join("\n"))
 }
 
 /// A Codex entry in the shape Claude Code writes. `None` for what is not a
@@ -1705,6 +1754,48 @@ mod tests {
         assert_eq!(entries[3]["id"], entries[4]["tool_use_id"]);
         assert_eq!(entries[4]["is_error"], true);
         assert_eq!(entries[0]["ts"], "2026-12-28T07:22:12.149Z");
+    }
+
+    #[test]
+    fn what_a_pi_worker_relays_reads_as_text() {
+        let says = |text: &str| {
+            line(&json!({"type":"message","message":{"role":"assistant",
+                "content":[{"type":"text","text":text}]}}))
+        };
+        let custom = |kind: &str, text: &str| {
+            line(&json!({"type":"custom_message","customType":kind,"content":text,"display":true}))
+        };
+        let shown = |text: &str| {
+            let entries = parse(text.as_bytes(), 0);
+            let shown = entries.iter().map(|e| {
+                (
+                    e["kind"].as_str().unwrap().to_owned(),
+                    e["text"].as_str().unwrap().to_owned(),
+                )
+            });
+            shown.collect::<Vec<_>>()
+        };
+        let question = r#"{"ryugu":"question","summary":"Which format?","impact":"blocked"}"#;
+        assert_eq!(
+            shown(&[says(question), custom("ryugu-answer", "Answer: CSV")].concat()),
+            [
+                (
+                    "assistant".to_owned(),
+                    "Which format?\nimpact: blocked".to_owned()
+                ),
+                ("user".to_owned(), "Answer: CSV".to_owned()),
+            ]
+        );
+        let fenced = "```json\n{\"ryugu\":\"result\",\"summary\":\"Done\",\"todos\":[\"a\"]}\n```";
+        assert_eq!(
+            shown(&says(fenced)),
+            [("assistant".to_owned(), "Done\ntodos: [\"a\"]".to_owned())]
+        );
+        // Not a message for Ryugu, or not from its extension.
+        for text in [r#"{"summary":"s"}"#, r#"{"ryugu":"wait"}"#, "Done."] {
+            assert_eq!(shown(&says(text))[0].1, text);
+        }
+        assert!(shown(&custom("other", "x")).is_empty());
     }
 
     /// Lines in the forms Codex 0.180.0 writes, cut to the keys in use. The

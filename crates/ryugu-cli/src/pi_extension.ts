@@ -3,77 +3,174 @@
 // call (it lets reading and workspace writes through and takes the rest
 // to the Ryugu Inbox), and tells Ryugu when an interactive session
 // starts and when it has nothing left to do.
+//
+// It also carries the worker's questions and its report, which end a turn
+// as one JSON object (`worker_prompt` in main.rs tells the model so). They
+// are not a command or a tool: a confined shell may reach neither Ryugu's
+// socket nor its credentials, and an extension that confines pi may refuse
+// tools it does not know.
 import { spawn } from "node:child_process";
+
+// Notes in a row that ask the model for a message Ryugu can take.
+const NOTES = 3;
+
+/** The one JSON object `text` holds, with or without a code fence around it. */
+function relayMessage(text: string): any {
+  const fenced = /^```\w*\n([\s\S]*)\n```$/.exec(text.trim());
+  try {
+    const message = JSON.parse(fenced ? fenced[1] : text);
+    return message?.ryugu === undefined ? undefined : message;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The JSON objects `pi-relay` printed, one a line, as one. */
+function relayReply(out: string): any {
+  const reply = {};
+  for (const line of out.split("\n")) {
+    try {
+      Object.assign(reply, JSON.parse(line));
+    } catch {
+      // A wait cut short may leave half a line.
+    }
+  }
+  return reply;
+}
 
 export default function (pi: any) {
   const cli = process.env.RYUGU_CLI ?? "ryugu-cli";
+  const interactive = process.env.RYUGU_PI_INTERACTIVE === "1";
   const run = (args: string[], input: string, signal?: AbortSignal) =>
-    new Promise<string>((done) => {
-      // stderr would draw over pi's own screen.
-      const child = spawn(cli, args, { signal, stdio: ["pipe", "pipe", "ignore"] });
+    new Promise<{ ok: boolean; out: string; err: string }>((done) => {
+      // Not inherited: stderr would draw over pi's own screen.
+      const child = spawn(cli, args, { signal, stdio: ["pipe", "pipe", "pipe"] });
       let out = "";
+      let err = "";
       child.stdout.setEncoding("utf8").on("data", (chunk) => (out += chunk));
-      child.on("error", () => done(""));
-      child.on("close", (code) => done(code === 0 ? out : ""));
+      child.stderr.setEncoding("utf8").on("data", (chunk) => (err += chunk));
+      child.on("error", (error) => done({ ok: false, out, err: err || String(error) }));
+      child.on("close", (code) => done({ ok: code === 0, out, err: err.trim() }));
       child.stdin.on("error", () => {});
       child.stdin.end(input);
     });
 
-  if (process.env.RYUGU_PI_INTERACTIVE === "1") {
+  if (interactive) {
     pi.on("session_start", () => run(["session-start-hook", "--agent", "pi"], "{}"));
     // Not agent_end: pi may still retry or take a queued message.
     pi.on("agent_settled", () => run(["stop-hook"], "{}"));
   }
 
   let reported = false;
+  // The question whose answer the session does not have yet, and whether the
+  // answer was handed to pi at the end of the last turn.
+  let asked: string | undefined;
+  let handed = false;
+  let notes = NOTES;
+
+  // pi's notices go nowhere without a screen; stderr is in the run's output.
+  const complain = (ctx: any, text: string) =>
+    ctx.hasUI ? ctx.ui.notify(`Ryugu: ${text}`, "error") : console.error(`Ryugu: ${text}`);
+
+  pi.on("before_agent_start", () => {
+    handed = false;
+    if (!asked) return;
+    return {
+      message: {
+        customType: "ryugu-note",
+        content: "Ryugu: the wait for your last question was interrupted. " +
+          'End a turn with only {"ryugu":"wait"} to get its Inbox answer, unless it is settled by now.',
+        display: true,
+      },
+    };
+  });
+
+  // pi writes what a turn's end adds before it starts the next turn, so only
+  // now does the session have the answer.
+  pi.on("turn_start", () => {
+    if (!asked || !handed) return;
+    void run(["pi-relay", "--request", asked, "--received"], "");
+    asked = undefined;
+    handed = false;
+  });
+
   pi.on("turn_end", async (event: any, ctx: any) => {
     const { message } = event;
-    if (reported || ctx.signal?.aborted || event.outcome !== "completed" ||
-        message.role !== "assistant" || message.stopReason !== "stop" ||
-        event.toolResults.length > 0) return;
+    if (reported || ctx.signal?.aborted || message.role !== "assistant" ||
+        message.stopReason !== "stop" || event.toolResults.length > 0) return;
+    if (event.outcome === undefined) {
+      complain(ctx, "questions and reports need pi 0.87 or newer.");
+      return;
+    }
+    if (event.outcome !== "completed") return;
 
-    const blocks = message.content.filter((block: any) => block.type !== "thinking");
-    if (blocks.length !== 1 || blocks[0].type !== "text") return;
-    const text = blocks[0].text;
-    let action;
-    try {
-      action = JSON.parse(text)?.ryugu;
-    } catch {
-      return;
-    }
-    if (action !== "question" && action !== "result") return;
-
-    const output = await run(["pi-relay"], text, ctx.signal);
-    if (ctx.signal?.aborted) return;
-    if (!output) {
-      ctx.ui.notify("Ryugu could not confirm delivery. Check the Inbox and task status.", "error");
-      return;
-    }
-    if (action === "result") {
-      reported = true;
-      return;
-    }
-    return {
+    const goOn = (customType: string, content: string) => ({
       continue: true,
-      entries: [{
-        type: "custom_message",
-        customType: "ryugu-answer",
-        content: "Ryugu Inbox answer (not permission): " + JSON.parse(output),
-        display: true,
-      }],
+      entries: [...event.entries, { type: "custom_message", customType, content, display: true }],
+    });
+    const note = (text: string) => {
+      if (notes-- > 0) return goOn("ryugu-note", `Ryugu: ${text}`);
+      complain(ctx, text);
     };
+
+    const text = message.content
+      .filter((block: any) => block.type === "text")
+      .map((block: any) => block.text)
+      .join("\n");
+    const relayed = relayMessage(text);
+    if (!relayed) {
+      // At its prompt a session may just be talking with the operator. A run
+      // without one ends here, and as failed if nothing was reported.
+      if (event.continue || ctx.hasPendingMessages() ||
+          (interactive && !text.includes('"ryugu"'))) return;
+      return note(
+        "nothing was delivered. End the turn with only one valid JSON object, " +
+          "a question or the result, as your rules describe.",
+      );
+    }
+
+    const waits = relayed.ryugu === "wait";
+    if (waits && !asked) return note("no question is waiting for an answer.");
+    const { ok, out, err } = await run(
+      waits ? ["pi-relay", "--request", asked!] : ["pi-relay"],
+      waits ? "" : JSON.stringify(relayed),
+      ctx.signal,
+    );
+    const reply = relayReply(out);
+    asked = reply.request_id ?? asked;
+    if (ctx.signal?.aborted) return;
+    if (reply.reported) {
+      reported = true;
+      for (const title of reply.lost_todos) complain(ctx, `could not add the TODO "${title}".`);
+      return;
+    }
+    if (reply.closed) {
+      asked = undefined;
+      return note("the question was closed without an answer. Go on without one, or report what is blocked.");
+    }
+    if (reply.answer === undefined) {
+      return note(
+        waits || reply.request_id
+          ? `the question is in the Inbox, but its answer could not be read (${err}). ` +
+            'End a turn with only {"ryugu":"wait"} to wait for it again.'
+          : `the message was not accepted (${err}). Correct it and send it again.`,
+      );
+    }
+    notes = NOTES;
+    handed = true;
+    return goOn("ryugu-answer", `Ryugu Inbox answer (not permission): ${reply.answer}`);
   });
 
   if (process.env.RYUGU_PI_APPROVALS === "0") return;
 
   pi.on("tool_call", async (event: any, ctx: any) => {
-    const answer = await run(
+    const { out } = await run(
       ["permission-hook", "--agent", "pi"],
       JSON.stringify({ tool_name: event.toolName, tool_input: event.input, cwd: ctx.cwd }),
     );
     let reply: any;
     try {
-      reply = JSON.parse(answer);
+      reply = JSON.parse(out);
     } catch {
       // No answer is no approval.
     }

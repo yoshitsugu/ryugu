@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub mod agents;
 mod domain;
 pub mod skills;
+pub mod transcript;
 
 pub use domain::{
     Alternative, AttemptId, DailyTime, DecisionPlan, DetailConfig, DetailSection, DomainError,

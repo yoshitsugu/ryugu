@@ -884,6 +884,11 @@ Keep text, accents, and diff colors in the shared palette in
   unseen result, because the status mark beside it is already green when
   the work is done. Selection wins over the amber bar. A seen result is
   dimmed, except while selected.
+- In a worker's work log, an open permission request of the space shown is
+  the one block framed in amber (1px, 4px radius). It shows the action,
+  background, impact and proposal, then Today's note and Deny and Allow once,
+  left-aligned, and is answered in place. Only the background is muted.
+  Allow once is red as in the detail pane; Deny stays neutral.
 
 ### Clipping
 

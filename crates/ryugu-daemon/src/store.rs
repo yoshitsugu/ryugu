@@ -477,6 +477,23 @@ impl WorkerLimitSetting {
     }
 }
 
+/// The run a worker started last. `failed` is whether its task is `failed`,
+/// not one cancelled or left for the user. `handle` is `None` before the run
+/// is spawned and once its Rex block is closed.
+#[derive(Debug)]
+pub struct LastRun {
+    pub attempt_id: String,
+    pub failed: bool,
+    pub handle: Option<String>,
+    /// Its Rex block is gone, and what it printed with it.
+    pub closed: bool,
+    /// Why it ended, as in why it could not be spawned.
+    pub exit_reason: Option<String>,
+    /// As [`Store::set_attempt_tool`] was given it; `None` for runs from
+    /// before that.
+    pub tool: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Claim {
     pub task_id: String,
@@ -911,6 +928,7 @@ impl Store {
             "ALTER TABLE manager_turns ADD COLUMN placement_host TEXT NOT NULL DEFAULT 'local'",
             "ALTER TABLE attempts ADD COLUMN interactive INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE attempts ADD COLUMN session_started_at INTEGER",
+            "ALTER TABLE attempts ADD COLUMN tool TEXT",
         ] {
             let _ = conn.execute(migration, []);
         }
@@ -3424,6 +3442,16 @@ impl Store {
         Ok(())
     }
 
+    /// Records the tool a run starts, since the configuration can change
+    /// later.
+    pub fn set_attempt_tool(&mut self, attempt_id: &str, tool: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE attempts SET tool=?2 WHERE id=?1",
+            params![attempt_id, tool],
+        )?;
+        Ok(())
+    }
+
     /// Only an interactive `claude-worker` installs the hook that calls
     /// this, so it also marks the attempt interactive when the daemon could
     /// not tell from the worker command (a wrapper script, for example).
@@ -4680,6 +4708,34 @@ impl Store {
         Ok(json!({"attempt_id": attempt_id, "handle": handle, "state": state}))
     }
 
+    /// The run the worker started last, which a retry of an older task can
+    /// be: the order of the queue does not tell.
+    pub fn last_run(&self, worker_id: &str) -> StoreResult<Option<LastRun>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT a.id, t.status='failed', a.backend_handle,
+                        EXISTS (SELECT 1 FROM worker_blocks b
+                                WHERE b.attempt_id=a.id AND b.kind='agent'
+                                  AND b.state='closed'),
+                        a.exit_reason, a.tool
+                 FROM attempts a JOIN tasks t ON t.id=a.task_id
+                 WHERE t.worker_id=?1 ORDER BY a.started_at DESC, a.rowid DESC LIMIT 1",
+                [worker_id],
+                |r| {
+                    Ok(LastRun {
+                        attempt_id: r.get(0)?,
+                        failed: r.get(1)?,
+                        handle: r.get(2)?,
+                        closed: r.get(3)?,
+                        exit_reason: r.get(4)?,
+                        tool: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     pub fn worker_diff_context(&self, worker_id: &str) -> StoreResult<Value> {
         let context = self.worker_context(worker_id)?;
         let row = self
@@ -4751,8 +4807,8 @@ impl Store {
         }))
     }
 
-    /// What the conversation view needs besides the transcript itself:
-    /// where the worker runs and its Claude Code session, and with
+    /// What the work log needs besides the transcript itself: where the
+    /// worker runs and its tool's session, and with
     /// `history` the Ryugu side of its history (tasks and the questions and
     /// permissions they raised), oldest first as the conversation is read.
     pub fn worker_transcript_context(&self, worker_id: &str, history: bool) -> StoreResult<Value> {
@@ -5804,7 +5860,8 @@ impl Store {
                     a.branch, a.base_commit, t.worker_id,
                     t.seen_revision >= t.revision, a.started_at, a.ended_at,
                     i.request_id,json_extract(i.payload_json,'$.summary'),json_extract(i.answer_json,'$.text'),d.expected,
-                    a.backend_handle GLOB 'rex:*', (SELECT body FROM manager_digests WHERE attempt_id=a.id)
+                    a.backend_handle GLOB 'rex:*', (SELECT body FROM manager_digests WHERE attempt_id=a.id),
+                    a.interactive
              FROM tasks t
              LEFT JOIN attempts a ON a.task_id = t.id
                   AND a.attempt_no = (SELECT MAX(attempt_no) FROM attempts WHERE task_id = t.id)
@@ -5842,6 +5899,7 @@ impl Store {
                         Some(id) => json!({
                             "attempt_id": id,
                             "rex_terminal":r.get::<_,Option<bool>>(26)?,
+                            "interactive":r.get::<_,bool>(28)?,
                             "started_at":r.get::<_,i64>(20)?,
                             "ended_at":r.get::<_,Option<i64>>(21)?,
                             "attempt_no": r.get::<_, Option<i64>>(12)?,
@@ -6897,6 +6955,11 @@ mod tests {
         s.cancel_task(&t).unwrap();
         s.fail_spawn(&claim.operation_id, &claim.attempt_id, "spawn failed")
             .unwrap();
+        s.set_attempt_tool(&claim.attempt_id, "vibe").unwrap();
+        let last = s.last_run(&claim.worker_id).unwrap().unwrap();
+        assert_eq!(last.tool.as_deref(), Some("vibe"));
+        assert_eq!(last.exit_reason.as_deref(), Some("spawn failed"));
+        assert!(last.handle.is_none() && !last.closed);
         let snap = s.snapshot(&d()).unwrap();
         assert_eq!(snap["tasks"][0]["status"], "cancelled");
         assert_eq!(snap["reserved_slots"], 0);
@@ -8547,6 +8610,7 @@ mod tests {
         let c = standby(&mut s);
         let snap = s.snapshot(&d()).unwrap();
         assert_eq!(snap["tasks"][0]["attempt"]["rex_terminal"], true);
+        assert_eq!(snap["tasks"][0]["attempt"]["interactive"], true);
         assert_eq!(snap["reserved_slots"], 0);
         assert_eq!(snap["workers"][0]["standby"], true);
         assert_eq!(
@@ -8556,6 +8620,38 @@ mod tests {
         );
         s.end_standby(&c.task_id).unwrap();
         assert_eq!(s.finished_interactive_blocks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_last_run_says_when_its_block_is_closed() {
+        let mut s = Store::open_in_memory().unwrap();
+        let c = kept_interactive_claim(&mut s);
+        let run = |s: &Store| s.last_run(&c.worker_id).unwrap().unwrap();
+        let first = run(&s);
+        assert_eq!(
+            (first.attempt_id.as_str(), first.failed),
+            (&*c.attempt_id, false)
+        );
+        assert!(first.handle.is_some() && !first.closed);
+        s.conn
+            .execute("UPDATE worker_blocks SET state='closed'", [])
+            .unwrap();
+        assert!(run(&s).closed);
+        // A retry is the last run, and says that the task failed.
+        s.conn
+            .execute_batch(&format!(
+                "UPDATE tasks SET status='failed';
+                 INSERT INTO attempts (id, task_id, attempt_no, state, capability_hash,
+                                       started_at, slot_released_at)
+                 SELECT 'att_later', task_id, 2, 'exited', 'x', started_at + 1, started_at + 2
+                 FROM attempts WHERE id='{}';",
+                c.attempt_id
+            ))
+            .unwrap();
+        let last = run(&s);
+        assert_eq!((last.attempt_id.as_str(), last.failed), ("att_later", true));
+        assert!(last.handle.is_none() && !last.closed);
+        assert!(s.last_run("w_none").unwrap().is_none());
     }
 
     #[test]

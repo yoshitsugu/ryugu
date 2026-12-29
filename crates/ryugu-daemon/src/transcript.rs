@@ -1809,7 +1809,7 @@ mod tests {
         for text in [r#"{"summary":"s"}"#, r#"{"ryugu":"wait"}"#, "Done."] {
             assert_eq!(shown(&says(text))[0].1, text);
         }
-        assert!(shown(&custom("other", "x")).is_empty());
+        assert_eq!(shown(&custom("other", "x")).len(), 0);
     }
 
     /// Lines in the forms Codex 0.180.0 writes, cut to the keys in use. The

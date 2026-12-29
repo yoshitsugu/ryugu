@@ -17,7 +17,7 @@ const NOTES = 3;
 
 /** The one JSON object `text` holds, with or without a code fence around it. */
 function relayMessage(text: string): any {
-  const fenced = /^```\w*\n([\s\S]*)\n```$/.exec(text.trim());
+  const fenced = /^```[^\n]*\n([\s\S]*)\n```$/.exec(text.trim());
   try {
     const message = JSON.parse(fenced ? fenced[1] : text);
     return message?.ryugu === undefined ? undefined : message;
@@ -43,15 +43,16 @@ export default function (pi: any) {
   const cli = process.env.RYUGU_CLI ?? "ryugu-cli";
   const interactive = process.env.RYUGU_PI_INTERACTIVE === "1";
   const run = (args: string[], input: string, signal?: AbortSignal) =>
-    new Promise<{ out: string; err: string }>((done) => {
+    new Promise<{ ok: boolean; out: string; err: string }>((done) => {
       // Not inherited: stderr would draw over pi's own screen.
       const child = spawn(cli, args, { signal, stdio: ["pipe", "pipe", "pipe"] });
       let out = "";
       let err = "";
       child.stdout.setEncoding("utf8").on("data", (chunk) => (out += chunk));
       child.stderr.setEncoding("utf8").on("data", (chunk) => (err += chunk));
-      child.on("error", (error) => done({ out, err: err || String(error) }));
-      child.on("close", () => done({ out, err: err.trim() }));
+      child.on("error", (error) => (err ||= String(error)));
+      // Not at an error: what the child printed before an abort still comes.
+      child.on("close", (code) => done({ ok: code === 0, out, err: err.trim() }));
       child.stdin.on("error", () => {});
       child.stdin.end(input);
     });
@@ -69,6 +70,9 @@ export default function (pi: any) {
   // whether the wait for it was cut short.
   let handed = false;
   let interrupted = false;
+  // Questions whose answer the session has and Ryugu does not know of yet.
+  const receipts: string[] = [];
+  let sending = false;
   let notesLeft = NOTES;
 
   // pi's notices go nowhere without a screen; stderr is in the run's output.
@@ -94,17 +98,29 @@ export default function (pi: any) {
   // pi writes what a turn's end adds before it starts the next turn, so only
   // now does the session have the answer.
   pi.on("turn_start", () => {
-    if (!asked || !handed) return;
-    void run(["pi-relay", "--request", asked, "--received"], "");
-    asked = undefined;
-    handed = false;
+    if (asked && handed) {
+      receipts.push(asked);
+      asked = undefined;
+      handed = false;
+    }
+    void sendReceipts();
   });
+  const sendReceipts = async () => {
+    if (sending) return;
+    sending = true;
+    while (receipts.length > 0) {
+      const { ok } = await run(["pi-relay", "--request", receipts[0], "--received"], "");
+      if (!ok) break;
+      receipts.shift();
+    }
+    sending = false;
+  };
 
   pi.on("turn_end", async (event: any, ctx: any) => {
     const { message } = event;
-    if (reported || ctx.signal?.aborted || message.role !== "assistant" ||
-        message.stopReason !== "stop" || event.toolResults.length > 0) return;
+    if (ctx.signal?.aborted || message.role !== "assistant") return;
     if (event.outcome === undefined) {
+      if (event.toolResults.length > 0) return;
       complain(ctx, "questions and reports need pi 0.87 or newer.");
       return;
     }
@@ -124,11 +140,18 @@ export default function (pi: any) {
       .map((block: any) => block.text)
       .join("\n");
     const relayed = relayMessage(text);
+    if (reported) {
+      if (relayed) complain(ctx, "this task was reported already, so nothing was delivered.");
+      return;
+    }
+    if (event.toolResults.length > 0) {
+      return relayed && note("nothing was delivered, since the turn also called a tool. Send it in a turn of its own.");
+    }
     if (!relayed) {
       // At its prompt a session may just be talking with the operator. A run
       // without one ends here, and as failed if nothing was reported.
       if (event.continue || ctx.hasPendingMessages() ||
-          (interactive && !text.includes('"ryugu"'))) return;
+          (interactive && !/"ryugu"\s*:/.test(text))) return;
       return note(
         "nothing was delivered. End the turn with only one valid JSON object, " +
           "a question or the result, as your rules describe.",
@@ -152,19 +175,22 @@ export default function (pi: any) {
       for (const title of reply.lost_todos) complain(ctx, `could not add the TODO "${title}".`);
       return;
     }
-    if (ctx.signal?.aborted) {
+    if (reply.stopped || ctx.signal?.aborted) {
       interrupted = asked !== undefined;
+      if (reply.stopped) complain(ctx, `${reply.stopped}. What was said is in the work log.`);
       return;
     }
     if (reply.closed) {
       asked = undefined;
-      return note("the question was closed without an answer. Go on without one, or report what is blocked.");
+      return note(
+        "the question was closed without an answer, as when Ryugu restarts. " +
+          "Ask again if the decision is still needed, or report what is blocked.",
+      );
     }
     if (reply.answer === undefined) {
       return note(
         waits || reply.request_id
-          ? `the question is in the Inbox, but its answer could not be read (${err}). ` +
-            'End a turn with only {"ryugu":"wait"} to wait for it again.'
+          ? `the wait for the answer failed (${err}). End a turn with only {"ryugu":"wait"} to wait again.`
           : `the message was not accepted (${err}). Correct it and send it again.`,
       );
     }

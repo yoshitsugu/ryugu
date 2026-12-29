@@ -6,6 +6,8 @@
 #   adds its TODOs
 # - an answer the session did not go on with is not marked as received
 # - a model that never writes a message is not asked for ever
+# - after a restart of the daemon, which gives up on its workers, neither the
+#   question nor the report is taken for delivered
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # As pi itself; from 22.18 on, node reads the extension's TypeScript.
@@ -27,6 +29,10 @@ export FAKE_PI_TURNS='{
   "stops-at-answer": [
     "{\"ryugu\":\"question\",\"summary\":\"Which color?\",\"decision_needed\":\"Red or blue\",\"background\":\"b\",\"impact\":\"i\",\"recommendation\":\"r\"}"
   ],
+  "restarted": [
+    "{\"ryugu\":\"question\",\"summary\":\"Which size?\",\"decision_needed\":\"S or L\",\"background\":\"b\",\"impact\":\"i\",\"recommendation\":\"r\"}",
+    "{\"ryugu\":\"result\",\"summary\":\"Done in L\",\"todos\":[\"Not without the report\"]}"
+  ],
   "only-talks": ["one", "two", "three", "four", "This turn must not come."]
 }'
 mkdir -p "$STATE/bin" "$HOME" "$FAKE_PI_LOGS"
@@ -34,13 +40,16 @@ printf '#!/bin/sh\nexec node --no-warnings "%s" "$@"\n' \
   "$PWD/scripts/fake-pi.mjs" >"$STATE/bin/pi"
 chmod +x "$STATE/bin/pi"
 export PATH="$STATE/bin:$BIN:$PATH"
-"$BIN/ryugu-daemon" --state-dir "$STATE" --socket "$RYUGU_SOCKET" \
-  --worker-cmd-json "[\"$BIN/ryugu-cli\",\"worker\",\"--agent\",\"pi\"]" \
-  2>"$STATE/daemon.log" &
-DAEMON_PID=$!
-trap 'kill $DAEMON_PID 2>/dev/null || true' EXIT
-for _ in $(seq 1 50); do [ -S "$RYUGU_SOCKET" ] && break; sleep 0.1; done
 CLI="$BIN/ryugu-cli"
+start_daemon() {
+  "$BIN/ryugu-daemon" --state-dir "$STATE" --socket "$RYUGU_SOCKET" \
+    --worker-cmd-json "[\"$BIN/ryugu-cli\",\"worker\",\"--agent\",\"pi\"]" \
+    2>>"$STATE/daemon.log" &
+  DAEMON_PID=$!
+  for _ in $(seq 1 50); do $CLI status >/dev/null 2>&1 && break; sleep 0.1; done
+}
+start_daemon
+trap 'kill $DAEMON_PID 2>/dev/null || true' EXIT
 
 fail() {
   echo "$1" >&2
@@ -91,4 +100,16 @@ has "blue" "$(cat "$FAKE_PI_LOGS/stops-at-answer.log")" || fail "the second answ
 TALKS="$($CLI enqueue --title only-talks --brief "b")"
 wait_for "$TALKS failed" status
 [ "$(grep -c '"said"' "$FAKE_PI_LOGS/only-talks.log")" = 4 ] || fail "asked again more than 3 times"
+
+LOST="$($CLI enqueue --title restarted --brief "b")"
+wait_for "Which size?" inbox
+kill -9 "$DAEMON_PID"
+wait "$DAEMON_PID" 2>/dev/null || true
+start_daemon
+output() { cat "$STATE"/logs/*; }
+wait_for "the report was not taken" output
+has "closed without an answer" "$(cat "$FAKE_PI_LOGS/restarted.log")" ||
+  fail "the model did not hear of the closed question"
+has "$LOST needs_attention" "$(status)" || fail "the task is not left to the operator"
+if has "Not without the report" "$(inbox)"; then fail "a TODO of a report that was not taken"; fi
 echo "PI RELAY E2E OK"

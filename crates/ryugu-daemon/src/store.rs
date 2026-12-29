@@ -2519,12 +2519,15 @@ impl Store {
         attempt: &str,
         capability: &str,
         title: &str,
+        dedupe_key: Option<&str>,
     ) -> StoreResult<Value> {
         let task = self.verify_capability(attempt, capability)?;
         let Some(space) = self.task_space(&task)? else {
             return rejected("not_found", "worker task not found");
         };
-        self.add_todo(&space, title, None)
+        // The item has no attempt to scope the key.
+        let key = dedupe_key.map(|key| format!("{attempt}:{key}"));
+        self.add_todo_once(&space, title, None, key.as_deref())
     }
 
     fn validate_todo_payload(payload: &Value) -> StoreResult<()> {
@@ -2689,6 +2692,16 @@ impl Store {
         title: &str,
         extra: Option<&Value>,
     ) -> StoreResult<Value> {
+        self.add_todo_once(space, title, extra, None)
+    }
+
+    fn add_todo_once(
+        &mut self,
+        space: &SpaceId,
+        title: &str,
+        extra: Option<&Value>,
+        dedupe_key: Option<&str>,
+    ) -> StoreResult<Value> {
         let title = title.trim();
         if title.is_empty() {
             return rejected("invalid_argument", "TODO title is required");
@@ -2718,7 +2731,7 @@ impl Store {
         // Outside the insert's transaction: the store is the only
         // connection and is held by `&mut self` across both calls.
         Self::require_free_external_ids(&self.conn, space, &payload, None)?;
-        self.open_inbox_item(Some(space), None, None, "todo", &payload, None)
+        self.open_inbox_item(Some(space), None, None, "todo", &payload, dedupe_key)
     }
 
     /// `fields` may set or clear (null) any of `TODO_FIELDS`, set `title`,
@@ -3075,10 +3088,17 @@ impl Store {
             Self::require_space(&tx, space)?;
         }
         if let Some(key) = dedupe_key {
+            // The caller may not have seen the first call's reply. A worker's
+            // question that was answered since still has an answer to pick up,
+            // and a TODO that was closed since is not added again.
             let existing: Option<String> = tx
                 .query_row(
-                    "SELECT request_id FROM inbox_items WHERE dedupe_key=?1 AND status='open'
-                     AND attempt_id IS ?2 AND space_id IS ?3 AND kind=?4",
+                    "SELECT request_id FROM inbox_items WHERE dedupe_key=?1
+                     AND attempt_id IS ?2 AND space_id IS ?3 AND kind=?4
+                     AND (status='open' OR kind='todo' OR (kind='question'
+                          AND attempt_id IS NOT NULL AND status='answered'
+                          AND received_at IS NULL))
+                     ORDER BY status='open' DESC, created_at DESC LIMIT 1",
                     params![
                         key,
                         attempt_id,
@@ -6730,14 +6750,17 @@ mod tests {
         let work = space(&mut s, "Work");
         enqueue_in(&mut s, &work, "check");
         let c = s.claim_next().unwrap().unwrap();
-        assert!(s.add_worker_todo(&c.attempt_id, "wrong", "no").is_err());
-        s.add_worker_todo(&c.attempt_id, &c.capability, "Review notes")
+        assert!(
+            s.add_worker_todo(&c.attempt_id, "wrong", "no", None)
+                .is_err()
+        );
+        s.add_worker_todo(&c.attempt_id, &c.capability, "Review notes", None)
             .unwrap();
         s.report_result(&c.attempt_id, &c.capability, &json!({"summary":"ok"}))
             .unwrap();
         s.worker_exited(&c.attempt_id, 0).unwrap();
         assert!(
-            s.add_worker_todo(&c.attempt_id, &c.capability, "too late")
+            s.add_worker_todo(&c.attempt_id, &c.capability, "too late", None)
                 .is_err()
         );
         assert_eq!(s.snapshot(&d()).unwrap()["inbox"], json!([]));
@@ -7001,6 +7024,52 @@ mod tests {
             .ask_human(None, None, "reception_question", &payload, Some("k"))
             .unwrap();
         assert_eq!(r1["request_id"], r2["request_id"]);
+    }
+
+    #[test]
+    fn a_question_sent_again_finds_the_answer_it_missed() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "t");
+        let c = s.claim_next().unwrap().unwrap();
+        let payload = json!({
+            "summary": "s", "decision_needed": "d", "background": "b",
+            "impact": "i", "recommendation": "r"
+        });
+        let ask = |s: &mut Store, kind: &str| {
+            let (attempt, capability) = (Some(c.attempt_id.as_str()), Some(c.capability.as_str()));
+            let asked = s.ask_human(attempt, capability, kind, &payload, Some(kind));
+            asked.unwrap()["request_id"].as_str().unwrap().to_owned()
+        };
+        let answer = |s: &mut Store, id: &str| {
+            s.answer_inbox(id, 1, &json!({"text": "yes"}), "operator")
+                .unwrap();
+        };
+        let first = ask(&mut s, "question");
+        answer(&mut s, &first);
+        assert_eq!(ask(&mut s, "question"), first);
+        s.received(&first, &c.attempt_id, &c.capability).unwrap();
+        assert_ne!(ask(&mut s, "question"), first);
+        // An answered permission is for the call it was asked for.
+        let permission = ask(&mut s, "permission");
+        answer(&mut s, &permission);
+        assert_ne!(ask(&mut s, "permission"), permission);
+    }
+
+    #[test]
+    fn a_worker_todo_sent_again_is_added_once() {
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, "t");
+        let c = s.claim_next().unwrap().unwrap();
+        let add = |s: &mut Store, key: Option<&str>| {
+            let added = s.add_worker_todo(&c.attempt_id, &c.capability, "Tell them", key);
+            added.unwrap()["request_id"].as_str().unwrap().to_owned()
+        };
+        let first = add(&mut s, Some("k"));
+        assert_eq!(add(&mut s, Some("k")), first);
+        s.answer_inbox(&first, 1, &json!({"done": true}), "operator")
+            .unwrap();
+        assert_eq!(add(&mut s, Some("k")), first);
+        assert_ne!(add(&mut s, None), first);
     }
 
     #[test]

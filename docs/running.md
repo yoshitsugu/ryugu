@@ -113,8 +113,11 @@ What each worker can do without asking:
   JSON, and the extension runs `ryugu-cli` outside the worker's shell. So
   the shell can stay sandboxed without the daemon's socket or
   credentials. An Inbox answer continues the same session, and a message
-  Ryugu refuses goes back to the worker to be corrected. This needs pi
-  0.87 or newer. Other `ryugu-cli` worker commands, such as the
+  Ryugu refuses goes back to the worker to be corrected. When the
+  daemon restarts it gives up on its workers, whichever tool they run:
+  the worker is told that its open question is closed, and its report is
+  kept only in the work log.
+  This needs pi 0.87 or newer. Other `ryugu-cli` worker commands, such as the
   `todo-candidates` of a collection, still run in the shell. Permission
   dialogs from other extensions stay in pi's terminal.
 - **Vibe** asks through a plugin that Vibe loads in every session:

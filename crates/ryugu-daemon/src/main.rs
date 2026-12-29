@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ryugu_core::{
-    DetailConfig, Priority, SpaceId, SpaceName, WorkerLimit, agents, ct_eq, sha256_hex,
+    BRIEF_RULES, DetailConfig, Priority, SpaceId, SpaceName, WorkerLimit, agents, ct_eq, sha256_hex,
 };
 use store::{
     AdoptedSession, AutoLimitBasis, CapChange, Claim, EnqueueRequest, ManagerTurn, NewSpace,
@@ -2638,9 +2638,11 @@ fn handle_method(
                         "worker TODOs do not support extended fields".into(),
                     ));
                 }
+                let attempt = param_str(params, "attempt_id")?;
+                let dedupe = params.get("dedupe_key").and_then(Value::as_str);
                 return daemon
                     .lock_store()
-                    .add_worker_todo(param_str(params, "attempt_id")?, worker_token, title)
+                    .add_worker_todo(attempt, worker_token, title, dedupe)
                     .map_err(store_err);
             }
             let space = param_space(daemon, params)?;
@@ -4564,8 +4566,7 @@ fn write_brief(daemon: &Daemon, claim: &Claim) -> Result<PathBuf, String> {
 
 fn brief_body(claim: &Claim) -> String {
     format!(
-        "# Task: {}\n\n{}\n\n---\n\
-         Rules (HARNESS.md):\n\
+        "# Task: {}\n\n{}{BRIEF_RULES}\
          - Ask the human only when a human decision is truly needed.\n\
          - Use `ryugu-cli ask-human` with a structured card \
            (summary / decision_needed / background / impact / recommendation).\n\

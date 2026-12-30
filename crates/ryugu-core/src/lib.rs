@@ -19,6 +19,9 @@ pub use domain::{
     WorkerId, WorkerLimit,
 };
 
+/// What sets the daemon's own rules off from the request in a worker's brief.
+pub const BRIEF_RULES: &str = "\n\n---\nRules (HARNESS.md):\n";
+
 /// Business state of a task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

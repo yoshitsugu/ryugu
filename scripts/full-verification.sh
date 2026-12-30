@@ -19,6 +19,7 @@ scripts/rex-interactive-e2e.sh
 scripts/rex-restore-e2e.sh
 scripts/rex-remote-e2e.sh
 scripts/remote-profile-e2e.sh
+scripts/pi-relay-e2e.sh
 scripts/full-verification.py
 scripts/ui-e2e.sh
 

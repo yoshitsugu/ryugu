@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ryugu_core::{
-    DetailConfig, Priority, SpaceId, SpaceName, WorkerLimit, agents, ct_eq, sha256_hex,
+    BRIEF_RULES, DetailConfig, Priority, SpaceId, SpaceName, WorkerLimit, agents, ct_eq, sha256_hex,
 };
 use store::{
     AdoptedSession, AutoLimitBasis, CapChange, Claim, EnqueueRequest, ManagerTurn, NewSpace,
@@ -2918,11 +2918,18 @@ fn handle_method(
         "report_result" => {
             require(role, &[Role::Worker])?;
             let attempt_id = param_str(params, "attempt_id")?;
-            let result = params.get("result").cloned().unwrap_or(Value::Null);
+            let mut result = params.get("result").cloned().unwrap_or(Value::Null);
             let receipt = daemon
                 .lock_store()
                 .report_result(attempt_id, worker_token, &result)
                 .map_err(store_err)?;
+            if receipt["repeated"] == true {
+                return Ok(receipt);
+            }
+            // A pull request that only a TODO names is not this task's work.
+            if let Some(fields) = result.as_object_mut() {
+                fields.remove("todos");
+            }
             if let Some(sender) = &daemon.digests
                 && digest::needed(&result)
             {
@@ -4564,8 +4571,7 @@ fn write_brief(daemon: &Daemon, claim: &Claim) -> Result<PathBuf, String> {
 
 fn brief_body(claim: &Claim) -> String {
     format!(
-        "# Task: {}\n\n{}\n\n---\n\
-         Rules (HARNESS.md):\n\
+        "# Task: {}\n\n{}{BRIEF_RULES}\
          - Ask the human only when a human decision is truly needed.\n\
          - Use `ryugu-cli ask-human` with a structured card \
            (summary / decision_needed / background / impact / recommendation).\n\

@@ -108,6 +108,18 @@ What each worker can do without asking:
   small extension that asks `ryugu-cli` about each tool call, as Vibe's
   plugin does below. If you already confine pi another way,
   `--no-inbox-approvals` leaves the asking out.
+  With either setting the extension also carries the worker's questions,
+  its report and the TODOs in it: the worker ends a turn with them as
+  JSON, and the extension runs `ryugu-cli` outside the worker's shell. So
+  the shell can stay sandboxed without the daemon's socket or
+  credentials. An Inbox answer continues the same session, and a message
+  Ryugu refuses goes back to the worker to be corrected. When the
+  daemon restarts it gives up on its workers, whichever tool they run:
+  a run that waits for an answer ends, its question is closed, and a later
+  report is kept only in the work log.
+  This needs pi 0.87 or newer. Other `ryugu-cli` worker commands, such as the
+  `todo-candidates` of a collection, still run in the shell. Permission
+  dialogs from other extensions stay in pi's terminal.
 - **Vibe** asks through a plugin that Vibe loads in every session:
   install it with `ryugu-cli install-skills --agent vibe`, which writes
   `~/.vibe/plugins/ryugu` (`VIBE_HOME` is honored). Its hooks do nothing

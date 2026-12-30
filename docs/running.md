@@ -115,8 +115,8 @@ What each worker can do without asking:
   credentials. An Inbox answer continues the same session, and a message
   Ryugu refuses goes back to the worker to be corrected. When the
   daemon restarts it gives up on its workers, whichever tool they run:
-  the worker is told that its open question is closed, and its report is
-  kept only in the work log.
+  a run that waits for an answer ends, its question is closed, and a later
+  report is kept only in the work log.
   This needs pi 0.87 or newer. Other `ryugu-cli` worker commands, such as the
   `todo-candidates` of a collection, still run in the shell. Permission
   dialogs from other extensions stay in pi's terminal.

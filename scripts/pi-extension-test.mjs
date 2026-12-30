@@ -16,7 +16,7 @@ writeFileSync(process.env.RYUGU_CLI, `#!/bin/sh
 said=$(cat)
 echo "$*|$said" >>"${calls}"
 case "$*|$said" in
-  *--received*) exit 1 ;;
+  *--received*) [ "$(grep -c -- --received "${calls}")" -gt 1 ]; exit ;;
   *--request*) echo '{"answer":"late"}' ;;
   *stopped*) echo '{"stopped":"no","away":false}' ;;
   *away*) [ "$(grep -c away "${calls}")" = 1 ] && echo '{"stopped":"no","away":true}' && exit
@@ -24,6 +24,7 @@ case "$*|$said" in
   *early*) [ "$(grep -c early "${calls}")" = 1 ] && echo waiting >>"${calls}" && exec sleep 9
     echo '{"request_id":"q1"}'; echo '{"answer":"found"}' ;;
   *waits*) echo '{"request_id":"q1"}'; echo waiting >>"${calls}"; exec sleep 9 ;;
+  *closed*) echo '{"request_id":"q1"}'; echo '{"closed":true}' ;;
   *refused*) echo why >&2; exit 1 ;;
   *) echo '{"request_id":"q1"}'; echo '{"answer":"yes"}' ;;
 esac
@@ -95,6 +96,29 @@ await pi.say(ask("again?"));
 await pi.emit("turn_start");
 assert.match(await pi.say(ask("again?")), /yes/);
 assert.equal(new Set(keys()).size, 2);
+
+// A run whose question was closed ends, and does not ask again.
+pi = session();
+assert.equal(await pi.say(ask("closed")), undefined);
+assert.match(await pi.say(wait), /no question is waiting/);
+
+// The session has an answer even if pi stopped after it. A receipt that did
+// not get through is sent again, and only until it did.
+pi = session();
+await pi.say(ask("stops here"));
+assert.equal(await pi.emit("before_agent_start"), undefined);
+const receipts = () => readFileSync(calls, "utf8").split("--received").length - 1;
+const turns = async (enough) => {
+  for (let i = 0; i < 100 && !enough(); i++) {
+    await pi.emit("turn_start");
+    await sleep(20);
+  }
+};
+await turns(() => receipts() >= 2);
+assert.equal(receipts(), 2);
+let more = 10;
+await turns(() => more-- === 0);
+assert.equal(receipts(), 2);
 
 rmSync(dir, { recursive: true });
 console.log("PI EXTENSION OK");

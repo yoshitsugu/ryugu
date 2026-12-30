@@ -1209,7 +1209,7 @@ fn run(cmd: &str, opts: &HashMap<String, String>) -> Result<(), String> {
     }
 }
 
-/// How long pi's relay goes on trying while the daemon does not answer. The
+/// How long pi's relay goes on trying while the daemon is out of order. The
 /// model could do nothing about it, and a run that gives up ends as failed.
 const DAEMON_AWAY: Duration = Duration::from_secs(300);
 
@@ -1240,8 +1240,8 @@ fn pi_relay(opts: &HashMap<String, String>) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether the same call may work later: the daemon is away, or its database
-/// failed. It may have done what the call asked for and only its reply is lost.
+/// Whether the same call may work later: the daemon's database failed, or the
+/// daemon is away, and may have done what was asked with only its reply lost.
 fn may_pass(error: &ClientError) -> bool {
     error.is_transport() || error.code() == Some("internal")
 }

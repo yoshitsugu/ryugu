@@ -3077,7 +3077,7 @@ impl Store {
         if let Some(key) = dedupe_key {
             // The caller may not have seen the first call's reply. A worker's
             // question that was answered since still has an answer to pick up,
-            // and one that a restart closed stays closed.
+            // and one that was closed without an answer stays closed.
             let existing: Option<String> = tx
                 .query_row(
                     "SELECT request_id FROM inbox_items WHERE dedupe_key=?1
@@ -7126,7 +7126,9 @@ mod tests {
         answer(&mut s, &permission);
         assert_ne!(ask(&mut s, "permission"), permission);
         // A restart gives up on the worker: what it closed is not opened again.
+        let permission = ask(&mut s, "permission");
         s.reconcile_on_startup().unwrap();
+        assert_ne!(ask(&mut s, "permission"), permission);
         assert_eq!(ask(&mut s, "question"), second);
         let (attempt, capability) = (Some(c.attempt_id.as_str()), Some(c.capability.as_str()));
         let card = s.inbox_answer_authorized(&second, attempt, capability);

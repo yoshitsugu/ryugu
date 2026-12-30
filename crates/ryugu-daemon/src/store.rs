@@ -3076,14 +3076,15 @@ impl Store {
         }
         if let Some(key) = dedupe_key {
             // The caller may not have seen the first call's reply. A worker's
-            // question that was answered since still has an answer to pick up.
+            // question that was answered since still has an answer to pick up,
+            // and one that a restart closed stays closed.
             let existing: Option<String> = tx
                 .query_row(
                     "SELECT request_id FROM inbox_items WHERE dedupe_key=?1
                      AND attempt_id IS ?2 AND space_id IS ?3 AND kind=?4
                      AND (status='open' OR (kind='question'
-                          AND attempt_id IS NOT NULL AND status='answered'
-                          AND received_at IS NULL))
+                          AND attempt_id IS NOT NULL AND (status='expired'
+                          OR (status='answered' AND received_at IS NULL))))
                      ORDER BY status='open' DESC, created_at DESC LIMIT 1",
                     params![
                         key,
@@ -6660,6 +6661,16 @@ mod tests {
         s.worker_exited(&claim.attempt_id, 0).unwrap();
         s.received(id, &claim.attempt_id, &claim.capability)
             .unwrap();
+        // The first receipt, too, may come after the exit.
+        let (attempt, capability) = (&other.attempt_id, &other.capability);
+        let request = s
+            .ask_human(Some(attempt), Some(capability), "question", &card, None)
+            .unwrap();
+        let id = request["request_id"].as_str().unwrap();
+        s.answer_inbox(id, 1, &json!({"text":"csv"}), "operator")
+            .unwrap();
+        s.worker_exited(attempt, 0).unwrap();
+        s.received(id, attempt, capability).unwrap();
     }
 
     #[test]
@@ -7114,9 +7125,12 @@ mod tests {
         let permission = ask(&mut s, "permission");
         answer(&mut s, &permission);
         assert_ne!(ask(&mut s, "permission"), permission);
-        // A restart expires what is open, and nobody answers that any more.
+        // A restart gives up on the worker: what it closed is not opened again.
         s.reconcile_on_startup().unwrap();
-        assert_ne!(ask(&mut s, "question"), second);
+        assert_eq!(ask(&mut s, "question"), second);
+        let (attempt, capability) = (Some(c.attempt_id.as_str()), Some(c.capability.as_str()));
+        let card = s.inbox_answer_authorized(&second, attempt, capability);
+        assert_eq!(card.unwrap()["status"], "expired");
     }
 
     #[test]

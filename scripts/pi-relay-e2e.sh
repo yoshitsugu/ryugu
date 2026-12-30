@@ -71,18 +71,21 @@ wait_for() {
 inbox() { $CLI inbox; }
 status() { $CLI status; }
 events() { $CLI events --since 0; }
+asks_log() { cat "$FAKE_PI_LOGS/asks.log"; }
+restarted_log() { cat "$FAKE_PI_LOGS/restarted.log"; }
 request() { grep -oE 'req_[0-9a-f]+' <<<"$($CLI inbox)" | head -1; }
 
 ASKS="$($CLI enqueue --title asks --brief "Export the data.")"
 wait_for "Which format?" inbox
-SESSION="$(cat "$FAKE_PI_LOGS/asks.log")"
+SESSION="$(asks_log)"
 has "nothing was delivered" "$SESSION" || fail "a reply without a message was not returned"
 has "decision_needed is required" "$SESSION" || fail "a refused question was not returned"
 $CLI answer --request "$(request)" --revision 1 --text "CSV で"
 wait_for "$ASKS done" status
 wait_for "answer_received" events
 wait_for "Tell the readers" inbox
-SESSION="$(cat "$FAKE_PI_LOGS/asks.log")"
+wait_for '"ended"' asks_log
+SESSION="$(asks_log)"
 has "Ryugu Inbox answer (not permission): CSV で" "$SESSION" ||
   fail "the answer did not reach the session"
 has 'unknown field `tests`' "$SESSION" || fail "a refused report was not returned"
@@ -109,7 +112,8 @@ wait "$DAEMON_PID" 2>/dev/null || true
 start_daemon
 output() { cat "$STATE"/logs/*; }
 wait_for "closed without an answer" output
-if has "must not come" "$(cat "$FAKE_PI_LOGS/restarted.log")"; then fail "a lost session went on"; fi
+wait_for '"ended"' restarted_log
+if has "must not come" "$(restarted_log)"; then fail "a lost session went on"; fi
 has "$LOST needs_attention" "$(status)" || fail "the task is not left to the operator"
 if has "Independent review" "$(status)"; then fail "a pull request in a TODO was reviewed"; fi
 echo "PI RELAY E2E OK"

@@ -1223,12 +1223,7 @@ fn pi_relay(opts: &HashMap<String, String>) -> Result<(), String> {
     let request = if opts.contains_key("request") {
         let id = need(opts, "request")?.to_owned();
         if opts.contains_key("received") {
-            let params = json!({"request_id": id});
-            return match call_patiently(worker_full, "answer_received", &params, pause) {
-                Err(e) if e.is_transport() => Err(e.to_string()),
-                // A refusal would be the same the next time.
-                _ => Ok(()),
-            };
+            return record_receipt(&id, worker_full, pause);
         }
         id
     } else {
@@ -1245,7 +1240,13 @@ fn pi_relay(opts: &HashMap<String, String>) -> Result<(), String> {
     Ok(())
 }
 
-/// Calls the daemon, again every `pause` while it is away.
+/// Whether the same call may work later: the daemon is away, or its database
+/// failed. It may have done what the call asked for and only its reply is lost.
+fn may_pass(error: &ClientError) -> bool {
+    error.is_transport() || error.code() == Some("internal")
+}
+
+/// Calls the daemon, again every `pause` while the error may pass.
 fn call_patiently(
     call: impl Fn(&str, Value) -> Result<Value, ClientError>,
     method: &str,
@@ -1255,7 +1256,7 @@ fn call_patiently(
     let since = std::time::Instant::now();
     loop {
         match call(method, params.clone()) {
-            Err(e) if e.is_transport() && since.elapsed() < DAEMON_AWAY => {
+            Err(e) if may_pass(&e) && since.elapsed() < DAEMON_AWAY => {
                 std::thread::sleep(pause);
             }
             other => return other,
@@ -1318,6 +1319,20 @@ fn relay_pi_message(
     }
 }
 
+/// Tells the daemon that the session has an answer. An error is one that may
+/// pass, so the extension tries again later; a refusal would only come again.
+fn record_receipt(
+    request_id: &str,
+    call: impl Fn(&str, Value) -> Result<Value, ClientError>,
+    pause: Duration,
+) -> Result<(), String> {
+    let params = json!({"request_id": request_id});
+    match call_patiently(call, "answer_received", &params, pause) {
+        Err(e) if may_pass(&e) => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
 /// What a failed call means to the worker: an error if the message is at
 /// fault, which it can correct, and otherwise that the relay `stopped`. If the
 /// daemon was `away`, it may have taken the message and only its reply is lost.
@@ -1327,7 +1342,7 @@ fn refused_relay(what: &str, error: &ClientError) -> Result<Value, String> {
         return Err(error.to_string());
     }
     let stopped = format!("{what} was not taken: {error}");
-    Ok(json!({"stopped": stopped, "away": error.is_transport()}))
+    Ok(json!({"stopped": stopped, "away": may_pass(error)}))
 }
 
 /// Waits for the operator's answer to a relayed question.
@@ -3388,6 +3403,30 @@ mod tests {
             let stopped = refused_with("unauthorized").unwrap();
             assert!(stopped["stopped"].is_string() && stopped["away"] == false);
         }
+    }
+
+    #[test]
+    fn a_receipt_is_sent_again_unless_it_is_refused_for_good() {
+        for last in [
+            Ok(json!({"ok": true})),
+            Err(refused("not_found", "no answer")),
+        ] {
+            let replies = std::cell::RefCell::new(vec![
+                last,
+                Err(refused("internal", "db error")),
+                Err(ClientError::Disconnected),
+            ]);
+            let calls = std::cell::Cell::new(0);
+            let call = |method: &str, _: Value| {
+                assert_eq!(method, "answer_received");
+                calls.set(calls.get() + 1);
+                replies.borrow_mut().pop().unwrap()
+            };
+            record_receipt("q", call, Duration::ZERO).unwrap();
+            assert_eq!(calls.get(), 3);
+        }
+        assert!(may_pass(&refused("internal", "db error")));
+        assert!(!may_pass(&refused("unauthorized", "bad capability")));
     }
 
     #[test]

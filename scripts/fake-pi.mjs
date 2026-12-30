@@ -4,7 +4,7 @@
 // object, has for the task's title, going on only when the extension asks for
 // it. The events are those of pi 0.87 and later, cut to what the extension
 // reads. What the session would hold is written to <title>.log in
-// FAKE_PI_LOGS, a JSON object a line.
+// FAKE_PI_LOGS, a JSON object a line, the last one once it goes on no more.
 import { appendFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -45,3 +45,4 @@ for (const text of JSON.parse(process.env.FAKE_PI_TURNS)[title]) {
   entries.forEach(log);
   if (!goOn) break;
 }
+log({ ended: true });
